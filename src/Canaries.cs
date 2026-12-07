@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32;
 
 namespace ClamGuard
 {
@@ -10,22 +11,44 @@ namespace ClamGuard
     {
         Intact,
         Missing,
-        Modified
+        Modified,
+        // No se pudo leer (bloqueada en exclusiva, error de la nube, permisos...):
+        // no es prueba de nada; se vuelve a mirar en el siguiente evento o verificación.
+        Unreadable
     }
 
     /// <summary>
     /// Archivos trampa ocultos que se colocan en las carpetas vigiladas. Guarda en un
     /// manifiesto la ruta y el SHA-256 de cada uno para poder detectar si se tocan.
+    /// El contenido es determinista por (etiqueta, ruta): recrear una trampa o
+    /// restaurar una copia antigua da los mismos bytes.
     /// Seguro para usar desde varios hilos (un cerrojo por instancia).
     /// </summary>
     public sealed class CanaryStore
     {
         private const string Prefix = "ClamGuard-no-tocar-";
+        // Esperas tras no poder crear las trampas de una carpeta: 1 h, 6 h y 24 h.
+        private static readonly TimeSpan[] CreateBackoff = new TimeSpan[]
+        {
+            TimeSpan.FromHours(1), TimeSpan.FromHours(6), TimeSpan.FromHours(24)
+        };
+
+        private sealed class Backoff
+        {
+            public int Step;
+            public DateTime Until;
+        }
+
         private readonly object _sync = new object();
         private readonly string _manifestPath;
         private readonly string _machineTag;
         // ruta (sin distinguir mayúsculas) -> SHA-256 esperado
         private readonly Dictionary<string, string> _entries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // carpeta normalizada -> espera antes de volver a intentar crear sus trampas
+        private readonly Dictionary<string, Backoff> _backoff = new Dictionary<string, Backoff>(StringComparer.OrdinalIgnoreCase);
+        // trampas antiguas propias que no se pudieron borrar (se avisa una sola vez)
+        private readonly HashSet<string> _staleWarned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private Func<DateTime> _clock;
 
         public CanaryStore(string manifestPath, string machineTag)
         {
@@ -34,6 +57,22 @@ namespace ClamGuard
             LoadManifest();
         }
 
+        /// <summary>Reloj (UTC) de las esperas de creación; las pruebas lo sustituyen.</summary>
+        public Func<DateTime> UtcNow
+        {
+            get { lock (_sync) { return _clock; } }
+            set { lock (_sync) { _clock = value; } }
+        }
+
+        public string Tag
+        {
+            get { return _machineTag; }
+        }
+
+        /// <summary>
+        /// Nombre del equipo saneado más un sufijo único por equipo (4 hex del SHA-256
+        /// de MachineGuid): dos equipos con el mismo nombre no se pisan las trampas.
+        /// </summary>
         public static string MachineTag()
         {
             string name;
@@ -49,7 +88,32 @@ namespace ClamGuard
                     sb.Append(ok ? c : '-');
                 }
             }
-            return sb.Length == 0 ? "PC" : sb.ToString();
+            string tag = sb.Length == 0 ? "PC" : sb.ToString();
+            string suffix = MachineSuffix();
+            return suffix == null ? tag : tag + "-" + suffix;
+        }
+
+        // Primeros 4 hex del SHA-256 de MachineGuid (vista de 64 bits), o null si no se puede leer.
+        private static string MachineSuffix()
+        {
+            try
+            {
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (RegistryKey key = hklm.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography"))
+                {
+                    if (key == null) return null;
+                    string guid = key.GetValue("MachineGuid") as string;
+                    if (string.IsNullOrEmpty(guid)) return null;
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        return QuarantineStore.ToHex(sha.ComputeHash(Encoding.UTF8.GetBytes(guid))).Substring(0, 4);
+                    }
+                }
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         public static string[] CanaryNames(string machineTag)
@@ -115,12 +179,24 @@ namespace ClamGuard
 
         public List<string> Ensure(List<string> roots)
         {
+            return Ensure(roots, null);
+        }
+
+        /// <summary>
+        /// Coloca las trampas que falten en las carpetas dadas (salvo las de
+        /// <paramref name="skip"/>, p. ej. borrados pendientes de decisión) y retira las
+        /// trampas propias con el formato de nombre antiguo. Si una carpeta no admite
+        /// trampas, no se reintenta en 1 h, luego 6 h y luego 24 h.
+        /// </summary>
+        public List<string> Ensure(List<string> roots, ICollection<string> skip)
+        {
             List<string> existing = new List<string>();
             if (roots == null) return existing;
             lock (_sync)
             {
+                DateTime now = Now();
                 string[] names = CanaryNames(_machineTag);
-                bool changed = false;
+                bool changed = RemoveStaleEntries();
                 for (int r = 0; r < roots.Count; r++)
                 {
                     string root = roots[r];
@@ -131,27 +207,54 @@ namespace ClamGuard
                             AppLog.Warn("Trampas: la carpeta no existe, se omite: " + root);
                             continue;
                         }
+                        string key = NormalizeRoot(root);
+                        Backoff backoff;
+                        _backoff.TryGetValue(key, out backoff);
+                        if (backoff != null && now < backoff.Until)
+                        {
+                            // En espera: no se intenta crear nada; se informa de las que ya hay.
+                            for (int n = 0; n < names.Length; n++)
+                            {
+                                string path = Path.Combine(root, names[n]);
+                                if (_entries.ContainsKey(path) && File.Exists(path)) existing.Add(path);
+                            }
+                            continue;
+                        }
+
+                        string firstError = null;
                         for (int n = 0; n < names.Length; n++)
                         {
                             string path = Path.Combine(root, names[n]);
+                            if (skip != null && skip.Contains(path)) continue;
                             try
                             {
-                                if (!File.Exists(path))
-                                {
-                                    _entries[path] = WriteCanary(path);
-                                    changed = true;
-                                }
-                                else if (!_entries.ContainsKey(path))
-                                {
-                                    _entries[path] = HashFile(path);
-                                    changed = true;
-                                }
+                                if (EnsureOne(path)) changed = true;
                                 existing.Add(path);
                             }
                             catch (Exception ex)
                             {
-                                AppLog.Warn("Trampas: no se pudo crear " + path + ": " + ex.Message);
+                                if (firstError == null) firstError = ex.Message;
                             }
+                        }
+
+                        if (firstError != null)
+                        {
+                            int step = backoff == null ? 1 : Math.Min(backoff.Step + 1, CreateBackoff.Length);
+                            bool newStep = backoff == null || step != backoff.Step;
+                            if (backoff == null) { backoff = new Backoff(); _backoff[key] = backoff; }
+                            backoff.Step = step;
+                            backoff.Until = now + CreateBackoff[step - 1];
+                            if (newStep)
+                            {
+                                AppLog.Warn("Trampas: no se pudieron crear en " + root + ": " + firstError +
+                                    " Se reintentará dentro de " + (int)CreateBackoff[step - 1].TotalHours + " h." +
+                                    " Si la carpeta está protegida por el acceso controlado a carpetas de Windows, añade ClamGuard.exe a las aplicaciones permitidas.");
+                            }
+                        }
+                        else if (backoff != null)
+                        {
+                            _backoff.Remove(key);
+                            AppLog.Info("Trampas: ya se pudieron crear en " + root + ".");
                         }
                     }
                     catch (Exception ex)
@@ -164,8 +267,97 @@ namespace ClamGuard
             return existing;
         }
 
+        /// <summary>Hasta cuándo (UTC) no se reintenta crear trampas en la carpeta; MinValue si no hay espera.</summary>
+        public DateTime CreateBackoffUntil(string root)
+        {
+            lock (_sync)
+            {
+                Backoff b;
+                if (string.IsNullOrEmpty(root) || !_backoff.TryGetValue(NormalizeRoot(root), out b)) return DateTime.MinValue;
+                return b.Until;
+            }
+        }
+
+        // Crea o adopta una trampa. Devuelve true si cambió el manifiesto. Lanza si no se puede crear.
+        private bool EnsureOne(string path)
+        {
+            string expected = ExpectedHash(path);
+            if (!File.Exists(path))
+            {
+                _entries[path] = WriteCanary(path);
+                return true;
+            }
+            if (_entries.ContainsKey(path)) return false;
+
+            // Existe pero no está en el manifiesto (manifiesto perdido, carpeta sincronizada...):
+            // con el contenido esperado se adopta; con otro se reescribe (el nombre es nuestro).
+            string actual = null;
+            try { actual = HashFile(path); }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+            catch (IOException) { actual = null; }
+            catch (UnauthorizedAccessException) { actual = null; }
+            if (actual != null && !string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+            {
+                DeleteQuietly(path);
+                _entries[path] = WriteCanary(path);
+                return true;
+            }
+            // Igual que la esperada, o ilegible por ahora: se espera ese contenido.
+            _entries[path] = expected;
+            return true;
+        }
+
+        // Trampas propias del formato de nombre antiguo (otra etiqueta) que figuran en el
+        // manifiesto: son nuestras, así que se borran. Se llama con _sync tomado.
+        private bool RemoveStaleEntries()
+        {
+            List<string> stale = null;
+            foreach (string path in _entries.Keys)
+            {
+                string name;
+                try { name = Path.GetFileName(path); }
+                catch { continue; }
+                if (!IsOwnCanary(path) && IsCanaryName(name))
+                {
+                    if (stale == null) stale = new List<string>();
+                    stale.Add(path);
+                }
+            }
+            if (stale == null) return false;
+            bool changed = false;
+            for (int i = 0; i < stale.Count; i++)
+            {
+                try
+                {
+                    DeleteQuietly(stale[i]);
+                    _entries.Remove(stale[i]);
+                    _staleWarned.Remove(stale[i]);
+                    changed = true;
+                    AppLog.Info("Trampas: se retira la trampa antigua " + stale[i] + ".");
+                }
+                catch (Exception ex)
+                {
+                    if (_staleWarned.Add(stale[i]))
+                        AppLog.Warn("Trampas: no se pudo retirar la trampa antigua " + stale[i] + ": " + ex.Message);
+                }
+            }
+            return changed;
+        }
+
         public CanaryState Check(string path)
         {
+            string error;
+            return Check(path, out error);
+        }
+
+        /// <summary>
+        /// Estado de la trampa. Solo es Modified si se pudo leer y el contenido es otro;
+        /// si no se puede leer, Unreadable (con el motivo en <paramref name="error"/>).
+        /// </summary>
+        public CanaryState Check(string path, out string error)
+        {
+            error = null;
             lock (_sync)
             {
                 string expected;
@@ -180,8 +372,9 @@ namespace ClamGuard
                 catch (DirectoryNotFoundException) { return CanaryState.Missing; }
                 catch (Exception ex)
                 {
-                    AppLog.Warn("Trampas: no se pudo comprobar " + path + ": " + ex.Message);
-                    return CanaryState.Modified;
+                    // Bloqueo exclusivo, error del proveedor de la nube, permisos...
+                    error = ex.Message;
+                    return CanaryState.Unreadable;
                 }
             }
         }
@@ -213,6 +406,7 @@ namespace ClamGuard
                     catch (Exception ex) { AppLog.Warn("Trampas: no se pudo borrar " + path + ": " + ex.Message); }
                 }
                 _entries.Clear();
+                _backoff.Clear();
                 try { if (File.Exists(_manifestPath)) File.Delete(_manifestPath); }
                 catch (Exception ex) { AppLog.Warn("Trampas: no se pudo borrar el manifiesto: " + ex.Message); }
             }
@@ -223,6 +417,19 @@ namespace ClamGuard
             lock (_sync) { return new List<string>(_entries.Keys); }
         }
 
+        private DateTime Now()
+        {
+            Func<DateTime> clock = _clock;
+            if (clock == null) return DateTime.UtcNow;
+            try { return clock(); }
+            catch { return DateTime.UtcNow; }
+        }
+
+        private static string NormalizeRoot(string root)
+        {
+            return root == null ? string.Empty : root.TrimEnd('\\', '/');
+        }
+
         private static void DeleteQuietly(string path)
         {
             if (!File.Exists(path)) return;
@@ -231,20 +438,54 @@ namespace ClamGuard
         }
 
         // Crea la trampa (oculta, sin atributo de sistema) y devuelve su SHA-256.
-        private static string WriteCanary(string path)
+        private string WriteCanary(string path)
         {
-            byte[] data = new byte[4096 + 1024 * (Math.Abs(path.GetHashCode()) % 4)];
-            using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) { rng.GetBytes(data); }
-            // Cabecera plausible: docx y xlsx son contenedores ZIP.
-            data[0] = 0x50; data[1] = 0x4B; data[2] = 0x03; data[3] = 0x04;
+            byte[] data = CanaryContent(_machineTag, path);
             File.WriteAllBytes(path, data);
             File.SetAttributes(path, FileAttributes.Hidden);
             return Hex(data);
         }
 
+        private string ExpectedHash(string path)
+        {
+            return Hex(CanaryContent(_machineTag, path));
+        }
+
+        /// <summary>
+        /// Contenido de la trampa: cabecera ZIP (docx y xlsx son ZIP) y bytes derivados
+        /// del SHA-256 de "etiqueta|ruta completa en minúsculas"; de 4 a 7 KB.
+        /// </summary>
+        private static byte[] CanaryContent(string tag, string path)
+        {
+            string full;
+            try { full = Path.GetFullPath(path); }
+            catch { full = path; }
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] seed = sha.ComputeHash(Encoding.UTF8.GetBytes(tag + "|" + full.ToLowerInvariant()));
+                byte[] data = new byte[4096 + 1024 * (seed[0] % 4)];
+                byte[] input = new byte[seed.Length + 4];
+                Buffer.BlockCopy(seed, 0, input, 0, seed.Length);
+                int offset = 0;
+                for (int block = 0; offset < data.Length; block++)
+                {
+                    input[seed.Length] = (byte)block;
+                    input[seed.Length + 1] = (byte)(block >> 8);
+                    input[seed.Length + 2] = (byte)(block >> 16);
+                    input[seed.Length + 3] = (byte)(block >> 24);
+                    byte[] chunk = sha.ComputeHash(input);
+                    int n = Math.Min(chunk.Length, data.Length - offset);
+                    Buffer.BlockCopy(chunk, 0, data, offset, n);
+                    offset += n;
+                }
+                data[0] = 0x50; data[1] = 0x4B; data[2] = 0x03; data[3] = 0x04;
+                return data;
+            }
+        }
+
         // Se abre compartiendo lectura, escritura y borrado para no estorbar a nadie.
         // Si otro proceso la tiene bloqueada en exclusiva, la apertura falla y Check()
-        // la trata como modificada: ningún programa legítimo bloquea una trampa.
+        // la da por ilegible (Unreadable): se vuelve a mirar más tarde.
         private static string HashFile(string path)
         {
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,

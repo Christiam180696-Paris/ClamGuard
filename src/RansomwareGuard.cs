@@ -14,7 +14,11 @@ namespace ClamGuard
         public string Signature;
         public int Pid;
         public string ImagePath;
+        // Hora de creación del proceso (FILETIME UTC) cuando se detectó; 0 si no hay proceso.
+        public long ProcessStartTime;
         public string Action;
+        // Motivo adicional (p. ej. por qué no se pudo cortar).
+        public string Detail;
     }
 
     /// <summary>
@@ -36,6 +40,8 @@ namespace ClamGuard
 
         // Alarmas de trampas de la misma raíz en menos de este tiempo se agrupan en una.
         private static readonly TimeSpan GroupWindow = TimeSpan.FromSeconds(5);
+        // Ventana de actividad alrededor de un borrado de trampa (spec 5.3): [borrado - 10 s, borrado + 10 s].
+        private static readonly TimeSpan DeleteWindow = TimeSpan.FromSeconds(10);
         // Verificación periódica de las trampas.
         private static readonly TimeSpan VerifyInterval = TimeSpan.FromMinutes(5);
         // Cada cuánto se despierta el hilo aunque no haya eventos (reintentos de recreación).
@@ -45,6 +51,7 @@ namespace ClamGuard
         // Reintentos de recreación de una trampa que no se pudo recrear (bloqueada).
         private const int MaxRecreateAttempts = 30;
         private const int MaxKilledRemembered = 1000;
+        private const string KillFailedText = "No se pudo detener el proceso";
 
         private enum EventKind
         {
@@ -52,6 +59,13 @@ namespace ClamGuard
             Deleted,
             Renamed,
             Overflow
+        }
+
+        // Borrado de trampa pendiente de decisión hasta cerrar su ventana de actividad.
+        private sealed class PendingDelete
+        {
+            public string Root;
+            public DateTime DeletedUtc;
         }
 
         private sealed class FsEvent
@@ -85,12 +99,26 @@ namespace ClamGuard
         private readonly ManualResetEvent _stopEvent = new ManualResetEvent(false);
         private bool _overflowLogged;
 
-        // Estado del hilo de trabajo (solo lo toca ese hilo).
-        private readonly ActivityWindow _activity = new ActivityWindow(TimeSpan.FromSeconds(10));
+        // Estado del hilo de trabajo (se toca solo con _workLock tomado).
+        private readonly ActivityWindow _activity = new ActivityWindow(DeleteWindow);
         private readonly BurstDetector _burst = new BurstDetector(20, TimeSpan.FromSeconds(10), TimeSpan.FromMinutes(10));
         private readonly Dictionary<string, DateTime> _lastTrapAlarm = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<int> _killed = new HashSet<int>();
+        // Procesos ya cortados, por "PID:hora de creación" (un PID reutilizado es otro proceso).
+        private readonly HashSet<string> _killed = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<string, int> _pendingRecreate = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, PendingDelete> _pendingDeletes = new Dictionary<string, PendingDelete>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _overflowPending = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Como mucho un aviso de desbordamiento por raíz cada 10 min y una verificación cada 30 s.
+        private readonly KeyedThrottle _overflowLog = new KeyedThrottle(TimeSpan.FromMinutes(10));
+        private readonly KeyedThrottle _overflowVerify = new KeyedThrottle(TimeSpan.FromSeconds(30));
+        // Como mucho un aviso por trampa ilegible cada hora.
+        private readonly KeyedThrottle _unreadableLog = new KeyedThrottle(TimeSpan.FromHours(1));
+
+        // Ganchos de prueba (solo tienen efecto en guardas creadas con ForTesting).
+        private bool _trustNothing;
+        private volatile bool _testKillSucceeds = true;
+        private volatile string _recycleBinRoot;
+        private int _samplingRuns;
 
         /// <summary>
         /// Con <paramref name="respond"/> nulo se usa la reacción real (cortar, cuarentena
@@ -108,13 +136,59 @@ namespace ClamGuard
         public static RansomwareGuard ForTesting(AppSettings settings, CancellationToken token, string manifestPath)
         {
             List<RansomwareAlarm> list = new List<RansomwareAlarm>();
-            RansomwareGuard guard = new RansomwareGuard(
+            RansomwareGuard guard = null;
+            guard = new RansomwareGuard(
                 delegate { return settings; },
                 token,
                 manifestPath,
-                delegate(RansomwareAlarm alarm) { lock (list) { list.Add(alarm); } });
+                delegate(RansomwareAlarm alarm)
+                {
+                    // Simula un corte que no se confirma (como RespondReal): queda en aviso.
+                    if (alarm.Action == ActionKilled && guard != null && !guard._testKillSucceeds)
+                    {
+                        alarm.Action = ActionWarned;
+                        alarm.Detail = KillFailedText;
+                    }
+                    lock (list) { list.Add(alarm); }
+                });
             guard._recorded = list;
             return guard;
+        }
+
+        /// <summary>
+        /// Prueba: ningún ejecutable cuenta como de confianza. Solo en guardas de prueba,
+        /// que anotan las alarmas y nunca cortan nada.
+        /// </summary>
+        public void TrustNothingForTesting()
+        {
+            if (_recorded == null) throw new InvalidOperationException("Solo para guardas de prueba.");
+            _trustNothing = true;
+        }
+
+        /// <summary>Prueba: si el corte simulado se confirma (por defecto) o falla.</summary>
+        public bool KillSucceedsForTesting
+        {
+            get { return _testKillSucceeds; }
+            set { _testKillSucceeds = value; }
+        }
+
+        /// <summary>Carpeta $Recycle.Bin que se consulta (null: la de la unidad de la trampa).</summary>
+        public string RecycleBinRoot
+        {
+            get { return _recycleBinRoot; }
+            set { _recycleBinRoot = value; }
+        }
+
+        /// <summary>Veces que se ha hecho el muestreo de E/S para buscar culpable.</summary>
+        public int SamplingRuns
+        {
+            get { return Thread.VolatileRead(ref _samplingRuns); }
+        }
+
+        /// <summary>Borrados de trampa pendientes de decisión.</summary>
+        public int PendingDeleteCount
+        {
+            get { lock (_workLock) { return _pendingDeletes.Count; } }
         }
 
         /// <summary>Copia de las alarmas anotadas (vacía si la guarda no es de prueba).</summary>
@@ -208,7 +282,7 @@ namespace ClamGuard
             }
             if (!changed) return;
 
-            _store.Ensure(roots);
+            lock (_workLock) { _store.Ensure(roots, new List<string>(_pendingDeletes.Keys)); }
             RebuildWatchers();
             AppLog.Info("Anti-ransomware: archivos trampa en " + roots.Count + " carpeta(s).");
         }
@@ -355,6 +429,12 @@ namespace ClamGuard
                 }
                 if (!_running || _token.IsCancellationRequested) break;
 
+                try { lock (_workLock) { DecidePendingDeletes(DateTime.UtcNow); } }
+                catch (Exception ex) { AppLog.Warn("Anti-ransomware: borrados pendientes de trampas: " + ex.Message); }
+
+                try { lock (_workLock) { RunPendingOverflowVerifies(DateTime.UtcNow); } }
+                catch (Exception ex) { AppLog.Warn("Anti-ransomware: verificación tras perder eventos: " + ex.Message); }
+
                 try { lock (_workLock) { RetryPendingRecreates(); } }
                 catch (Exception ex) { AppLog.Warn("Anti-ransomware: reintento de trampas: " + ex.Message); }
 
@@ -383,8 +463,10 @@ namespace ClamGuard
         {
             if (ev.Kind == EventKind.Overflow)
             {
-                AppLog.Warn("Anti-ransomware: se perdieron eventos en " + ev.Root + "; se revisan las trampas.");
-                Verify(ev.Root, false);
+                if (_overflowLog.Allow(ev.Root, ev.ReceivedUtc))
+                    AppLog.Warn("Anti-ransomware: se perdieron eventos en " + ev.Root + "; se revisan las trampas.");
+                _overflowPending.Add(ev.Root);
+                RunPendingOverflowVerifies(ev.ReceivedUtc);
                 return;
             }
 
@@ -396,25 +478,36 @@ namespace ClamGuard
 
             if (ev.Kind == EventKind.Renamed && IsTrap(oldPath, ev.Root))
             {
-                HandleTrap(ev.Root, oldPath, path, TrapChange.Renamed);
+                if (RansomwareRules.IsInRecycleBin(path))
+                {
+                    // Enviada a la Papelera dentro de la propia raíz vigilada: la borró el usuario.
+                    AppLog.Info("Anti-ransomware: la trampa " + oldPath + " se envió a la Papelera; se recrea.");
+                    RecreateTrap(oldPath);
+                    return;
+                }
+                HandleTrap(ev.Root, oldPath, path, TrapChange.Renamed, false, true);
                 return;
             }
             if (IsTrap(path, ev.Root))
             {
                 // Se mira el estado real: así se descartan los eventos de las propias
                 // recreaciones y los cambios sin efecto (p. ej. metadatos).
-                CanaryState state = _store.Check(path);
-                TrapChange change;
-                if (state == CanaryState.Modified) change = TrapChange.Modified;
-                else if (state == CanaryState.Missing && ev.Kind == EventKind.Deleted) change = TrapChange.Deleted;
-                else change = TrapChange.Unchanged;
-                HandleTrap(ev.Root, path, null, change);
+                string error;
+                CanaryState state = _store.Check(path, out error);
+                if (state == CanaryState.Modified)
+                    HandleTrap(ev.Root, path, null, TrapChange.Modified, false, true);
+                else if (state == CanaryState.Missing && ev.Kind == EventKind.Deleted)
+                    OnTrapDeleted(ev.Root, path, ev.ReceivedUtc);
+                else if (state == CanaryState.Unreadable)
+                    LogUnreadable(path, error);
                 return;
             }
 
-            // Resto de archivos: cuentan como actividad de la raíz.
+            // Resto de archivos: los cambios y renombrados cuentan como actividad de la raíz
+            // (los borrados no: vaciar una carpeta no es cifrarla).
             if (RansomwareRules.IsNoise(path) || (oldPath != null && RansomwareRules.IsNoise(oldPath))) return;
-            _activity.Add(ev.Root, ev.ReceivedUtc);
+            if (ev.Kind == EventKind.Changed || ev.Kind == EventKind.Renamed)
+                _activity.Add(ev.Root, path, ev.ReceivedUtc);
             if (ev.Kind == EventKind.Renamed && oldPath != null &&
                 RansomwareRules.IsExtensionChange(oldPath, path) &&
                 _burst.AddRename(ev.Root, ev.ReceivedUtc))
@@ -427,14 +520,11 @@ namespace ClamGuard
             }
         }
 
-        private void HandleTrap(string root, string trapPath, string newPath, TrapChange change)
-        {
-            HandleTrap(root, trapPath, newPath, change, false);
-        }
-
         // assumeActivity: tras perder eventos (desbordamiento) no se sabe qué actividad hubo;
         // se supone la suficiente para que un borrado dé alarma.
-        private void HandleTrap(string root, string trapPath, string newPath, TrapChange change, bool assumeActivity)
+        // allowSampling: solo las alarmas que vienen de un evento pueden usar el muestreo
+        // de E/S; las de la verificación usan solo Restart Manager.
+        private void HandleTrap(string root, string trapPath, string newPath, TrapChange change, bool assumeActivity, bool allowSampling)
         {
             int activity = _activity.Count(root, DateTime.UtcNow);
             if (assumeActivity) activity = Math.Max(activity, RansomwareRules.DeleteActivityThreshold);
@@ -446,63 +536,188 @@ namespace ClamGuard
                 RecreateTrap(trapPath);
                 return;
             }
-            RaiseTrapAlarm(root, trapPath, newPath);
+            RaiseTrapAlarm(root, trapPath, newPath, allowSampling);
             RecreateTrap(trapPath);
         }
 
-        private void RaiseTrapAlarm(string root, string trapPath, string newPath)
+        // Trampa borrada (evento): la decisión se toma sobre [borrado - 10 s, borrado + 10 s];
+        // con bastante actividad, al momento; si no, al cerrar la ventana. Hasta decidir no
+        // se recrea.
+        private void OnTrapDeleted(string root, string trapPath, DateTime deletedUtc)
+        {
+            if (_pendingDeletes.ContainsKey(trapPath)) return;
+            PendingDelete pending = new PendingDelete();
+            pending.Root = root;
+            pending.DeletedUtc = deletedUtc;
+            _pendingDeletes[trapPath] = pending;
+            DecidePendingDelete(trapPath, pending, DateTime.UtcNow);
+        }
+
+        private void DecidePendingDeletes(DateTime nowUtc)
+        {
+            if (_pendingDeletes.Count == 0) return;
+            List<KeyValuePair<string, PendingDelete>> items = new List<KeyValuePair<string, PendingDelete>>(_pendingDeletes);
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (!_running || _token.IsCancellationRequested) return;
+                DecidePendingDelete(items[i].Key, items[i].Value, nowUtc);
+            }
+        }
+
+        private void DecidePendingDelete(string trapPath, PendingDelete pending, DateTime nowUtc)
+        {
+            bool complete = nowUtc >= pending.DeletedUtc + DeleteWindow;
+            int activity = _activity.Count(pending.Root, pending.DeletedUtc);
+            bool recycled = false;
+            if (complete || activity >= RansomwareRules.DeleteActivityThreshold)
+                recycled = FindRecycledDelete(RecycleRootFor(trapPath), trapPath,
+                    pending.DeletedUtc - DeleteWindow, pending.DeletedUtc + DeleteWindow);
+            TrapDecision decision = RansomwareRules.DecideDeleted(activity, complete, recycled);
+            if (decision == TrapDecision.Defer) return;
+
+            _pendingDeletes.Remove(trapPath);
+            if (!IsCurrentRoot(pending.Root)) return;
+            if (decision == TrapDecision.Alarm)
+            {
+                RaiseTrapAlarm(pending.Root, trapPath, null, true);
+                RecreateTrap(trapPath);
+                return;
+            }
+            if (recycled)
+                AppLog.Info("Anti-ransomware: la trampa " + trapPath + " se envió a la Papelera; se recrea.");
+            else
+                AppLog.Info("Anti-ransomware: la trampa " + trapPath + " desapareció sin más actividad; se recrea.");
+            if (_store.Check(trapPath) != CanaryState.Intact) RecreateTrap(trapPath);
+        }
+
+        private string RecycleRootFor(string trapPath)
+        {
+            string over = _recycleBinRoot;
+            if (!string.IsNullOrEmpty(over)) return over;
+            try
+            {
+                string drive = Path.GetPathRoot(Path.GetFullPath(trapPath));
+                if (string.IsNullOrEmpty(drive)) return null;
+                return Path.Combine(drive, "$Recycle.Bin");
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// True si en <paramref name="recycleRoot"/> (una carpeta $Recycle.Bin) hay, en
+        /// cualquier subcarpeta de usuario (SID), un archivo $I* escrito dentro de la
+        /// ventana cuya ruta original es la de la trampa: el usuario la envió a la Papelera.
+        /// Nunca lanza.
+        /// </summary>
+        public static bool FindRecycledDelete(string recycleRoot, string trapPath, DateTime fromUtc, DateTime toUtc)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(recycleRoot) || string.IsNullOrEmpty(trapPath) || !Directory.Exists(recycleRoot)) return false;
+                string full = Normalize(Path.GetFullPath(trapPath));
+                string[] dirs;
+                try { dirs = Directory.GetDirectories(recycleRoot); }
+                catch { return false; }
+                for (int d = 0; d < dirs.Length; d++)
+                {
+                    string[] files;
+                    try { files = Directory.GetFiles(dirs[d], "$I*"); }
+                    catch { continue; }
+                    for (int f = 0; f < files.Length; f++)
+                    {
+                        try
+                        {
+                            DateTime written = File.GetLastWriteTimeUtc(files[f]);
+                            DateTime created = File.GetCreationTimeUtc(files[f]);
+                            bool inWindow = (written >= fromUtc && written <= toUtc) || (created >= fromUtc && created <= toUtc);
+                            if (!inWindow) continue;
+                            byte[] data;
+                            using (FileStream fs = new FileStream(files[f], FileMode.Open, FileAccess.Read,
+                                FileShare.ReadWrite | FileShare.Delete))
+                            {
+                                data = new byte[(int)Math.Min(fs.Length, 4096)];
+                                int read = 0;
+                                while (read < data.Length)
+                                {
+                                    int n = fs.Read(data, read, data.Length - read);
+                                    if (n <= 0) break;
+                                    read += n;
+                                }
+                            }
+                            string original = RansomwareRules.RecycleInfoPath(data);
+                            if (original != null && string.Equals(Normalize(original), full, StringComparison.OrdinalIgnoreCase))
+                                return true;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private void RaiseTrapAlarm(string root, string trapPath, string newPath, bool allowSampling)
         {
             DateTime now = DateTime.UtcNow;
             DateTime last;
             bool grouped = _lastTrapAlarm.TryGetValue(root, out last) && now - last < GroupWindow;
-            string clamAvDir = ClamAvDir();
 
             // 1. Restart Manager sobre la trampa (y sobre la ruta nueva si se renombró).
-            List<int> pids = new List<int>();
-            AddPids(pids, CulpritFinder.ProcessesUsing(trapPath));
-            if (!string.IsNullOrEmpty(newPath)) AddPids(pids, CulpritFinder.ProcessesUsing(newPath));
+            //    Cada candidato se identifica una sola vez (ejecutable y hora de creación con
+            //    el mismo handle) y esa ruta sirve para la confianza, la alarma y la cuarentena.
+            List<ProcessIdentity> found = new List<ProcessIdentity>();
+            AddProcesses(found, CulpritFinder.ProcessesUsingDetailed(trapPath));
+            if (!string.IsNullOrEmpty(newPath)) AddProcesses(found, CulpritFinder.ProcessesUsingDetailed(newPath));
 
-            List<int> untrusted = new List<int>();
-            List<int> trusted = new List<int>();
-            Dictionary<int, string> images = new Dictionary<int, string>();
-            for (int i = 0; i < pids.Count; i++)
+            List<ProcessIdentity> untrusted = new List<ProcessIdentity>();
+            List<ProcessIdentity> trusted = new List<ProcessIdentity>();
+            for (int i = 0; i < found.Count; i++)
             {
-                int pid = pids[i];
-                if (_killed.Contains(pid)) continue;
-                string image = CulpritFinder.ImagePath(pid);
-                images[pid] = image;
-                if (CulpritFinder.IsTrustedImage(image, clamAvDir)) trusted.Add(pid);
-                else untrusted.Add(pid);
-            }
-
-            // 2. Sin culpable no de confianza: muestreo de escrituras durante ~1 s.
-            if (untrusted.Count == 0 && !grouped)
-            {
-                Dictionary<int, ulong> before = CulpritFinder.SampleWrites();
-                Stopwatch sw = Stopwatch.StartNew();
-                try { WaitHandle.WaitAny(new WaitHandle[] { _stopEvent, _token.WaitHandle }, 1000); }
-                catch { }
-                Dictionary<int, ulong> after = CulpritFinder.SampleWrites();
-                double seconds = Math.Max(0.1, sw.Elapsed.TotalSeconds);
-                int top = CulpritFinder.PickTopWriter(before, after, seconds,
-                    delegate(int pid) { return !CulpritFinder.IsTrustedImage(CulpritFinder.ImagePath(pid), clamAvDir); });
-                if (top != 0 && !_killed.Contains(top))
+                ProcessIdentity rm = found[i];
+                if (_killed.Contains(KillKey(rm.Pid, rm.StartTime))) continue;
+                ProcessIdentity id = CulpritFinder.Identify(rm.Pid);
+                if (id == null)
                 {
-                    untrusted.Add(top);
-                    images[top] = CulpritFinder.ImagePath(top);
+                    // Sin datos del proceso no se corta.
+                    ProcessIdentity unknown = new ProcessIdentity();
+                    unknown.Pid = rm.Pid;
+                    unknown.StartTime = rm.StartTime;
+                    trusted.Add(unknown);
+                    continue;
                 }
+                // El PID ya es de otro proceso: el que tenía la trampa ha terminado.
+                if (rm.StartTime != 0 && id.StartTime != rm.StartTime) continue;
+                if (IsTrusted(id.Image)) trusted.Add(id);
+                else untrusted.Add(id);
             }
 
-            // 3. Culpable no de confianza: se corta (cada PID como mucho una vez).
+            // 2. Sin culpable no de confianza: muestreo de escrituras durante ~1 s
+            //    (solo en alarmas que vienen de un evento; nunca en la verificación).
+            if (untrusted.Count == 0 && !grouped && allowSampling)
+            {
+                ProcessIdentity top = SampleTopWriter();
+                if (top != null && !_killed.Contains(KillKey(top.Pid, top.StartTime))) untrusted.Add(top);
+            }
+
+            // 3. Culpable no de confianza: se corta (cada proceso como mucho una vez, si se confirma).
             if (untrusted.Count > 0)
             {
                 _lastTrapAlarm[root] = now;
                 if (_killed.Count > MaxKilledRemembered) _killed.Clear();
                 for (int i = 0; i < untrusted.Count; i++)
                 {
-                    int pid = untrusted[i];
-                    _killed.Add(pid);
-                    Raise(TrapAlarm(root, trapPath, CanarySignature, pid, images[pid], ActionKilled));
+                    ProcessIdentity id = untrusted[i];
+                    RansomwareAlarm alarm = TrapAlarm(root, trapPath, CanarySignature, id, ActionKilled);
+                    Raise(alarm);
+                    // Si no se confirmó el corte, una alarma posterior podrá reintentarlo.
+                    if (alarm.Action == ActionKilled) _killed.Add(KillKey(id.Pid, id.StartTime));
                 }
                 return;
             }
@@ -514,35 +729,89 @@ namespace ClamGuard
             if (trusted.Count > 0)
             {
                 // 4. Culpable de confianza: no se corta.
-                int pid = trusted[0];
-                string image = images[pid];
-                string action = CulpritFinder.IsQuietTrusted(image) ? ActionInfo : ActionWarned;
-                Raise(TrapAlarm(root, trapPath, SuspectedSignature, pid, image, action));
+                ProcessIdentity id = trusted[0];
+                string action = CulpritFinder.IsQuietTrusted(id.Image) ? ActionInfo : ActionWarned;
+                Raise(TrapAlarm(root, trapPath, SuspectedSignature, id, action));
             }
             else
             {
                 // 5. Sin culpable: aviso urgente sin cortar.
-                Raise(TrapAlarm(root, trapPath, SuspectedSignature, 0, null, ActionWarned));
+                Raise(TrapAlarm(root, trapPath, SuspectedSignature, null, ActionWarned));
             }
         }
 
-        private static RansomwareAlarm TrapAlarm(string root, string trapPath, string signature, int pid, string image, string action)
+        // Mayor escritor no de confianza en ~1 s, o null. Las muestras van por (PID, hora de
+        // creación) y el candidato se identifica con un handle cuya hora de creación debe
+        // coincidir con la de las muestras.
+        private ProcessIdentity SampleTopWriter()
+        {
+            Interlocked.Increment(ref _samplingRuns);
+            Dictionary<int, IoSample> before = CulpritFinder.SampleWritesTimed();
+            Stopwatch sw = Stopwatch.StartNew();
+            try { WaitHandle.WaitAny(new WaitHandle[] { _stopEvent, _token.WaitHandle }, 1000); }
+            catch { }
+            Dictionary<int, IoSample> after = CulpritFinder.SampleWritesTimed();
+            double seconds = Math.Max(0.1, sw.Elapsed.TotalSeconds);
+            Dictionary<int, ProcessIdentity> ids = new Dictionary<int, ProcessIdentity>();
+            int top = CulpritFinder.PickTopWriterTimed(before, after, seconds,
+                delegate(int pid)
+                {
+                    ProcessIdentity id = CulpritFinder.Identify(pid);
+                    IoSample sample;
+                    if (id == null || !after.TryGetValue(pid, out sample) || sample.StartTime != id.StartTime) return false;
+                    ids[pid] = id;
+                    return !IsTrusted(id.Image);
+                });
+            ProcessIdentity result;
+            if (top == 0 || !ids.TryGetValue(top, out result)) return null;
+            return result;
+        }
+
+        private bool IsTrusted(string image)
+        {
+            if (_trustNothing && _recorded != null) return false;
+            return CulpritFinder.IsTrustedImage(image, ClamAvDir());
+        }
+
+        private static string KillKey(int pid, long startTime)
+        {
+            return pid.ToString() + ":" + startTime.ToString();
+        }
+
+        private void LogUnreadable(string trapPath, string error)
+        {
+            if (_unreadableLog.Allow(trapPath, DateTime.UtcNow))
+                AppLog.Warn("Anti-ransomware: no se pudo leer la trampa " + trapPath +
+                    (string.IsNullOrEmpty(error) ? string.Empty : " (" + error + ")") + "; se volverá a comprobar.");
+        }
+
+        private static RansomwareAlarm TrapAlarm(string root, string trapPath, string signature, ProcessIdentity id, string action)
         {
             RansomwareAlarm alarm = new RansomwareAlarm();
             alarm.Root = root;
             alarm.CanaryPath = trapPath;
             alarm.Signature = signature;
-            alarm.Pid = pid;
-            alarm.ImagePath = image;
+            if (id != null)
+            {
+                alarm.Pid = id.Pid;
+                alarm.ImagePath = id.Image;
+                alarm.ProcessStartTime = id.StartTime;
+            }
             alarm.Action = action;
             return alarm;
         }
 
-        private static void AddPids(List<int> into, int[] pids)
+        private static void AddProcesses(List<ProcessIdentity> into, ProcessIdentity[] found)
         {
-            if (pids == null) return;
-            for (int i = 0; i < pids.Length; i++)
-                if (pids[i] > 0 && !into.Contains(pids[i])) into.Add(pids[i]);
+            if (found == null) return;
+            for (int i = 0; i < found.Length; i++)
+            {
+                if (found[i] == null || found[i].Pid <= 0) continue;
+                bool dup = false;
+                for (int j = 0; j < into.Count; j++)
+                    if (into[j].Pid == found[i].Pid) { dup = true; break; }
+                if (!dup) into.Add(found[i]);
+            }
         }
 
         // ------------------------------------------------------------------
@@ -599,9 +868,24 @@ namespace ClamGuard
             lock (_workLock) { Verify(null, afterOverflow); }
         }
 
-        // Verificación (cada 5 min o tras perder eventos). Una trampa alterada sigue el mismo
-        // camino que un evento Modified (culpable, reacción y recreación). Una que falte solo
-        // da alarma si se perdieron eventos en su raíz; si no, se recoloca en silencio.
+        // Verificaciones pendientes tras perder eventos: como mucho una por raíz cada 30 s.
+        private void RunPendingOverflowVerifies(DateTime nowUtc)
+        {
+            if (_overflowPending.Count == 0) return;
+            List<string> roots = new List<string>(_overflowPending);
+            for (int i = 0; i < roots.Count; i++)
+            {
+                if (!_overflowVerify.Allow(roots[i], nowUtc)) continue;
+                _overflowPending.Remove(roots[i]);
+                Verify(roots[i], false);
+            }
+        }
+
+        // Verificación (cada 5 min o tras perder eventos). Una trampa alterada da alarma
+        // como un evento Modified, pero buscando al culpable solo con Restart Manager (sin
+        // muestreo de E/S: no hay un instante del cambio al que atribuirlo). Una que falte
+        // solo da alarma si se perdieron eventos en su raíz; si no, se recoloca en silencio.
+        // Las ilegibles y las que tienen un borrado pendiente se dejan para más tarde.
         // Se llama con _workLock tomado.
         private void Verify(string overflowRoot, bool allOverflowed)
         {
@@ -618,21 +902,27 @@ namespace ClamGuard
                 for (int i = 0; i < traps.Count; i++)
                 {
                     if (!IsTrap(traps[i], root)) continue;
-                    CanaryState state = _store.Check(traps[i]);
+                    if (_pendingDeletes.ContainsKey(traps[i])) continue;
+                    string error;
+                    CanaryState state = _store.Check(traps[i], out error);
                     if (state == CanaryState.Modified)
                     {
                         AppLog.Warn("Anti-ransomware: la verificación encontró alterada la trampa " + traps[i] + ".");
-                        HandleTrap(root, traps[i], null, TrapChange.Modified);
+                        HandleTrap(root, traps[i], null, TrapChange.Modified, false, false);
                     }
                     else if (state == CanaryState.Missing && overflowed)
                     {
                         AppLog.Warn("Anti-ransomware: falta la trampa " + traps[i] + " tras perder eventos.");
-                        HandleTrap(root, traps[i], null, TrapChange.Deleted, true);
+                        HandleTrap(root, traps[i], null, TrapChange.Deleted, true, false);
+                    }
+                    else if (state == CanaryState.Unreadable)
+                    {
+                        LogUnreadable(traps[i], error);
                     }
                 }
             }
             // Las que sigan faltando (sin desbordamiento) se recolocan en silencio.
-            _store.Ensure(existing);
+            _store.Ensure(existing, new List<string>(_pendingDeletes.Keys));
         }
 
         // ------------------------------------------------------------------
@@ -652,33 +942,36 @@ namespace ClamGuard
             }
         }
 
-        private static void RespondReal(RansomwareAlarm alarm)
+        private void RespondReal(RansomwareAlarm alarm)
         {
             string where = string.IsNullOrEmpty(alarm.CanaryPath) ? alarm.Root : alarm.CanaryPath;
             if (alarm.Action == ActionKilled)
             {
-                try
+                string clamAvDir = ClamAvDir();
+                string detail;
+                KillOutcome outcome = CulpritFinder.TerminateVerified(alarm.Pid, alarm.ImagePath, alarm.ProcessStartTime, clamAvDir, out detail);
+                if (outcome != KillOutcome.Exited)
                 {
-                    using (Process p = Process.GetProcessById(alarm.Pid))
-                    {
-                        Proc.Kill(p);
-                    }
-                }
-                catch (ArgumentException)
-                {
-                    // El proceso ya había terminado.
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Warn("Anti-ransomware: no se pudo terminar el proceso " + alarm.Pid + ": " + ex.Message);
+                    // Sin salida confirmada no se informa de corte ni se pone nada en cuarentena.
+                    alarm.Action = ActionWarned;
+                    alarm.Detail = KillFailedText + ": " + detail;
+                    AppLog.Warn("Anti-ransomware: no se pudo detener el proceso " + alarm.Pid + " (" + alarm.ImagePath + "): " + detail + ".");
+                    AppLog.Threat("Posible ransomware (" + alarm.Signature + ") en " + where + ". " + KillFailedText +
+                        " " + alarm.Pid + ". Programa: " + alarm.ImagePath + ".");
+                    StateStore.RecordThreat(where, alarm.Signature);
+                    ThreatHistory.Add(where, alarm.Signature, "aviso (no se pudo detener el proceso)", string.Empty);
+                    return;
                 }
 
-                QuarantineResult q = QuarantineStore.QuarantineFile(alarm.ImagePath, alarm.Signature);
+                // Nunca se pone en cuarentena un ejecutable de confianza (Windows, Program Files, firmado...).
+                QuarantineResult q = null;
+                bool trustedImage = CulpritFinder.IsTrustedImage(alarm.ImagePath, clamAvDir);
+                if (!trustedImage) q = QuarantineStore.QuarantineFile(alarm.ImagePath, alarm.Signature);
                 if (q == null || !q.Success)
                 {
                     // Sin cuarentena no queda registrada la amenaza: se registra aquí.
                     AppLog.Warn("Anti-ransomware: no se pudo poner en cuarentena " + alarm.ImagePath +
-                        (q == null ? string.Empty : ": " + q.Error));
+                        (trustedImage ? ": es un ejecutable de confianza." : (q == null ? string.Empty : ": " + q.Error)));
                     string path = string.IsNullOrEmpty(alarm.ImagePath) ? where : alarm.ImagePath;
                     StateStore.RecordThreat(path, alarm.Signature);
                     ThreatHistory.Add(path, alarm.Signature, "cortado (sin cuarentena)", string.Empty);

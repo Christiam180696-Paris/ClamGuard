@@ -7,6 +7,40 @@ using System.Text;
 
 namespace ClamGuard
 {
+    /// <summary>Proceso concreto: PID, hora de creación (FILETIME UTC) y ejecutable.</summary>
+    public sealed class ProcessIdentity
+    {
+        public int Pid;
+        public long StartTime;
+        public string Image;
+    }
+
+    /// <summary>Muestra de E/S de un proceso: bytes escritos y hora de creación.</summary>
+    public sealed class IoSample
+    {
+        public ulong Bytes;
+        public long StartTime;
+
+        public static IoSample Create(ulong bytes, long startTime)
+        {
+            IoSample s = new IoSample();
+            s.Bytes = bytes;
+            s.StartTime = startTime;
+            return s;
+        }
+    }
+
+    /// <summary>Resultado de cortar un proceso.</summary>
+    public enum KillOutcome
+    {
+        // Terminado y confirmado (la espera sobre su handle se señalizó).
+        Exited,
+        // No se cortó: no se pudo abrir o ya no es el mismo proceso o es de confianza.
+        NotVerified,
+        // Se pidió terminarlo pero sigue vivo tras la espera.
+        StillRunning
+    }
+
     /// <summary>
     /// Identifica qué proceso ha tocado una trampa (Restart Manager o mayor
     /// escritor a disco) y decide si ese proceso es de confianza.
@@ -18,6 +52,10 @@ namespace ClamGuard
         private const int ERROR_MORE_DATA = 234;
         private const int CCH_RM_SESSION_KEY = 32;
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        private const uint PROCESS_TERMINATE = 0x0001;
+        private const uint SYNCHRONIZE = 0x00100000;
+        private const uint WAIT_OBJECT_0 = 0;
+        private const uint KillWaitMs = 2000;
         private const double MinBytesPerSecond = 2.0 * 1024 * 1024;
         private const double DominanceFactor = 3.0;
 
@@ -61,18 +99,18 @@ namespace ClamGuard
             public ulong OtherTransferCount;
         }
 
-        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int RmStartSession(out uint pSessionHandle, int dwSessionFlags, StringBuilder strSessionKey);
 
-        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int RmRegisterResources(uint pSessionHandle, uint nFiles, string[] rgsFilenames,
             uint nApplications, IntPtr rgApplications, uint nServices, string[] rgsServiceNames);
 
-        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int RmGetList(uint dwSessionHandle, out uint pnProcInfoNeeded, ref uint pnProcInfo,
             [In, Out] RM_PROCESS_INFO[] rgAffectedApps, ref uint lpdwRebootReasons);
 
-        [DllImport("rstrtmgr.dll")]
+        [DllImport("rstrtmgr.dll", SetLastError = true)]
         private static extern int RmEndSession(uint pSessionHandle);
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -90,22 +128,47 @@ namespace ClamGuard
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool CloseHandle(IntPtr hObject);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetProcessTimes(IntPtr hProcess, out long lpCreationTime, out long lpExitTime,
+            out long lpKernelTime, out long lpUserTime);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
         /// <summary>
         /// PIDs de los procesos que tienen el archivo abierto (Restart Manager).
         /// Devuelve un array vacío si falla.
         /// </summary>
         public static int[] ProcessesUsing(string path)
         {
+            ProcessIdentity[] found = ProcessesUsingDetailed(path);
+            int[] pids = new int[found.Length];
+            for (int i = 0; i < found.Length; i++) pids[i] = found[i].Pid;
+            return pids;
+        }
+
+        /// <summary>
+        /// Procesos que tienen el archivo abierto (Restart Manager), con su hora de
+        /// creación (RM_UNIQUE_PROCESS.ProcessStartTime); Image queda a null.
+        /// Devuelve un array vacío si falla.
+        /// </summary>
+        public static ProcessIdentity[] ProcessesUsingDetailed(string path)
+        {
             uint session = 0;
             bool started = false;
             try
             {
-                if (string.IsNullOrEmpty(path)) return new int[0];
+                if (string.IsNullOrEmpty(path)) return new ProcessIdentity[0];
                 StringBuilder key = new StringBuilder(CCH_RM_SESSION_KEY + 1);
-                if (RmStartSession(out session, 0, key) != ERROR_SUCCESS) return new int[0];
+                if (RmStartSession(out session, 0, key) != ERROR_SUCCESS) return new ProcessIdentity[0];
                 started = true;
                 if (RmRegisterResources(session, 1, new string[] { path }, 0, IntPtr.Zero, 0, null) != ERROR_SUCCESS)
-                    return new int[0];
+                    return new ProcessIdentity[0];
 
                 uint needed = 0;
                 uint count = 0;
@@ -119,19 +182,25 @@ namespace ClamGuard
                     count = (uint)info.Length;
                     rc = RmGetList(session, out needed, ref count, info, ref reasons);
                 }
-                if (rc != ERROR_SUCCESS) return new int[0];
+                if (rc != ERROR_SUCCESS) return new ProcessIdentity[0];
 
-                List<int> pids = new List<int>();
+                List<ProcessIdentity> result = new List<ProcessIdentity>();
+                HashSet<int> seen = new HashSet<int>();
                 for (int i = 0; i < count && i < info.Length; i++)
                 {
                     int pid = info[i].Process.dwProcessId;
-                    if (pid > 0 && !pids.Contains(pid)) pids.Add(pid);
+                    if (pid <= 0 || !seen.Add(pid)) continue;
+                    ProcessIdentity p = new ProcessIdentity();
+                    p.Pid = pid;
+                    p.StartTime = ((long)info[i].Process.ProcessStartTime.dwHighDateTime << 32) |
+                        info[i].Process.ProcessStartTime.dwLowDateTime;
+                    result.Add(p);
                 }
-                return pids.ToArray();
+                return result.ToArray();
             }
             catch
             {
-                return new int[0];
+                return new ProcessIdentity[0];
             }
             finally
             {
@@ -148,6 +217,17 @@ namespace ClamGuard
         public static Dictionary<int, ulong> SampleWrites()
         {
             Dictionary<int, ulong> result = new Dictionary<int, ulong>();
+            foreach (KeyValuePair<int, IoSample> kv in SampleWritesTimed()) result[kv.Key] = kv.Value.Bytes;
+            return result;
+        }
+
+        /// <summary>
+        /// WriteTransferCount y hora de creación de cada proceso que se pueda abrir,
+        /// leídos con el mismo handle (así un PID reutilizado se distingue).
+        /// </summary>
+        public static Dictionary<int, IoSample> SampleWritesTimed()
+        {
+            Dictionary<int, IoSample> result = new Dictionary<int, IoSample>();
             Process[] all;
             try { all = Process.GetProcesses(); }
             catch { return result; }
@@ -162,7 +242,9 @@ namespace ClamGuard
                     try
                     {
                         IO_COUNTERS io;
-                        if (GetProcessIoCounters(h, out io)) result[pid] = io.WriteTransferCount;
+                        long created, exited, kernel, user;
+                        if (GetProcessIoCounters(h, out io) && GetProcessTimes(h, out created, out exited, out kernel, out user))
+                            result[pid] = IoSample.Create(io.WriteTransferCount, created);
                     }
                     finally
                     {
@@ -178,6 +260,33 @@ namespace ClamGuard
                 }
             }
             return result;
+        }
+
+        /// <summary>
+        /// Como PickTopWriter, pero solo con los procesos cuya hora de creación es la
+        /// misma en las dos muestras (un PID reutilizado entre medias no cuenta).
+        /// </summary>
+        public static int PickTopWriterTimed(Dictionary<int, IoSample> before, Dictionary<int, IoSample> after, double seconds, Func<int, bool> eligible)
+        {
+            try
+            {
+                if (before == null || after == null) return 0;
+                Dictionary<int, ulong> b = new Dictionary<int, ulong>();
+                Dictionary<int, ulong> a = new Dictionary<int, ulong>();
+                foreach (KeyValuePair<int, IoSample> kv in after)
+                {
+                    IoSample prev;
+                    if (kv.Value == null || !before.TryGetValue(kv.Key, out prev) || prev == null) continue;
+                    if (kv.Value.StartTime == 0 || prev.StartTime != kv.Value.StartTime) continue;
+                    b[kv.Key] = prev.Bytes;
+                    a[kv.Key] = kv.Value.Bytes;
+                }
+                return PickTopWriter(b, a, seconds, eligible);
+            }
+            catch
+            {
+                return 0;
+            }
         }
 
         /// <summary>
@@ -227,26 +336,117 @@ namespace ClamGuard
         /// </summary>
         public static string ImagePath(int pid)
         {
+            ProcessIdentity id = Identify(pid);
+            return id == null ? null : id.Image;
+        }
+
+        /// <summary>
+        /// Ejecutable y hora de creación del proceso, leídos con un mismo handle; null si
+        /// no se puede abrir o falta alguno de los dos.
+        /// </summary>
+        public static ProcessIdentity Identify(int pid)
+        {
+            if (pid <= 0) return null;
+            IntPtr h = IntPtr.Zero;
             try
             {
-                IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
                 if (h == IntPtr.Zero) return null;
-                try
-                {
-                    StringBuilder sb = new StringBuilder(1024);
-                    uint size = (uint)sb.Capacity;
-                    if (!QueryFullProcessImageName(h, 0, sb, ref size)) return null;
-                    return sb.ToString();
-                }
-                finally
-                {
-                    CloseHandle(h);
-                }
+                string image = QueryImage(h);
+                long start = QueryStartTime(h);
+                if (image == null || start == 0) return null;
+                ProcessIdentity id = new ProcessIdentity();
+                id.Pid = pid;
+                id.StartTime = start;
+                id.Image = image;
+                return id;
             }
             catch
             {
                 return null;
             }
+            finally
+            {
+                if (h != IntPtr.Zero) CloseHandle(h);
+            }
+        }
+
+        /// <summary>
+        /// Corta el proceso solo si sigue siendo el que se detectó. Abre el proceso una
+        /// vez (el handle fija el PID) y, con ese handle, comprueba que el ejecutable sea
+        /// el mismo, que la hora de creación sea la misma y que no sea de confianza; solo
+        /// entonces lo termina y espera hasta 2 s a que salga. Nunca lanza.
+        /// </summary>
+        public static KillOutcome TerminateVerified(int pid, string expectedImage, long expectedStartTime, string clamAvDir, out string detail)
+        {
+            detail = null;
+            if (pid <= 4 || string.IsNullOrEmpty(expectedImage) || expectedStartTime == 0)
+            {
+                detail = "faltan datos del proceso detectado";
+                return KillOutcome.NotVerified;
+            }
+            IntPtr h = IntPtr.Zero;
+            try
+            {
+                h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, pid);
+                if (h == IntPtr.Zero)
+                {
+                    detail = "no se pudo abrir el proceso (error " + Marshal.GetLastWin32Error() + ")";
+                    return KillOutcome.NotVerified;
+                }
+                string image = QueryImage(h);
+                if (image == null || !string.Equals(image, expectedImage, StringComparison.OrdinalIgnoreCase))
+                {
+                    detail = "el ejecutable ya no es el detectado (" + (image ?? "desconocido") + ")";
+                    return KillOutcome.NotVerified;
+                }
+                long start = QueryStartTime(h);
+                if (start == 0 || start != expectedStartTime)
+                {
+                    detail = "el PID corresponde ya a otro proceso (hora de inicio distinta)";
+                    return KillOutcome.NotVerified;
+                }
+                if (IsTrustedImage(image, clamAvDir))
+                {
+                    detail = "el ejecutable es de confianza";
+                    return KillOutcome.NotVerified;
+                }
+                if (!TerminateProcess(h, 1))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    // Si ya había salido, el handle está señalizado: cuenta como terminado.
+                    if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) return KillOutcome.Exited;
+                    detail = "TerminateProcess falló (error " + error + ")";
+                    return KillOutcome.StillRunning;
+                }
+                if (WaitForSingleObject(h, KillWaitMs) == WAIT_OBJECT_0) return KillOutcome.Exited;
+                detail = "el proceso sigue en marcha tras " + (KillWaitMs / 1000) + " s";
+                return KillOutcome.StillRunning;
+            }
+            catch (Exception ex)
+            {
+                detail = ex.Message;
+                return KillOutcome.NotVerified;
+            }
+            finally
+            {
+                if (h != IntPtr.Zero) CloseHandle(h);
+            }
+        }
+
+        private static string QueryImage(IntPtr h)
+        {
+            StringBuilder sb = new StringBuilder(1024);
+            uint size = (uint)sb.Capacity;
+            if (!QueryFullProcessImageName(h, 0, sb, ref size)) return null;
+            return sb.ToString();
+        }
+
+        private static long QueryStartTime(IntPtr h)
+        {
+            long created, exited, kernel, user;
+            if (!GetProcessTimes(h, out created, out exited, out kernel, out user)) return 0;
+            return created;
         }
 
         /// <summary>

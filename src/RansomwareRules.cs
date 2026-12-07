@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 
 namespace ClamGuard
 {
@@ -17,13 +18,16 @@ namespace ClamGuard
     {
         Ignore,
         RecreateQuietly,
-        Alarm
+        Alarm,
+        // Borrado con poca actividad todavia: se decide al cerrar la ventana (+10 s).
+        Defer
     }
 
     // Reglas puras de decision: no leen el reloj ni tocan el disco.
     public static class RansomwareRules
     {
-        // Actividad reciente a partir de la cual un borrado de trampa se considera sospechoso.
+        // Archivos distintos cambiados o renombrados alrededor de un borrado de trampa
+        // a partir de los cuales el borrado se considera sospechoso.
         public const int DeleteActivityThreshold = 5;
 
         public static TrapDecision Decide(TrapChange change, int recentActivity)
@@ -40,6 +44,19 @@ namespace ClamGuard
                 default:
                     return TrapDecision.Ignore;
             }
+        }
+
+        /// <summary>
+        /// Borrado de una trampa (spec 5.3). <paramref name="activity"/> son los archivos
+        /// distintos cambiados o renombrados en [borrado - 10 s, borrado + 10 s] vistos hasta
+        /// ahora; <paramref name="windowComplete"/> indica si ya paso borrado + 10 s;
+        /// <paramref name="recycled"/>, si se encontro en la Papelera (borrado del usuario).
+        /// </summary>
+        public static TrapDecision DecideDeleted(int activity, bool windowComplete, bool recycled)
+        {
+            if (recycled) return TrapDecision.RecreateQuietly;
+            if (activity >= DeleteActivityThreshold) return TrapDecision.Alarm;
+            return windowComplete ? TrapDecision.RecreateQuietly : TrapDecision.Defer;
         }
 
         // Eventos que no deben contar como actividad: temporales de Office, .tmp, .git y las propias trampas.
@@ -69,6 +86,54 @@ namespace ClamGuard
             return !string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         }
 
+        // True si la ruta esta dentro de una carpeta $Recycle.Bin (destino de "enviar a la Papelera").
+        public static bool IsInRecycleBin(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string normalized = path.Replace('/', '\\');
+            return normalized.IndexOf("\\$Recycle.Bin\\", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// Ruta original guardada en un archivo $I de la Papelera, o null si el formato no
+        /// es reconocible. Version 1 (Vista a 8.1): cabecera de 24 bytes y 260 caracteres
+        /// UTF-16 fijos. Version 2 (Windows 10+): cabecera de 24 bytes, longitud (int32, en
+        /// caracteres con el nulo final) y la ruta UTF-16.
+        /// </summary>
+        public static string RecycleInfoPath(byte[] data)
+        {
+            try
+            {
+                if (data == null || data.Length < 24) return null;
+                long version = BitConverter.ToInt64(data, 0);
+                string path;
+                if (version == 1)
+                {
+                    int len = Math.Min(520, data.Length - 24);
+                    path = Encoding.Unicode.GetString(data, 24, len - (len % 2));
+                }
+                else if (version == 2)
+                {
+                    if (data.Length < 28) return null;
+                    int chars = BitConverter.ToInt32(data, 24);
+                    if (chars <= 0 || chars > 32767) return null;
+                    int bytes = Math.Min(chars * 2, data.Length - 28);
+                    path = Encoding.Unicode.GetString(data, 28, bytes - (bytes % 2));
+                }
+                else
+                {
+                    return null;
+                }
+                int nul = path.IndexOf('\0');
+                if (nul >= 0) path = path.Substring(0, nul);
+                return path.Length == 0 ? null : path;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         static string SafeExtension(string path)
         {
             if (string.IsNullOrEmpty(path)) return string.Empty;
@@ -85,55 +150,119 @@ namespace ClamGuard
         }
     }
 
-    // Eventos de archivos por raiz vigilada, para saber si habia actividad alrededor de un instante.
+    // Archivos cambiados por raiz vigilada, para saber cuantos archivos distintos se
+    // tocaron alrededor de un instante. Conserva 3 ventanas de historia para poder
+    // decidir un borrado diferido (ventana completa [borrado - v, borrado + v]).
     public sealed class ActivityWindow
     {
-        // Tope por raiz para no crecer sin limite si nadie consulta.
+        // Tope por raiz para no crecer sin limite en raices muy activas.
         const int MaxPerRoot = 20000;
 
+        struct Entry
+        {
+            public DateTime Utc;
+            public string Path;
+        }
+
         readonly TimeSpan window;
+        readonly TimeSpan retention;
         readonly object sync = new object();
-        readonly Dictionary<string, List<DateTime>> events =
-            new Dictionary<string, List<DateTime>>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, Queue<Entry>> events =
+            new Dictionary<string, Queue<Entry>>(StringComparer.OrdinalIgnoreCase);
 
         public ActivityWindow(TimeSpan window)
         {
             this.window = window;
+            this.retention = TimeSpan.FromTicks(window.Ticks * 3);
         }
 
-        public void Add(string root, DateTime utc)
+        // Anota un cambio o renombrado de un archivo y descarta lo que ya no puede contar.
+        public void Add(string root, string path, DateTime utc)
         {
             if (root == null) return;
             lock (sync)
             {
-                List<DateTime> list;
-                if (!events.TryGetValue(root, out list))
+                Queue<Entry> q;
+                if (!events.TryGetValue(root, out q))
                 {
-                    list = new List<DateTime>();
-                    events[root] = list;
+                    q = new Queue<Entry>();
+                    events[root] = q;
                 }
-                list.Add(utc);
-                if (list.Count > MaxPerRoot) list.RemoveRange(0, list.Count - MaxPerRoot);
+                Entry e;
+                e.Utc = utc;
+                e.Path = path ?? string.Empty;
+                q.Enqueue(e);
+                DateTime oldest = utc - retention;
+                while (q.Count > 0 && (q.Peek().Utc < oldest || q.Count > MaxPerRoot)) q.Dequeue();
             }
         }
 
-        // Cuenta los eventos en [center - window, center + window] y descarta los anteriores.
+        // Archivos distintos anotados en [center - window, center + window].
         public int Count(string root, DateTime centerUtc)
         {
             if (root == null) return 0;
             lock (sync)
             {
-                List<DateTime> list;
-                if (!events.TryGetValue(root, out list)) return 0;
+                Queue<Entry> q;
+                if (!events.TryGetValue(root, out q)) return 0;
                 DateTime from = centerUtc - window;
                 DateTime to = centerUtc + window;
-                list.RemoveAll(delegate(DateTime t) { return t < from; });
-                int n = 0;
-                foreach (DateTime t in list)
+                HashSet<string> distinct = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (Entry e in q)
                 {
-                    if (t <= to) n++;
+                    if (e.Utc >= from && e.Utc <= to) distinct.Add(e.Path);
                 }
-                return n;
+                return distinct.Count;
+            }
+        }
+
+        // Entradas guardadas para una raiz (para comprobar la poda).
+        public int Stored(string root)
+        {
+            if (root == null) return 0;
+            lock (sync)
+            {
+                Queue<Entry> q;
+                return events.TryGetValue(root, out q) ? q.Count : 0;
+            }
+        }
+    }
+
+    // Limita algo (un aviso, una verificacion) a una vez por clave y periodo.
+    public sealed class KeyedThrottle
+    {
+        readonly TimeSpan period;
+        readonly object sync = new object();
+        readonly Dictionary<string, DateTime> last =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        public KeyedThrottle(TimeSpan period)
+        {
+            this.period = period;
+        }
+
+        // True (y se anota) si para esta clave no hubo nada en el ultimo periodo.
+        public bool Allow(string key, DateTime utc)
+        {
+            if (key == null) key = string.Empty;
+            lock (sync)
+            {
+                DateTime prev;
+                if (last.TryGetValue(key, out prev) && utc - prev < period && utc >= prev) return false;
+                last[key] = utc;
+                if (last.Count > 10000) last.Clear();
+                return true;
+            }
+        }
+
+        // True si Allow devolveria true ahora, sin anotar nada.
+        public bool WouldAllow(string key, DateTime utc)
+        {
+            if (key == null) key = string.Empty;
+            lock (sync)
+            {
+                DateTime prev;
+                return !(last.TryGetValue(key, out prev) && utc - prev < period && utc >= prev);
             }
         }
     }

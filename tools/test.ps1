@@ -439,6 +439,7 @@ Remove-Item $path
 Section 'Anti-ransomware: trampas'
 $tag = [ClamGuard.CanaryStore]::MachineTag()
 Check 'Etiqueta de equipo saneada' ($tag -match '^[A-Za-z0-9-]+$')
+Check 'La etiqueta lleva un sufijo unico del equipo (MachineGuid)' ($tag -match '-[0-9a-f]{4}$') $tag
 $names = [ClamGuard.CanaryStore]::CanaryNames('PC-1')
 Check 'Nombres de trampa' ($names[0] -eq '!!!ClamGuard-no-tocar-PC-1.docx' -and $names[1] -eq '~~~ClamGuard-no-tocar-PC-1.xlsx')
 Check 'Patron de trampa de cualquier equipo' ([ClamGuard.CanaryStore]::IsCanaryName('~~~ClamGuard-no-tocar-OTRO.xlsx'))
@@ -465,10 +466,57 @@ Remove-Item $c0 -Force
 Check 'Trampa ausente' ($store.Check($c0) -eq [ClamGuard.CanaryState]::Missing)
 $store.Recreate($c0)
 Check 'Trampa recreada intacta' ($store.Check($c0) -eq [ClamGuard.CanaryState]::Intact)
+function Set-Bytes([string]$p, [byte[]]$b) { $f = [IO.File]::Open($p, 'Open', 'ReadWrite', 'ReadWrite'); try { $f.SetLength(0); $f.Write($b, 0, $b.Length) } finally { $f.Dispose() } }
+$oldCopy = [IO.File]::ReadAllBytes($c0)
+$store.Recreate($c0)
+Check 'Recrear da exactamente los mismos bytes' ([Convert]::ToBase64String($oldCopy) -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($c0)))
+Check 'Contenido de 4 a 7 KB con cabecera ZIP' ($oldCopy.Length -ge 4096 -and $oldCopy.Length -le 7168 -and $oldCopy[0] -eq 0x50 -and $oldCopy[1] -eq 0x4B)
+Set-Bytes $c0 ([byte[]](1..100))
+Check 'Trampa sobrescrita: modificada' ($store.Check($c0) -eq [ClamGuard.CanaryState]::Modified)
+Set-Bytes $c0 $oldCopy
+Check 'Restaurar una copia antigua de la trampa: intacta' ($store.Check($c0) -eq [ClamGuard.CanaryState]::Intact)
+$store2 = New-Object ClamGuard.CanaryStore((Join-Path $work 'canaries-copia.txt'), 'PC-1')
+[void]$store2.Ensure($cr)
+Check 'Otro manifiesto con la misma etiqueta adopta la trampa existente' ($store2.Check($c0) -eq [ClamGuard.CanaryState]::Intact)
+$lockFs = [IO.File]::Open($c0, 'Open', 'ReadWrite', 'None')
+try { $lockedState = $store.Check($c0) } finally { $lockFs.Dispose() }
+Check 'Trampa bloqueada en exclusiva: ilegible, no modificada' ($lockedState -eq [ClamGuard.CanaryState]::Unreadable) ([string]$lockedState)
+Check 'Al liberarla vuelve a estar intacta' ($store.Check($c0) -eq [ClamGuard.CanaryState]::Intact)
 $foreign = Join-Path $r1 '!!!ClamGuard-no-tocar-OTRO.docx'; Set-Content $foreign 'x'
 Check 'Trampa de otro equipo detectada como ajena' ($store.IsForeignCanary($foreign) -and -not $store.IsOwnCanary($foreign))
 $store.RemoveAll()
 Check 'RemoveAll borra las trampas propias' (-not (Test-Path $c0) -and (Test-Path $foreign))
+$mig = Join-Path $work 'canary\Mig'; New-Item -ItemType Directory $mig -Force | Out-Null
+$ml = New-Object 'System.Collections.Generic.List[string]'; $ml.Add($mig)
+$mm = Join-Path $work 'mig-canaries.txt'
+$oldStore = New-Object ClamGuard.CanaryStore($mm, 'PC-1'); [void]$oldStore.Ensure($ml)
+$oldTrap = Join-Path $mig '!!!ClamGuard-no-tocar-PC-1.docx'
+$alien = Join-Path $mig '!!!ClamGuard-no-tocar-OTRO-12ab.docx'; Set-Content $alien 'x'
+$newStore = New-Object ClamGuard.CanaryStore($mm, 'PC-1-ab12'); [void]$newStore.Ensure($ml)
+Check 'Las trampas propias con la etiqueta antigua se retiran' ((-not (Test-Path $oldTrap)) -and -not ($newStore.All() -contains $oldTrap))
+Check 'Se crean las de la etiqueta nueva' (Test-Path (Join-Path $mig '!!!ClamGuard-no-tocar-PC-1-ab12.docx'))
+Check 'Las trampas de otros equipos no se tocan' (Test-Path $alien)
+$newStore.RemoveAll()
+# Espera por carpeta cuando no se pueden crear las trampas (1 h, 6 h, 24 h)
+$bo = Join-Path $work 'canary\Bloq'; New-Item -ItemType Directory $bo -Force | Out-Null
+$boTrap = Join-Path $bo '!!!ClamGuard-no-tocar-PC-1.docx'
+New-Item -ItemType Directory $boTrap -Force | Out-Null
+$bl = New-Object 'System.Collections.Generic.List[string]'; $bl.Add($bo)
+$bs = New-Object ClamGuard.CanaryStore((Join-Path $work 'bo-canaries.txt'), 'PC-1')
+$global:cgBoNow = [DateTime]::UtcNow
+$bs.UtcNow = [Func[DateTime]]{ $global:cgBoNow }
+[void]$bs.Ensure($bl)
+Check 'No se puede crear la trampa: espera de 1 h' ([Math]::Abs(($bs.CreateBackoffUntil($bo) - $global:cgBoNow).TotalHours - 1) -lt 0.01)
+$global:cgBoNow = $global:cgBoNow.AddMinutes(61)
+[void]$bs.Ensure($bl)
+Check 'Segundo fallo: espera de 6 h' ([Math]::Abs(($bs.CreateBackoffUntil($bo) - $global:cgBoNow).TotalHours - 6) -lt 0.01)
+Remove-Item $boTrap -Force
+[void]$bs.Ensure($bl)
+Check 'Durante la espera no se reintenta' (-not (Test-Path $boTrap))
+$global:cgBoNow = $global:cgBoNow.AddHours(7)
+[void]$bs.Ensure($bl)
+Check 'Pasada la espera se crea y se olvida la espera' ((Test-Path $boTrap) -and $bs.CreateBackoffUntil($bo) -eq [DateTime]::MinValue)
+$bs.RemoveAll()
 
 Section 'Anti-ransomware: reglas'
 $R = [ClamGuard.RansomwareRules]; $C = [ClamGuard.TrapChange]; $D = [ClamGuard.TrapDecision]
@@ -483,10 +531,52 @@ Check 'Cambio de extension' ($R::IsExtensionChange('C:\d\a.jpg', 'C:\d\a.jpg.loc
 Check 'Mismo nombre de extension no cuenta' (-not $R::IsExtensionChange('C:\d\a.JPG', 'C:\d\b.jpg'))
 $t0 = [DateTime]::UtcNow
 $aw = New-Object ClamGuard.ActivityWindow([TimeSpan]::FromSeconds(10))
-1..5 | ForEach-Object { $aw.Add('C:\d', $t0.AddSeconds($_)) }
-$aw.Add('C:\d', $t0.AddSeconds(-30))
+$aw.Add('C:\d', 'C:\d\viejo.txt', $t0.AddSeconds(-30))
+1..5 | ForEach-Object { $aw.Add('C:\d', "C:\d\f$_.txt", $t0.AddSeconds($_)) }
 Check 'Ventana de actividad cuenta solo +-10 s' ($aw.Count('C:\d', $t0) -eq 5)
 Check 'Ventana de actividad separa raices' ($aw.Count('C:\otra', $t0) -eq 0)
+$awd = New-Object ClamGuard.ActivityWindow([TimeSpan]::FromSeconds(10))
+1..10 | ForEach-Object { $awd.Add('C:\d', 'C:\d\mismo.docx', $t0.AddMilliseconds($_ * 100)) }
+Check 'Actividad: el mismo archivo cambiado 10 veces cuenta 1' ($awd.Count('C:\d', $t0) -eq 1)
+1..4 | ForEach-Object { $awd.Add('C:\d', "C:\d\otro$_.docx", $t0.AddSeconds(8)) }
+Check 'Actividad: cuenta archivos distintos' ($awd.Count('C:\d', $t0) -eq 5)
+Check 'Actividad posterior al borrado cuenta en la ventana' ($awd.Count('C:\d', $t0.AddSeconds(-1)) -eq 5)
+$awp = New-Object ClamGuard.ActivityWindow([TimeSpan]::FromSeconds(10))
+1..100 | ForEach-Object { $awp.Add('C:\d', "C:\d\a$_.txt", $t0) }
+$awp.Add('C:\d', 'C:\d\tarde.txt', $t0.AddSeconds(31))
+Check 'Actividad: Add poda lo que ya no puede contar' ($awp.Stored('C:\d') -eq 1)
+$awc = New-Object ClamGuard.ActivityWindow([TimeSpan]::FromSeconds(10))
+for ($i = 0; $i -lt 20010; $i++) { $awc.Add('C:\d', 'C:\d\x.txt', $t0) }
+Check 'Actividad: tope por raiz' ($awc.Stored('C:\d') -eq 20000)
+Check 'Borrado con poca actividad aun: se aplaza' ($R::DecideDeleted(4, $false, $false) -eq $D::Defer)
+Check 'Borrado con actividad: alarma sin esperar' ($R::DecideDeleted(5, $false, $false) -eq $D::Alarm)
+Check 'Borrado: al cerrar la ventana sin actividad, recrear' ($R::DecideDeleted(4, $true, $false) -eq $D::RecreateQuietly)
+Check 'Borrado: actividad tardia dentro de la ventana, alarma' ($R::DecideDeleted(6, $true, $false) -eq $D::Alarm)
+Check 'Borrado enviado a la Papelera: recrear aunque haya actividad' ($R::DecideDeleted(9, $true, $true) -eq $D::RecreateQuietly)
+$th = New-Object ClamGuard.KeyedThrottle([TimeSpan]::FromMinutes(10))
+$thOk = $th.Allow('C:\d', $t0) -and -not $th.Allow('C:\d', $t0.AddMinutes(1)) -and $th.Allow('C:\e', $t0.AddMinutes(1)) -and $th.Allow('C:\d', $t0.AddMinutes(11))
+Check 'Limitador por raiz (avisos de desbordamiento)' $thOk
+function New-RecycleInfo([string]$p, [int]$ver) {
+    $ms = New-Object IO.MemoryStream; $bw = New-Object IO.BinaryWriter($ms)
+    $bw.Write([long]$ver); $bw.Write([long]1234); $bw.Write([DateTime]::UtcNow.ToFileTimeUtc())
+    $chars = [Text.Encoding]::Unicode.GetBytes($p + [char]0)
+    if ($ver -eq 2) { $bw.Write([int]($p.Length + 1)); $bw.Write($chars) }
+    else { $buf = New-Object byte[] 520; [Array]::Copy($chars, $buf, [Math]::Min(520, $chars.Length)); $bw.Write($buf) }
+    $bw.Flush(); return ,$ms.ToArray()
+}
+Check 'Papelera: ruta original de un $I (Windows 10)' ($R::RecycleInfoPath((New-RecycleInfo 'C:\d\a.docx' 2)) -eq 'C:\d\a.docx')
+Check 'Papelera: ruta original de un $I (Windows 7)' ($R::RecycleInfoPath((New-RecycleInfo 'C:\d\b.docx' 1)) -eq 'C:\d\b.docx')
+Check 'Papelera: datos no validos' ($null -eq $R::RecycleInfoPath([byte[]](1, 2, 3)))
+Check 'Papelera: ruta dentro de $Recycle.Bin' ($R::IsInRecycleBin('D:\$Recycle.Bin\S-1-5-21-1\$R1.docx') -and -not $R::IsInRecycleBin('D:\docs\a.docx'))
+$rbRoot = Join-Path $work 'rbtest\$Recycle.Bin'; $rbSid = Join-Path $rbRoot 'S-1-5-21-1-2-3-1001'
+New-Item -ItemType Directory $rbSid -Force | Out-Null
+$rbTrap = Join-Path $work 'rbtest\Docs\!!!ClamGuard-no-tocar-PC-1.docx'
+[IO.File]::WriteAllBytes((Join-Path $rbSid '$IAB12CD.docx'), (New-RecycleInfo $rbTrap 2))
+$G = [ClamGuard.RansomwareGuard]; $nowU = [DateTime]::UtcNow
+Check 'Papelera: se encuentra el $I de la trampa en la ventana' ($G::FindRecycledDelete($rbRoot, $rbTrap, $nowU.AddSeconds(-10), $nowU.AddSeconds(10)))
+Check 'Papelera: otra ruta no cuenta' (-not $G::FindRecycledDelete($rbRoot, (Join-Path $work 'rbtest\Docs\otra.docx'), $nowU.AddSeconds(-10), $nowU.AddSeconds(10)))
+Check 'Papelera: fuera de la ventana no cuenta' (-not $G::FindRecycledDelete($rbRoot, $rbTrap, $nowU.AddHours(1), $nowU.AddHours(2)))
+Check 'Papelera: carpeta inexistente no lanza' (-not $G::FindRecycledDelete((Join-Path $work 'nada'), $rbTrap, $nowU.AddSeconds(-10), $nowU.AddSeconds(10)))
 $bd = New-Object ClamGuard.BurstDetector(20, [TimeSpan]::FromSeconds(10), [TimeSpan]::FromMinutes(10))
 $hits = 0; for ($i = 0; $i -lt 40; $i++) { if ($bd.AddRename('C:\d', $t0.AddMilliseconds($i * 100))) { $hits++ } }
 Check 'Rafaga: un solo aviso dentro del cooldown' ($hits -eq 1)
@@ -504,7 +594,12 @@ $CF = [ClamGuard.CulpritFinder]
 $held = Join-Path $work 'held.docx'; Set-Content $held 'x'
 $fs = [IO.File]::Open($held, 'Open', 'ReadWrite', 'None')
 $pids = $CF::ProcessesUsing($held)
+$rmd = @($CF::ProcessesUsingDetailed($held) | Where-Object { $_.Pid -eq $PID })
 $fs.Dispose()
+$me = $CF::Identify($PID)
+$myStart = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToFileTimeUtc()
+Check 'Identify: ejecutable y hora de inicio del propio proceso' ($me -ne $null -and $me.Image -like '*powershell.exe' -and $me.StartTime -eq $myStart)
+Check 'Restart Manager da la misma hora de inicio que GetProcessTimes' ($rmd.Count -eq 1 -and $rmd[0].StartTime -eq $me.StartTime)
 Check 'Restart Manager encuentra al proceso que tiene el archivo abierto' ($pids -contains $PID)
 Check 'Restart Manager con archivo libre no devuelve nada' ($CF::ProcessesUsing($held).Length -eq 0)
 Check 'Restart Manager con ruta inexistente no lanza' ($CF::ProcessesUsing((Join-Path $work 'nada.docx')).Length -eq 0)
@@ -529,6 +624,19 @@ Check 'Un exe sin firma en carpeta de usuario no es de confianza' (-not $CF::IsT
 $signedCopy = Join-Path $work 'firmado.exe'; Copy-Item (Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe') $signedCopy
 Check 'Un exe con firma valida fuera de Windows es de confianza' ($CF::IsTrustedImage($signedCopy, $null))
 Check 'Ruta vacia cuenta como de confianza' ($CF::IsTrustedImage($null, $null))
+$sdt = [System.Collections.Generic.Dictionary`2].MakeGenericType([int], [ClamGuard.IoSample])
+$tb = [Activator]::CreateInstance($sdt); $ta = [Activator]::CreateInstance($sdt)
+$tb[10] = [ClamGuard.IoSample]::Create(0, 111); $ta[10] = [ClamGuard.IoSample]::Create(10MB, 111)
+$tb[20] = [ClamGuard.IoSample]::Create(0, 222); $ta[20] = [ClamGuard.IoSample]::Create(1MB, 222)
+Check 'Muestreo por (PID, inicio): mayor escritor claro' ($CF::PickTopWriterTimed($tb, $ta, 1.0, $all) -eq 10)
+$ta[10] = [ClamGuard.IoSample]::Create(10MB, 999)
+Check 'PID reutilizado entre las dos muestras: no es culpable' ($CF::PickTopWriterTimed($tb, $ta, 1.0, $all) -eq 0)
+# Corte verificado sobre el propio proceso: todas las comprobaciones lo rechazan, nunca se corta.
+$kd = $null
+Check 'Corte: ejecutable distinto, no se corta' ($CF::TerminateVerified($PID, 'C:\otro\malo.exe', $me.StartTime, $null, [ref]$kd) -eq [ClamGuard.KillOutcome]::NotVerified) $kd
+Check 'Corte: hora de inicio distinta (PID reutilizado), no se corta' ($CF::TerminateVerified($PID, $me.Image, $me.StartTime + 1, $null, [ref]$kd) -eq [ClamGuard.KillOutcome]::NotVerified) $kd
+Check 'Corte: ejecutable de confianza, no se corta aunque coincida todo' (($CF::TerminateVerified($PID, $me.Image, $me.StartTime, $null, [ref]$kd) -eq [ClamGuard.KillOutcome]::NotVerified) -and $kd -like '*confianza*') $kd
+Check 'Corte: sin hora de inicio no se corta' ($CF::TerminateVerified($PID, $me.Image, 0, $null, [ref]$kd) -eq [ClamGuard.KillOutcome]::NotVerified)
 Check 'Explorer es de confianza silenciosa' ($CF::IsQuietTrusted((Join-Path $env:WINDIR 'explorer.exe')))
 $prof = [ClamGuard.AppPaths]::UserProfileDirectories()[0]
 Check 'OneDrive por usuario es de confianza silenciosa' ($CF::IsQuietTrusted((Join-Path $prof 'AppData\Local\Microsoft\OneDrive\OneDrive.exe')))
@@ -542,27 +650,57 @@ Section 'Anti-ransomware: orquestador'
 $gRoot = Join-Path $work 'guard\Docs'; New-Item -ItemType Directory $gRoot -Force | Out-Null
 $cts = New-Object System.Threading.CancellationTokenSource
 $cfg = New-Object ClamGuard.AppSettings
-$guard = $null
+$guard = $null; $gk = $null; $gf = $null
 function Wait-Until([scriptblock]$cond, [int]$ms = 8000) { $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.ElapsedMilliseconds -lt $ms) { if (& $cond) { return $true }; Start-Sleep -Milliseconds 200 }; return $false }
+function TrapAlarms([string]$trap) { return @($guard.RecordedAlarms() | Where-Object { $_.CanaryPath -eq $trap }) }
 try {
     $guard = [ClamGuard.RansomwareGuard]::ForTesting($cfg, $cts.Token, (Join-Path $work 'guard-canaries.txt'))
     $gl = New-Object 'System.Collections.Generic.List[string]'; $gl.Add($gRoot)
     # Raices extra para las pruebas de verificacion (una por caso: las alarmas se agrupan por raiz).
-    $vRoots = @('V1', 'V2', 'V3') | ForEach-Object { $p = Join-Path $work ('guard' + $_); New-Item -ItemType Directory $p -Force | Out-Null; $gl.Add($p); $p }
+    $vRoots = @('V1', 'V2', 'V3', 'V4') | ForEach-Object { $p = Join-Path $work ('guard' + $_); New-Item -ItemType Directory $p -Force | Out-Null; $gl.Add($p); $p }
+    # Raices de los borrados diferidos, con archivos ya creados (sin eventos) para generar actividad despues.
+    $gD = Join-Path $work 'guardD'; $gR = Join-Path $work 'guardR'
+    foreach ($d in @($gD, $gR)) { New-Item -ItemType Directory $d -Force | Out-Null; $gl.Add($d); 1..6 | ForEach-Object { Set-Content (Join-Path $d "act$_.txt") 'a' } }
+    1..6 | ForEach-Object { Set-Content (Join-Path $gRoot "borrar$_.txt") 'b' }
+    $rbGuard = Join-Path $work 'rbguard\$Recycle.Bin'; $rbGuardSid = Join-Path $rbGuard 'S-1-5-21-9-9-9-1001'
+    New-Item -ItemType Directory $rbGuardSid -Force | Out-Null
+    $guard.RecycleBinRoot = $rbGuard
     $guard.Start(); $guard.UpdateRoots($gl)
-    $tag = [ClamGuard.CanaryStore]::MachineTag(); $gc = Join-Path $gRoot ([ClamGuard.CanaryStore]::CanaryNames($tag)[0])
-    Check 'El orquestador crea las trampas' (Test-Path $gc)
+    $tag = [ClamGuard.CanaryStore]::MachineTag(); $trapName = [ClamGuard.CanaryStore]::CanaryNames($tag)[0]
+    $gc = Join-Path $gRoot $trapName; $dTrap = Join-Path $gD $trapName; $rTrap = Join-Path $gR $trapName
+    Check 'El orquestador crea las trampas' ((Test-Path $gc) -and (Test-Path $dTrap) -and (Test-Path $rTrap))
+
+    # Borrado con otros archivos BORRADOS alrededor (no cuentan) y borrado enviado a la Papelera
+    # con actividad: los dos se recrean sin alarma, y solo despues de decidir.
+    1..6 | ForEach-Object { Remove-Item (Join-Path $gRoot "borrar$_.txt") -Force }
     Remove-Item $gc -Force
-    Check 'Borrado sin actividad: se recrea sin alarma' ((Wait-Until { Test-Path $gc }) -and @($guard.RecordedAlarms()).Count -eq 0)
+    Remove-Item $rTrap -Force
+    [IO.File]::WriteAllBytes((Join-Path $rbGuardSid '$IRB0001.docx'), (New-RecycleInfo $rTrap 2))
+    1..6 | ForEach-Object { Add-Content (Join-Path $gR "act$_.txt") 'cambio' }
+    Start-Sleep -Milliseconds 2500
+    Check 'Borrado sin actividad: no se recrea antes de decidir' ((-not (Test-Path $gc)) -and $guard.PendingDeleteCount -ge 1)
+    Check 'Borrado sin actividad (otros borrados no cuentan): se recrea sin alarma' ((Wait-Until { Test-Path $gc } 20000) -and (TrapAlarms $gc).Count -eq 0)
+    Check 'Borrado enviado a la Papelera con actividad: se recrea sin alarma' ((Wait-Until { Test-Path $rTrap } 20000) -and (TrapAlarms $rTrap).Count -eq 0)
+
+    # Borrado diferido: actividad que llega DESPUES del borrado, dentro de la ventana -> alarma.
+    Remove-Item $dTrap -Force
+    Start-Sleep -Milliseconds 1500
+    $dEarly = (TrapAlarms $dTrap).Count
+    1..6 | ForEach-Object { Add-Content (Join-Path $gD "act$_.txt") 'cifrado' }
+    Check 'Borrado con actividad posterior en la ventana: alarma (decision diferida)' ($dEarly -eq 0 -and (Wait-Until { (TrapAlarms $dTrap).Count -ge 1 } 15000)) ("antes=$dEarly")
+    Check 'Tras la alarma diferida la trampa se recrea' (Wait-Until { Test-Path $dTrap } 10000)
+
+    $sampling0 = $guard.SamplingRuns
     $fs = [IO.File]::Open($gc, 'Open', 'ReadWrite', 'Read')
     try {
         # Flush(true): con Flush() Windows no notifica el cambio hasta cerrar el archivo.
         $fs.Write([byte[]](1..64), 0, 64); $fs.Flush($true)
-        $got = Wait-Until { @($guard.RecordedAlarms()).Count -gt 0 }
+        $got = Wait-Until { (TrapAlarms $gc).Count -gt 0 }
     } finally { $fs.Dispose() }
     Check 'Modificar una trampa produce alarma' $got
-    $first = @($guard.RecordedAlarms()) | Select-Object -First 1
+    $first = TrapAlarms $gc | Select-Object -First 1
     Check 'El culpable (PowerShell, firmado) no se corta: aviso' ($got -and $first.Action -eq 'aviso' -and $first.Pid -eq $PID) ($(if ($first) { [string]$first.Action + ' ' + $first.Pid }))
+    Check 'Alarma por evento sin culpable no de confianza: se usa el muestreo' ($guard.SamplingRuns -gt $sampling0)
     Start-Sleep 1
     $n0 = @($guard.RecordedAlarms()).Count
     Set-Content (Join-Path $gRoot '!!!ClamGuard-no-tocar-OTRO.docx') 'y'; Start-Sleep 2
@@ -571,27 +709,74 @@ try {
     Check 'Rafaga de cambios de extension: aviso' (Wait-Until { @($guard.RecordedAlarms() | Where-Object { $_.Signature -eq 'Heuristics.ClamGuard.Ransomware.Burst' }).Count -eq 1 })
     # Verificacion sin vigilantes: se para la guarda para que ningun evento llegue al hilo.
     $guard.Stop()
-    $vTrap = $vRoots | ForEach-Object { Join-Path $_ ([ClamGuard.CanaryStore]::CanaryNames($tag)[0]) }
+    $vTrap = $vRoots | ForEach-Object { Join-Path $_ $trapName }
     $n1 = @($guard.RecordedAlarms()).Count
+    $sampling1 = $guard.SamplingRuns
     $fs = [IO.File]::Open($vTrap[0], 'Open', 'ReadWrite', 'ReadWrite'); try { $fs.Write([byte[]](1..64), 0, 64) } finally { $fs.Dispose() }
     $guard.VerifyNow($false)
-    $va = @($guard.RecordedAlarms() | Where-Object { $_.CanaryPath -eq $vTrap[0] })
+    $va = TrapAlarms $vTrap[0]
     Check 'Verificacion: trampa modificada sin evento da alarma' (@($guard.RecordedAlarms()).Count -gt $n1 -and $va.Count -ge 1 -and $va[0].Signature -eq 'Heuristics.ClamGuard.Ransomware.Suspected' -and $va[0].Action -eq 'aviso')
+    Check 'Verificacion: sin culpable en Restart Manager no se muestrea ni se corta' ($guard.SamplingRuns -eq $sampling1 -and $va.Count -ge 1 -and $va[0].Pid -eq 0)
     Remove-Item $vTrap[1] -Force
     $n2 = @($guard.RecordedAlarms()).Count
     $guard.VerifyNow($true)
-    Check 'Verificacion tras desbordamiento: trampa borrada da alarma' (@($guard.RecordedAlarms() | Where-Object { $_.CanaryPath -eq $vTrap[1] }).Count -ge 1 -and @($guard.RecordedAlarms()).Count -gt $n2)
+    Check 'Verificacion tras desbordamiento: trampa borrada da alarma' ((TrapAlarms $vTrap[1]).Count -ge 1 -and @($guard.RecordedAlarms()).Count -gt $n2)
     Check 'Verificacion tras desbordamiento: la trampa se recrea' (Test-Path $vTrap[1])
+    Check 'Verificacion tras desbordamiento: sin muestreo' ($guard.SamplingRuns -eq $sampling1)
     Remove-Item $vTrap[2] -Force
     $n3 = @($guard.RecordedAlarms()).Count
     $guard.VerifyNow($false)
     Check 'Verificacion periodica: trampa borrada se recrea sin alarma' ((Test-Path $vTrap[2]) -and @($guard.RecordedAlarms()).Count -eq $n3)
+    # Trampa bloqueada en exclusiva: ilegible, ni alarma ni recreacion; cuando se lee distinta, alarma.
+    $n4 = @($guard.RecordedAlarms()).Count
+    $lk = [IO.File]::Open($vTrap[3], 'Open', 'ReadWrite', 'None')
+    try {
+        $guard.VerifyNow($false)
+        $lockedQuiet = (@($guard.RecordedAlarms()).Count -eq $n4)
+        $lk.SetLength(0); $lk.Write([byte[]](9..90), 0, 82)
+    } finally { $lk.Dispose() }
+    Check 'Trampa bloqueada en exclusiva: sin alarma y sin recrear' ($lockedQuiet -and (Test-Path $vTrap[3]))
+    $guard.VerifyNow($false)
+    Check 'Bloquear y luego cifrar: al poder leerla distinta, alarma' ((TrapAlarms $vTrap[3]).Count -ge 1)
     $cfg.AntiRansomwareEnabled = $false; $guard.UpdateRoots($gl)
     Check 'Al desactivar se borran las trampas' (-not (Test-Path $gc))
+
+    # Corte (simulado): guardas de prueba que no confian en nadie; anotan, nunca cortan.
+    # El propio PowerShell tiene la trampa abierta (sin compartir borrado) y Restart Manager lo encuentra.
+    $kcfg = New-Object ClamGuard.AppSettings
+    $kOk = Join-Path $work 'guardK1'; $kBad = Join-Path $work 'guardK2'
+    New-Item -ItemType Directory $kOk, $kBad -Force | Out-Null
+    $gk = [ClamGuard.RansomwareGuard]::ForTesting($kcfg, $cts.Token, (Join-Path $work 'gk-canaries.txt'))
+    $gf = [ClamGuard.RansomwareGuard]::ForTesting($kcfg, $cts.Token, (Join-Path $work 'gf-canaries.txt'))
+    $gk.TrustNothingForTesting(); $gf.TrustNothingForTesting(); $gf.KillSucceedsForTesting = $false
+    $kl = New-Object 'System.Collections.Generic.List[string]'; $kl.Add($kOk); $gk.UpdateRoots($kl); $gk.Stop()
+    $fl = New-Object 'System.Collections.Generic.List[string]'; $fl.Add($kBad); $gf.UpdateRoots($fl); $gf.Stop()
+    $kTrap = Join-Path $kOk $trapName; $fTrap = Join-Path $kBad $trapName
+    $me = [ClamGuard.CulpritFinder]::Identify($PID)
+    $h1 = [IO.File]::Open($kTrap, 'Open', 'ReadWrite', 'ReadWrite')
+    try {
+        $h1.Write([byte[]](1..64), 0, 64); $h1.Flush($true)
+        $gk.VerifyNow($false); $gk.VerifyNow($false)
+    } finally { $h1.Dispose() }
+    $kc = @($gk.RecordedAlarms() | Where-Object { $_.Action -eq 'cortado' })
+    Check 'Culpable no de confianza (Restart Manager): se corta' ($kc.Count -ge 1 -and $kc[0].Pid -eq $PID)
+    Check 'El corte lleva la misma ruta y hora de inicio comprobadas' ($kc.Count -ge 1 -and $kc[0].ImagePath -eq $me.Image -and $kc[0].ProcessStartTime -eq $me.StartTime)
+    Check 'Corte confirmado: el mismo proceso no se vuelve a cortar' ($kc.Count -eq 1) ("cortes=" + $kc.Count)
+    $h2 = [IO.File]::Open($fTrap, 'Open', 'ReadWrite', 'ReadWrite')
+    try {
+        $h2.Write([byte[]](1..64), 0, 64); $h2.Flush($true)
+        $gf.VerifyNow($false); $gf.VerifyNow($false)
+    } finally { $h2.Dispose() }
+    $fc = @($gf.RecordedAlarms() | Where-Object { $_.Pid -eq $PID })
+    Check 'Corte no confirmado: aviso "No se pudo detener el proceso", no cortado' ($fc.Count -ge 1 -and $fc[0].Action -eq 'aviso' -and $fc[0].Detail -like 'No se pudo detener*' -and @($gf.RecordedAlarms() | Where-Object { $_.Action -eq 'cortado' }).Count -eq 0)
+    Check 'Corte no confirmado: la siguiente alarma lo reintenta' ($fc.Count -eq 2) ("intentos=" + $fc.Count)
+    $kcfg.AntiRansomwareEnabled = $false; $gk.UpdateRoots($kl); $gf.UpdateRoots($fl)
 } catch {
     Check 'Orquestador: sin excepciones' $false ($_.Exception.Message)
 } finally {
     if ($guard) { $guard.Stop() }
+    if ($gk) { $gk.Stop() }
+    if ($gf) { $gf.Stop() }
     $cts.Cancel()
 }
 
