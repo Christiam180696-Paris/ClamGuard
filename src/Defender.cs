@@ -63,7 +63,7 @@ namespace ClamGuard
             catch
             {
             }
-            return "powershell.exe";
+            return SystemTools.Resolve("powershell.exe");
         }
 
         public static DefenderStatus Query()
@@ -470,7 +470,7 @@ namespace ClamGuard
 
         private static string PsQuote(string value)
         {
-            return "'" + (value ?? string.Empty).Replace("'", "''") + "'";
+            return PsScript.Quote(value);
         }
 
         // ------------------------------------------------------------------
@@ -482,24 +482,20 @@ namespace ClamGuard
             output = string.Empty;
             error = string.Empty;
             exitCode = -1;
-            string file = null;
             try
             {
-                AppPaths.EnsureLayout();
-                file = Path.Combine(AppPaths.TempDir, "defender-" + Guid.NewGuid().ToString("N") + ".ps1");
-                File.WriteAllText(file, script, new UTF8Encoding(false));
-                string arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Cmd.Quote(file);
-                exitCode = Proc.RunHidden(PowerShellPath(), arguments, 45000, out output, out error);
+                // Sin archivo .ps1 intermedio: el script viaja en la línea de órdenes.
+                List<string> lines = new List<string>();
+                ProcessResult result = PsScript.Run(script, null, 45000, CancellationToken.None, lines);
+                output = string.Join(Environment.NewLine, lines.ToArray());
+                error = result.Error;
+                exitCode = result.ExitCode;
                 return exitCode == 0;
             }
             catch (Exception ex)
             {
                 error = ex.Message;
                 return false;
-            }
-            finally
-            {
-                try { if (file != null && File.Exists(file)) File.Delete(file); } catch { }
             }
         }
 

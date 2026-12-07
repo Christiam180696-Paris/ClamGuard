@@ -228,6 +228,66 @@ Check 'Version actual coherente con el producto' ([ClamGuard.Deployment]::Curren
 $fileVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe).FileVersion
 Check 'AssemblyFileVersion coincide con ProductVersion' ($fileVersion -eq ([ClamGuard.AppPaths]::ProductVersion + '.0')) $fileVersion
 
+# --- Herramientas del sistema y PowerShell -------------------------------------
+Section 'Herramientas del sistema y scripts'
+$sysCmd = [ClamGuard.SystemTools]::Resolve('cmd.exe')
+Check 'cmd.exe se resuelve a System32' ($sysCmd -eq (Join-Path $sys32 'cmd.exe')) $sysCmd
+Check 'powershell.exe se resuelve a su ruta completa' ([ClamGuard.SystemTools]::Resolve('powershell.exe') -like '*\System32\WindowsPowerShell\v1.0\powershell.exe')
+Check 'Una ruta completa no se modifica' ([ClamGuard.SystemTools]::Resolve('C:\x\y.exe') -eq 'C:\x\y.exe')
+$threw = $false
+try { [void][ClamGuard.SystemTools]::Resolve('no-existe-clamguard.exe') } catch { $threw = $true }
+Check 'Una herramienta inexistente no se busca fuera de System32' $threw
+
+$tricky = "a" + [char]0x2019 + "; Write-Output INYECTADO; " + [char]0x2018 + "b'c"
+$lines = New-Object 'System.Collections.Generic.List[string]'
+[void][ClamGuard.PsScript]::Run('$x = ' + [ClamGuard.PsScript]::Quote($tricky) + '; $x', $null, 60000, [Threading.CancellationToken]::None, $lines)
+Check 'Las comillas tipograficas no permiten inyectar codigo' (($lines.Count -eq 1) -and ($lines[0] -eq $tricky)) ($lines -join ' | ')
+$env2 = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+$expected = "ruta con 'comillas' y " + [char]0x00F1
+$env2['CG_TEST_VALUE'] = $expected
+$lines2 = New-Object 'System.Collections.Generic.List[string]'
+[void][ClamGuard.PsScript]::Run('$env:CG_TEST_VALUE', $env2, 60000, [Threading.CancellationToken]::None, $lines2)
+Check 'Los datos llegan por variable de entorno intactos' ($lines2.Count -ge 1 -and $lines2[0] -eq $expected) ($lines2 -join ' | ')
+
+# --- IOCs -------------------------------------------------------------------------
+Section 'Indicadores de compromiso (IOC)'
+Check 'Tipo de hash STIX normalizado' ([ClamGuard.IocStore]::NormalizeType('file', "hashes.'SHA-256'") -eq 'file:hashes.sha256')
+Check 'Tipo MD5 normalizado' ([ClamGuard.IocStore]::NormalizeType('file', "hashes.MD5") -eq 'file:hashes.md5')
+Check 'Origen normal aceptado' ([ClamGuard.IocStore]::BuildSourceUrl('mvt-project', 'mvt-indicators', 'main', '2023-03-29_pegasus/pegasus.stix2') -ne $null)
+Check 'Origen con .. rechazado' ([ClamGuard.IocStore]::BuildSourceUrl('a', 'b', 'main', '../../x.stix2') -eq $null)
+Check 'Origen con caracteres raros rechazado' ([ClamGuard.IocStore]::BuildSourceUrl('a?x=1', 'b', 'main', 'x.stix2') -eq $null)
+Check 'Origen que no es STIX rechazado' ([ClamGuard.IocStore]::BuildSourceUrl('a', 'b', 'main', 'x.exe') -eq $null)
+$n1 = [ClamGuard.IocStore]::LocalFileName('https://raw.githubusercontent.com/a/r1/main/indicators.stix2')
+$n2 = [ClamGuard.IocStore]::LocalFileName('https://raw.githubusercontent.com/b/r2/main/indicators.stix2')
+Check 'Dos origenes con el mismo nombre no se pisan' ($n1 -ne $n2) "$n1 / $n2"
+Check 'Contenido STIX reconocido' ([ClamGuard.IocStore]::LooksLikeStix('{"type":"bundle","objects":[]}'))
+Check 'Pagina HTML rechazada como IOC' (-not [ClamGuard.IocStore]::LooksLikeStix('<html><body>404</body></html>'))
+Check 'Un indicador corto no coincide como subcadena' (-not [ClamGuard.IocStore]::Matches('file:path', 'a', 'C:\Users\ana\file.txt'))
+Check 'Un indicador de ruta largo coincide' ([ClamGuard.IocStore]::Matches('file:path', '\AppData\Roaming\evilapp', 'C:\Users\x\AppData\Roaming\evilapp\run.exe'))
+Check 'Nombre de archivo: solo igualdad exacta' (-not [ClamGuard.IocStore]::Matches('file:name', 'evil.exe', 'notevil.exe'))
+Check 'Nombre de archivo exacto coincide' ([ClamGuard.IocStore]::Matches('file:name', 'Evil.exe', 'evil.EXE'))
+Check 'Nombre de archivo dentro de una orden del registro' ([ClamGuard.IocStore]::ContainsFileName('"C:\x\evil.exe" /run', 'evil.exe'))
+Check 'Nombre parecido dentro de una orden no coincide' (-not [ClamGuard.IocStore]::ContainsFileName('C:\x\notevil.exe', 'evil.exe'))
+
+$iocDir = [ClamGuard.IocStore]::IocDir
+New-Item -ItemType Directory -Force $iocDir | Out-Null
+$target = Join-Path $work 'iocscan'
+New-Item -ItemType Directory $target | Out-Null
+$suspect = Join-Path $target 'sospechoso.bin'
+Set-Content $suspect 'muestra para IOC'
+$sha = (Get-FileHash $suspect -Algorithm SHA256).Hash.ToLowerInvariant()
+$stix = '{"type":"bundle","objects":[{"type":"indicator","pattern":"[file:hashes.' + "'SHA-256'" + ' = ' + "'" + $sha + "'" + ']"},{"type":"indicator","pattern":"[domain-name:value = ' + "'malo.example'" + ']"}]}'
+[IO.File]::WriteAllText((Join-Path $iocDir 'prueba__local__test.stix2'), $stix)
+[ClamGuard.IocStore]::InvalidateCache()
+$all = [ClamGuard.IocStore]::LoadAll()
+Check 'Los IOCs de prueba se cargan' ($all.Count -eq 2) ("cargados: " + $all.Count)
+Check 'El hash se guarda con el tipo normalizado' (@($all | Where-Object { $_.Type -eq 'file:hashes.sha256' }).Count -eq 1)
+$found = [ClamGuard.IocStore]::Search($null, [Threading.CancellationToken]::None, $null, [string[]]@($target))
+Check 'La busqueda encuentra el archivo por su SHA-256' (@($found | Where-Object { $_.Location -eq $suspect }).Count -eq 1) ("coincidencias: " + $found.Count)
+[IO.File]::WriteAllText((Join-Path $iocDir 'roto.json'), ('{"pattern":"[' + ('a' * 5000) + ']"}'))
+[ClamGuard.IocStore]::InvalidateCache()
+Check 'Un archivo de IOCs malformado no rompe la carga' ([ClamGuard.IocStore]::LoadAll().Count -eq 2)
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

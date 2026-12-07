@@ -16,7 +16,7 @@ namespace ClamGuard
         public static bool IsPolicyEnabled()
         {
             string o, e;
-            if (!RunCmd("auditpol /get /subcategory:" + SubcategoryGuid, out o, out e)) return false;
+            if (!RunAuditpol("/get /subcategory:" + SubcategoryGuid, out o, out e)) return false;
             string lower = (o ?? string.Empty).ToLowerInvariant();
             if (lower.Contains("sin auditor") || lower.Contains("no auditing") || lower.Contains("none")) return false;
             return lower.Contains("acierto") || lower.Contains("success") || lower.Contains("error") || lower.Contains("failure");
@@ -26,7 +26,7 @@ namespace ClamGuard
         {
             error = string.Empty;
             string o, e;
-            if (!RunCmd("auditpol /set /subcategory:" + SubcategoryGuid + " /success:enable /failure:enable", out o, out e))
+            if (!RunAuditpol("/set /subcategory:" + SubcategoryGuid + " /success:enable /failure:enable", out o, out e))
             {
                 error = string.IsNullOrEmpty(e) ? o : e;
                 return false;
@@ -38,10 +38,29 @@ namespace ClamGuard
         {
             error = string.Empty;
             string o, e;
-            if (!RunCmd("auditpol /set /subcategory:" + SubcategoryGuid + " /success:disable /failure:disable", out o, out e))
+            if (!RunAuditpol("/set /subcategory:" + SubcategoryGuid + " /success:disable /failure:disable", out o, out e))
             {
                 error = string.IsNullOrEmpty(e) ? o : e;
                 return false;
+            }
+            return true;
+        }
+
+        private static readonly string[] AllowedRights = new string[]
+        {
+            "FullControl", "Modify", "Write", "Read", "ReadAndExecute", "Delete", "ExecuteFile",
+            "ReadData", "WriteData", "AppendData", "CreateFiles", "Traverse", "ListDirectory",
+            "DeleteSubdirectoriesAndFiles", "ChangePermissions", "TakeOwnership"
+        };
+
+        private static bool IsAllowedRights(string rights)
+        {
+            if (string.IsNullOrEmpty(rights)) return false;
+            string[] parts = rights.Split(',');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i].Trim();
+                if (Array.IndexOf(AllowedRights, part) < 0) return false;
             }
             return true;
         }
@@ -51,38 +70,38 @@ namespace ClamGuard
             error = string.Empty;
             if (string.IsNullOrEmpty(path)) { error = "Ruta vacía."; return false; }
             if (!Directory.Exists(path) && !File.Exists(path)) { error = "La ruta no existe."; return false; }
+            if (enable && !IsAllowedRights(rights)) { error = "Permisos de auditoría no válidos."; return false; }
 
-            string scriptPath = null;
             try
             {
-                scriptPath = Path.Combine(Path.GetTempPath(), "ClamGuard-sacl-" + Guid.NewGuid().ToString("N") + ".ps1");
+                // Los datos van en variables de entorno: el script es fijo y no
+                // se puede alterar con una ruta que contenga comillas.
+                Dictionary<string, string> env = new Dictionary<string, string>();
+                env["CG_AUDIT_PATH"] = path;
+                env["CG_AUDIT_RIGHTS"] = rights ?? string.Empty;
+
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("$ErrorActionPreference = 'Stop'");
-                sb.AppendLine("$path = " + PsQuote(path));
-                sb.AppendLine("$account = " + PsQuote(account));
-                sb.AppendLine("$rights = " + PsQuote(rights));
+                sb.AppendLine("$path = $env:CG_AUDIT_PATH");
                 if (enable)
                 {
+                    sb.AppendLine("$rights = [System.Security.AccessControl.FileSystemRights]$env:CG_AUDIT_RIGHTS");
                     sb.AppendLine("$sid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-1-0'");
-                    sb.AppendLine("$acl = Get-Acl -Path $path");
+                    sb.AppendLine("$acl = Get-Acl -LiteralPath $path -Audit");
                     sb.AppendLine("$rule = New-Object System.Security.AccessControl.FileSystemAuditRule($sid, $rights, 'ContainerInherit,ObjectInherit', 'None', 'Success,Failure')");
                     sb.AppendLine("$acl.AddAuditRule($rule)");
-                    sb.AppendLine("Set-Acl -Path $path -AclObject $acl");
-                    sb.AppendLine("Write-Host 'SACL_OK'");
+                    sb.AppendLine("Set-Acl -LiteralPath $path -AclObject $acl");
+                    sb.AppendLine("'SACL_OK'");
                 }
                 else
                 {
-                    sb.AppendLine("$acl = Get-Acl -Path $path -Audit");
+                    sb.AppendLine("$acl = Get-Acl -LiteralPath $path -Audit");
                     sb.AppendLine("$acl.Audit | ForEach-Object { $acl.RemoveAuditRule($_) | Out-Null }");
-                    sb.AppendLine("Set-Acl -Path $path -AclObject $acl");
-                    sb.AppendLine("Write-Host 'SACL_REMOVED'");
+                    sb.AppendLine("Set-Acl -LiteralPath $path -AclObject $acl");
+                    sb.AppendLine("'SACL_REMOVED'");
                 }
 
-                File.WriteAllText(scriptPath, sb.ToString(), new UTF8Encoding(false));
-
-                ProcessResult r = Proc.Run("powershell.exe",
-                    "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Cmd.Quote(scriptPath),
-                    null, 60000, System.Threading.CancellationToken.None);
+                ProcessResult r = PsScript.Run(sb.ToString(), env, 60000, System.Threading.CancellationToken.None, null);
                 if (r.ExitCode != 0)
                 {
                     error = string.IsNullOrEmpty(r.Error) ? r.Output : r.Error;
@@ -95,55 +114,37 @@ namespace ClamGuard
                 error = ex.Message;
                 return false;
             }
-            finally
-            {
-                try { if (scriptPath != null && File.Exists(scriptPath)) File.Delete(scriptPath); } catch { }
-            }
         }
 
         public static List<string> ReadRecentEvents(int maxEvents, DateTime sinceUtc)
         {
             List<string> result = new List<string>();
-            string scriptPath = null;
-            string outPath = null;
             try
             {
-                scriptPath = Path.Combine(Path.GetTempPath(), "ClamGuard-auditread-" + Guid.NewGuid().ToString("N") + ".ps1");
-                outPath = Path.Combine(Path.GetTempPath(), "ClamGuard-auditread-" + Guid.NewGuid().ToString("N") + ".txt");
+                if (maxEvents < 1) maxEvents = 1;
+                if (maxEvents > 5000) maxEvents = 5000;
+                Dictionary<string, string> env = new Dictionary<string, string>();
+                env["CG_AUDIT_SINCE"] = sinceUtc.ToUniversalTime().ToString("o", System.Globalization.CultureInfo.InvariantCulture);
+                env["CG_AUDIT_MAX"] = maxEvents.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("$ErrorActionPreference = 'SilentlyContinue'");
-                sb.AppendLine("$since = [DateTime]::Parse(" + PsQuote(sinceUtc.ToString("o")) + ")");
-                sb.AppendLine("$events = Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4663; StartTime=$since} -MaxEvents " + maxEvents + " 2>$null");
-                sb.AppendLine("$out = @()");
+                sb.AppendLine("$since = [DateTime]::Parse($env:CG_AUDIT_SINCE, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)");
+                sb.AppendLine("$events = Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4663; StartTime=$since} -MaxEvents ([int]$env:CG_AUDIT_MAX) 2>$null");
                 sb.AppendLine("foreach ($e in $events) {");
                 sb.AppendLine("  $msg = $e.Message -replace \"`r|`n\", ' '");
-                sb.AppendLine("  $out += ($e.TimeCreated.ToString('o') + [char]0x00A7 + $msg)");
+                sb.AppendLine("  $e.TimeCreated.ToString('o') + [char]0x00A7 + $msg");
                 sb.AppendLine("}");
-                sb.AppendLine("$out | Out-File -FilePath " + PsQuote(outPath) + " -Encoding UTF8");
 
-                File.WriteAllText(scriptPath, sb.ToString(), new UTF8Encoding(false));
-
-                ProcessResult r = Proc.Run("powershell.exe",
-                    "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Cmd.Quote(scriptPath),
-                    null, 120000, System.Threading.CancellationToken.None);
-
-                if (File.Exists(outPath))
+                List<string> lines = new List<string>();
+                PsScript.Run(sb.ToString(), env, 120000, System.Threading.CancellationToken.None, lines);
+                for (int i = 0; i < lines.Count; i++)
                 {
-                    string[] lines = File.ReadAllLines(outPath, Encoding.UTF8);
-                    for (int i = 0; i < lines.Length; i++)
-                    {
-                        if (string.IsNullOrEmpty(lines[i])) continue;
-                        result.Add(ToReadable(lines[i]));
-                    }
+                    if (string.IsNullOrEmpty(lines[i])) continue;
+                    result.Add(ToReadable(lines[i]));
                 }
             }
             catch { }
-            finally
-            {
-                try { if (scriptPath != null && File.Exists(scriptPath)) File.Delete(scriptPath); } catch { }
-                try { if (outPath != null && File.Exists(outPath)) File.Delete(outPath); } catch { }
-            }
             return result;
         }
 
@@ -206,13 +207,13 @@ namespace ClamGuard
             return string.Empty;
         }
 
-        private static bool RunCmd(string arguments, out string output, out string error)
+        private static bool RunAuditpol(string arguments, out string output, out string error)
         {
             output = string.Empty;
             error = string.Empty;
             try
             {
-                ProcessResult r = Proc.Run("cmd.exe", "/c " + arguments, null, 60000, System.Threading.CancellationToken.None);
+                ProcessResult r = Proc.Run("auditpol.exe", arguments, null, 60000, System.Threading.CancellationToken.None);
                 output = r.Output;
                 error = r.Error;
                 return r.ExitCode == 0;
@@ -222,11 +223,6 @@ namespace ClamGuard
                 error = ex.Message;
                 return false;
             }
-        }
-
-        private static string PsQuote(string value)
-        {
-            return "'" + (value ?? string.Empty).Replace("'", "''") + "'";
         }
     }
 }

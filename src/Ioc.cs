@@ -37,12 +37,26 @@ namespace ClamGuard
 
     public static class IocStore
     {
+        // Todas las expresiones tienen tiempo máximo: los archivos de IOCs vienen
+        // de Internet y un contenido malicioso no debe poder colgar el programa.
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);
         private static readonly Regex PatternRegex =
-            new Regex("\"pattern\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            new Regex("\"pattern\"\\s*:\\s*\"([^\"]{1,4096})\"", RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexTimeout);
         private static readonly Regex ConditionRegex =
-            new Regex("\\[\\s*([^\\]]+?)\\s*\\]", RegexOptions.Compiled);
+            new Regex("\\[\\s*([^\\]]{1,2048}?)\\s*\\]", RegexOptions.Compiled, RegexTimeout);
         private static readonly Regex CompareRegex =
-            new Regex("^\\s*([^:]+):(.+?)\\s*=\\s*'([^']*)'\\s*$", RegexOptions.Compiled);
+            new Regex("^\\s*([^:=]{1,128}):([^=]{1,256}?)\\s*=\\s*'([^']{0,2048})'\\s*$", RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex YamlBlockRegex =
+            new Regex("github:[ \\t]*\\r?\\n[ \\t]*owner:[ \\t]*(\\S+)[ \\t]*\\r?\\n[ \\t]*repo:[ \\t]*(\\S+)[ \\t]*\\r?\\n[ \\t]*branch:[ \\t]*(\\S+)[ \\t]*\\r?\\n[ \\t]*path:[ \\t]*(\\S+)",
+                RegexOptions.Compiled, RegexTimeout);
+        private static readonly Regex SafeSegment = new Regex("^[A-Za-z0-9._-]{1,100}$", RegexOptions.Compiled, RegexTimeout);
+
+        private const string IndexUrl = "https://raw.githubusercontent.com/mvt-project/mvt-indicators/main/indicators.yaml";
+        private const long MaxIndexBytes = 2L * 1024 * 1024;
+        private const long MaxIocFileBytes = 50L * 1024 * 1024;
+        private const int MaxSources = 200;
+        private const int MinSubstringLength = 6;
+        private const long MaxHashedFileBytes = 25L * 1024 * 1024;
 
         public static string IocDir
         {
@@ -67,39 +81,74 @@ namespace ClamGuard
             return n;
         }
 
+        private static readonly object CacheSync = new object();
+        private static List<IocIndicator> _cache;
+        private static string _cacheStamp;
+
+        public static void InvalidateCache()
+        {
+            lock (CacheSync) { _cache = null; _cacheStamp = null; }
+        }
+
+        /// <summary>
+        /// Carga todos los indicadores. Se guarda en memoria y solo se vuelve a
+        /// leer si cambian los archivos (nombre, tamaño o fecha).
+        /// </summary>
         public static List<IocIndicator> LoadAll()
         {
-            List<IocIndicator> result = new List<IocIndicator>();
             EnsureLayout();
+            List<string> files = new List<string>();
             try
             {
-                string[] files = Directory.GetFiles(IocDir, "*.stix2");
-                for (int i = 0; i < files.Length; i++)
-                {
-                    try
-                    {
-                        string json = File.ReadAllText(files[i], Encoding.UTF8);
-                        string source = Path.GetFileName(files[i]);
-                        List<IocIndicator> parsed = ParseStix2(json, source);
-                        result.AddRange(parsed);
-                    }
-                    catch { }
-                }
-                string[] jsonFiles = Directory.GetFiles(IocDir, "*.json");
-                for (int i = 0; i < jsonFiles.Length; i++)
-                {
-                    try
-                    {
-                        string json = File.ReadAllText(jsonFiles[i], Encoding.UTF8);
-                        string source = Path.GetFileName(jsonFiles[i]);
-                        List<IocIndicator> parsed = ParseStix2(json, source);
-                        result.AddRange(parsed);
-                    }
-                    catch { }
-                }
+                files.AddRange(Directory.GetFiles(IocDir, "*.stix2"));
+                files.AddRange(Directory.GetFiles(IocDir, "*.json"));
             }
             catch { }
-            return result;
+            files.Sort(StringComparer.OrdinalIgnoreCase);
+
+            StringBuilder stamp = new StringBuilder();
+            for (int i = 0; i < files.Count; i++)
+            {
+                try
+                {
+                    FileInfo fi = new FileInfo(files[i]);
+                    stamp.Append(fi.Name).Append('|').Append(fi.Length).Append('|').Append(fi.LastWriteTimeUtc.Ticks).Append(';');
+                }
+                catch { }
+            }
+            string currentStamp = stamp.ToString();
+            lock (CacheSync)
+            {
+                if (_cache != null && string.Equals(_cacheStamp, currentStamp, StringComparison.Ordinal))
+                    return new List<IocIndicator>(_cache);
+            }
+
+            List<IocIndicator> result = new List<IocIndicator>();
+            for (int i = 0; i < files.Count; i++)
+            {
+                try
+                {
+                    FileInfo fi = new FileInfo(files[i]);
+                    if (fi.Length > MaxIocFileBytes)
+                    {
+                        AppLog.Warn("Se ignora el archivo de IOCs " + fi.Name + " por su tamaño.");
+                        continue;
+                    }
+                    string json = File.ReadAllText(files[i], Encoding.UTF8);
+                    result.AddRange(ParseStix2(json, fi.Name));
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    AppLog.Warn("Se ignora el archivo de IOCs " + Path.GetFileName(files[i]) + ": formato no válido.");
+                }
+                catch { }
+            }
+            lock (CacheSync)
+            {
+                _cache = result;
+                _cacheStamp = currentStamp;
+            }
+            return new List<IocIndicator>(result);
         }
 
         public static List<IocIndicator> ParseStix2(string json, string source)
@@ -122,11 +171,8 @@ namespace ClamGuard
                     string mid = m.Groups[2].Value.Trim().ToLowerInvariant();
                     string value = m.Groups[3].Value;
 
-                    string type = left + ":" + mid;
-                    if (type.IndexOf("hashes") >= 0)
-                    {
-                        type = left + ":hashes." + mid.Replace("'", "").Replace("\"", "").Trim();
-                    }
+                    string type = NormalizeType(left, mid);
+                    if (type == null) continue;
 
                     if (string.IsNullOrEmpty(value)) continue;
                     IocIndicator ind = new IocIndicator();
@@ -139,29 +185,72 @@ namespace ClamGuard
             return result;
         }
 
+        /// <summary>
+        /// Construye la URL raw.githubusercontent.com de un origen del índice de
+        /// MVT, o null si algún componente no es seguro (rutas con «..»,
+        /// caracteres raros, extensiones que no son de IOCs…).
+        /// </summary>
+        public static string BuildSourceUrl(string owner, string repo, string branch, string path)
+        {
+            try
+            {
+                if (!SafeSegment.IsMatch(owner ?? string.Empty) || !SafeSegment.IsMatch(repo ?? string.Empty) ||
+                    !SafeSegment.IsMatch(branch ?? string.Empty)) return null;
+                if (string.IsNullOrEmpty(path)) return null;
+                string[] parts = path.Trim('/').Split('/');
+                if (parts.Length == 0 || parts.Length > 10) return null;
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (!SafeSegment.IsMatch(parts[i]) || parts[i] == "." || parts[i] == "..") return null;
+                }
+                string last = parts[parts.Length - 1];
+                if (!last.EndsWith(".stix2", StringComparison.OrdinalIgnoreCase) &&
+                    !last.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) return null;
+                return "https://raw.githubusercontent.com/" + owner + "/" + repo + "/" + branch + "/" + string.Join("/", parts);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Normaliza el tipo de un indicador STIX. Los hashes se escriben como
+        /// file:hashes.'SHA-256' y se convierten en file:hashes.sha256.
+        /// </summary>
+        public static string NormalizeType(string left, string mid)
+        {
+            left = (left ?? string.Empty).Trim().ToLowerInvariant();
+            mid = (mid ?? string.Empty).Trim().ToLowerInvariant();
+            if (left.Length == 0 || mid.Length == 0) return null;
+            if (mid.StartsWith("hashes."))
+            {
+                string algo = mid.Substring(7).Replace("'", string.Empty).Replace("\"", string.Empty)
+                    .Replace("-", string.Empty).Trim();
+                if (algo.Length == 0) return null;
+                return left + ":hashes." + algo;
+            }
+            return left + ":" + mid;
+        }
+
         public static List<string> ResolveDownloadUrls()
         {
             List<string> urls = new List<string>();
             try
             {
-                using (WebClient wc = new WebClient())
+                string yaml = Encoding.UTF8.GetString(HttpGetLimited(IndexUrl, MaxIndexBytes, CancellationToken.None));
+                MatchCollection mc = YamlBlockRegex.Matches(yaml);
+                for (int i = 0; i < mc.Count && urls.Count < MaxSources; i++)
                 {
-                    wc.Encoding = Encoding.UTF8;
-                    string yaml = wc.DownloadString("https://raw.githubusercontent.com/mvt-project/mvt-indicators/main/indicators.yaml");
-                    Regex blockRegex = new Regex("github:\\s*\\n\\s*owner:\\s*(\\S+)\\s*\\n\\s*repo:\\s*(\\S+)\\s*\\n\\s*branch:\\s*(\\S+)\\s*\\n\\s*path:\\s*(\\S+)", RegexOptions.Compiled);
-                    MatchCollection mc = blockRegex.Matches(yaml);
-                    for (int i = 0; i < mc.Count; i++)
-                    {
-                        string owner = mc[i].Groups[1].Value.Trim();
-                        string repo = mc[i].Groups[2].Value.Trim();
-                        string branch = mc[i].Groups[3].Value.Trim();
-                        string path = mc[i].Groups[4].Value.Trim();
-                        string url = "https://raw.githubusercontent.com/" + owner + "/" + repo + "/" + branch + "/" + path;
-                        if (!urls.Contains(url)) urls.Add(url);
-                    }
+                    string url = BuildSourceUrl(mc[i].Groups[1].Value.Trim(), mc[i].Groups[2].Value.Trim(),
+                        mc[i].Groups[3].Value.Trim(), mc[i].Groups[4].Value.Trim());
+                    if (url != null && !urls.Contains(url)) urls.Add(url);
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                AppLog.Warn("No se pudo leer el índice de IOCs de MVT: " + ex.Message);
+            }
 
             string[] extra = new string[]
             {
@@ -171,6 +260,40 @@ namespace ClamGuard
                 if (!urls.Contains(extra[i])) urls.Add(extra[i]);
 
             return urls;
+        }
+
+        /// <summary>
+        /// Nombre de archivo local único por origen (propietario, repositorio y
+        /// archivo), para que dos orígenes con el mismo nombre no se pisen.
+        /// </summary>
+        public static string LocalFileName(string url)
+        {
+            Uri uri = new Uri(url);
+            string[] parts = uri.AbsolutePath.Trim('/').Split('/');
+            string owner = parts.Length > 0 ? parts[0] : "origen";
+            string repo = parts.Length > 1 ? parts[1] : "repo";
+            string file = parts[parts.Length - 1];
+            StringBuilder sb = new StringBuilder();
+            foreach (char c in owner + "__" + repo + "__" + file)
+                sb.Append(char.IsLetterOrDigit(c) || c == '.' || c == '_' || c == '-' ? c : '_');
+            string name = sb.ToString();
+            if (!name.EndsWith(".stix2", StringComparison.OrdinalIgnoreCase) &&
+                !name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                name += ".stix2";
+            return name;
+        }
+
+        /// <summary>
+        /// Comprobación básica de que el contenido es un documento STIX2 en JSON.
+        /// </summary>
+        public static bool LooksLikeStix(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            string trimmed = text.TrimStart();
+            if (trimmed.Length == 0 || (trimmed[0] != '{' && trimmed[0] != '[')) return false;
+            return text.IndexOf("\"type\"", StringComparison.Ordinal) >= 0 &&
+                (text.IndexOf("\"indicator\"", StringComparison.Ordinal) >= 0 ||
+                 text.IndexOf("\"bundle\"", StringComparison.Ordinal) >= 0);
         }
 
         public static int DownloadAll(IProgress<IocProgress> progress, CancellationToken token, Action<LogLevel, string> log)
@@ -183,35 +306,90 @@ namespace ClamGuard
             {
                 if (token.IsCancellationRequested) break;
                 Report(progress, "Descargando IOCs (" + (i + 1) + "/" + total + ")...", (int)((double)i / Math.Max(1, total) * 100), true);
+                string url = urls[i];
+                string part = null;
                 try
                 {
-                    string url = urls[i];
-                    string fileName = Path.GetFileName(new Uri(url).AbsolutePath);
-                    if (string.IsNullOrEmpty(fileName)) fileName = "ioc_" + i + ".stix2";
-                    if (!fileName.EndsWith(".stix2", StringComparison.OrdinalIgnoreCase) &&
-                        !fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
-                        fileName += ".stix2";
-
+                    string fileName = LocalFileName(url);
                     string dest = Path.Combine(IocDir, fileName);
-                    if (File.Exists(dest))
+                    byte[] data = HttpGetLimited(url, MaxIocFileBytes, token);
+                    string text = Encoding.UTF8.GetString(data);
+                    if (!LooksLikeStix(text))
                     {
-                        try { File.Delete(dest); } catch { }
+                        Emit(log, LogLevel.Warn, "Se descarta " + url + ": el contenido no parece STIX2.");
+                        continue;
                     }
 
-                    using (WebClient wc = new WebClient())
+                    // Se escribe aparte y se sustituye al final: si algo falla se
+                    // conserva la versión anterior.
+                    part = dest + ".part";
+                    File.WriteAllBytes(part, data);
+                    if (File.Exists(dest)) File.Replace(part, dest, null);
+                    else File.Move(part, dest);
+                    part = null;
+
+                    // Versiones anteriores guardaban el archivo solo con su nombre.
+                    string legacy = Path.Combine(IocDir, Path.GetFileName(new Uri(url).AbsolutePath));
+                    if (!string.Equals(legacy, dest, StringComparison.OrdinalIgnoreCase) && File.Exists(legacy))
                     {
-                        wc.DownloadFile(url, dest);
+                        try { File.Delete(legacy); } catch { }
                     }
+
                     downloaded++;
                     Emit(log, LogLevel.Ok, "IOC descargado: " + fileName);
                 }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
                 catch (Exception ex)
                 {
-                    Emit(log, LogLevel.Warn, "No se pudo descargar " + urls[i] + ": " + ex.Message);
+                    Emit(log, LogLevel.Warn, "No se pudo descargar " + url + ": " + ex.Message);
+                }
+                finally
+                {
+                    if (part != null) { try { File.Delete(part); } catch { } }
                 }
             }
+            InvalidateCache();
             Report(progress, "Descarga de IOCs completada.", 100, false);
             return downloaded;
+        }
+
+        /// <summary>
+        /// Descarga por https con tiempo máximo y tamaño máximo.
+        /// </summary>
+        private static byte[] HttpGetLimited(string url, long maxBytes, CancellationToken token)
+        {
+            Uri uri = new Uri(url);
+            if (uri.Scheme != Uri.UriSchemeHttps) throw new InvalidOperationException("Solo se permiten descargas https.");
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(uri);
+            request.UserAgent = "ClamGuard/" + AppPaths.ProductVersion;
+            request.Timeout = 30000;
+            request.ReadWriteTimeout = 60000;
+            request.AllowAutoRedirect = true;
+            request.MaximumAutomaticRedirections = 3;
+            using (WebResponse response = request.GetResponse())
+            {
+                if (response.ResponseUri == null || response.ResponseUri.Scheme != Uri.UriSchemeHttps)
+                    throw new InvalidOperationException("La descarga se redirigió fuera de https.");
+                if (response.ContentLength > maxBytes)
+                    throw new InvalidDataException("El archivo supera el tamaño máximo permitido.");
+                using (Stream input = response.GetResponseStream())
+                using (MemoryStream output = new MemoryStream())
+                {
+                    byte[] buffer = new byte[65536];
+                    int read;
+                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (output.Length + read > maxBytes)
+                            throw new InvalidDataException("El archivo supera el tamaño máximo permitido.");
+                        output.Write(buffer, 0, read);
+                    }
+                    return output.ToArray();
+                }
+            }
         }
 
         public static List<IocMatch> Search(
@@ -229,13 +407,21 @@ namespace ClamGuard
             }
 
             Dictionary<string, List<string>> byType = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, HashSet<string>> seen = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < indicators.Count; i++)
             {
                 IocIndicator ind = indicators[i];
                 string key = ind.Type.ToLowerInvariant();
-                if (!byType.ContainsKey(key)) byType[key] = new List<string>();
-                if (!byType[key].Contains(ind.Value)) byType[key].Add(ind.Value);
+                if (!byType.ContainsKey(key))
+                {
+                    byType[key] = new List<string>();
+                    seen[key] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                }
+                if (seen[key].Add(ind.Value)) byType[key].Add(ind.Value);
             }
+            bool needSha256 = byType.ContainsKey("file:hashes.sha256");
+            bool needSha1 = byType.ContainsKey("file:hashes.sha1");
+            bool needMd5 = byType.ContainsKey("file:hashes.md5");
 
             int step = 0;
 
@@ -257,11 +443,11 @@ namespace ClamGuard
                         {
                             string path = p.MainModule.FileName;
                             CheckIndicator(matches, byType, "file:path", path, "Proceso: " + name + " -> " + path, indicators);
-                            if (File.Exists(path))
+                            if ((needSha256 || needSha1 || needMd5) && File.Exists(path))
                             {
-                                string hash = ComputeHash(path, "sha256");
-                                if (!string.IsNullOrEmpty(hash))
-                                    CheckIndicator(matches, byType, "file:hashes.sha256", hash, "Proceso: " + name + " -> " + path, indicators);
+                                Dictionary<string, string> hashes = ComputeHashes(path, needSha256, needSha1, needMd5);
+                                foreach (KeyValuePair<string, string> h in hashes)
+                                    CheckIndicator(matches, byType, "file:hashes." + h.Key, h.Value, "Proceso: " + name + " -> " + path, indicators);
                             }
                         }
                         catch { }
@@ -306,23 +492,20 @@ namespace ClamGuard
                             CheckIndicator(matches, byType, "file:name", name, file, indicators);
                             CheckIndicator(matches, byType, "file:path", file, file, indicators);
 
-                            try
+                            if (needSha256 || needSha1 || needMd5)
                             {
-                                FileInfo fi = new FileInfo(file);
-                                if (fi.Length <= 25 * 1024 * 1024)
+                                try
                                 {
-                                    string sha256 = ComputeHash(file, "sha256");
-                                    if (!string.IsNullOrEmpty(sha256))
-                                        CheckIndicator(matches, byType, "file:hashes.sha256", sha256, file, indicators);
-                                    string md5 = ComputeHash(file, "md5");
-                                    if (!string.IsNullOrEmpty(md5))
-                                        CheckIndicator(matches, byType, "file:hashes.md5", md5, file, indicators);
-                                    string sha1 = ComputeHash(file, "sha1");
-                                    if (!string.IsNullOrEmpty(sha1))
-                                        CheckIndicator(matches, byType, "file:hashes.sha1", sha1, file, indicators);
+                                    FileInfo fi = new FileInfo(file);
+                                    if (fi.Length <= MaxHashedFileBytes)
+                                    {
+                                        Dictionary<string, string> hashes = ComputeHashes(file, needSha256, needSha1, needMd5);
+                                        foreach (KeyValuePair<string, string> h in hashes)
+                                            CheckIndicator(matches, byType, "file:hashes." + h.Key, h.Value, file, indicators);
+                                    }
                                 }
+                                catch { }
                             }
-                            catch { }
                         }
                         catch { }
                     }
@@ -335,28 +518,8 @@ namespace ClamGuard
             try
             {
                 string hosts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\etc\hosts");
-                if (File.Exists(hosts))
-                {
-                    string content = File.ReadAllText(hosts);
-                    foreach (KeyValuePair<string, List<string>> kv in byType)
-                    {
-                        if (kv.Key == "domain-name:value" || kv.Key == "url:value")
-                        {
-                            for (int i = 0; i < kv.Value.Count; i++)
-                            {
-                                if (content.IndexOf(kv.Value[i], StringComparison.OrdinalIgnoreCase) >= 0)
-                                {
-                                    IocMatch m = new IocMatch();
-                                    m.Type = kv.Key;
-                                    m.Indicator = kv.Value[i];
-                                    m.Location = hosts;
-                                    m.Source = FindSource(indicators, kv.Key, kv.Value[i]);
-                                    matches.Add(m);
-                                }
-                            }
-                        }
-                    }
-                }
+                if (File.Exists(hosts) && new FileInfo(hosts).Length < 10L * 1024 * 1024)
+                    MatchText(matches, byType, File.ReadAllText(hosts), hosts, DomainTypes, indicators);
             }
             catch { }
 
@@ -364,26 +527,7 @@ namespace ClamGuard
             {
                 ProcessResult r = Proc.Run("ipconfig.exe", "/displaydns", null, 30000, token);
                 if (!string.IsNullOrEmpty(r.Output))
-                {
-                    foreach (KeyValuePair<string, List<string>> kv in byType)
-                    {
-                        if (kv.Key == "domain-name:value" || kv.Key == "url:value")
-                        {
-                            for (int i = 0; i < kv.Value.Count; i++)
-                            {
-                                if (r.Output.IndexOf(kv.Value[i], StringComparison.OrdinalIgnoreCase) >= 0)
-                                {
-                                    IocMatch m = new IocMatch();
-                                    m.Type = kv.Key;
-                                    m.Indicator = kv.Value[i];
-                                    m.Location = "Cache DNS";
-                                    m.Source = FindSource(indicators, kv.Key, kv.Value[i]);
-                                    matches.Add(m);
-                                }
-                            }
-                        }
-                    }
-                }
+                    MatchText(matches, byType, r.Output, "Caché DNS", DomainTypes, indicators);
             }
             catch { }
 
@@ -397,38 +541,32 @@ namespace ClamGuard
                     @"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
                     @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"
                 };
-                for (int r = 0; r < regPaths.Length; r++)
+                Microsoft.Win32.RegistryKey[] hives = new Microsoft.Win32.RegistryKey[]
                 {
-                    try
+                    Microsoft.Win32.Registry.LocalMachine,
+                    Microsoft.Win32.Registry.CurrentUser
+                };
+                for (int h = 0; h < hives.Length; h++)
+                {
+                    for (int r = 0; r < regPaths.Length; r++)
                     {
-                        using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(regPaths[r]))
+                        try
                         {
-                            if (key == null) continue;
-                            string[] names = key.GetValueNames();
-                            for (int n = 0; n < names.Length; n++)
+                            using (Microsoft.Win32.RegistryKey key = hives[h].OpenSubKey(regPaths[r]))
                             {
-                                string val = key.GetValue(names[n]) as string;
-                                if (string.IsNullOrEmpty(val)) continue;
-                                foreach (KeyValuePair<string, List<string>> kv in byType)
+                                if (key == null) continue;
+                                string[] names = key.GetValueNames();
+                                for (int n = 0; n < names.Length; n++)
                                 {
-                                    for (int i = 0; i < kv.Value.Count; i++)
-                                    {
-                                        if (val.IndexOf(kv.Value[i], StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                            names[n].IndexOf(kv.Value[i], StringComparison.OrdinalIgnoreCase) >= 0)
-                                        {
-                                            IocMatch m = new IocMatch();
-                                            m.Type = kv.Key;
-                                            m.Indicator = kv.Value[i];
-                                            m.Location = "Registro: " + regPaths[r] + " -> " + names[n];
-                                            m.Source = FindSource(indicators, kv.Key, kv.Value[i]);
-                                            matches.Add(m);
-                                        }
-                                    }
+                                    string val = key.GetValue(names[n]) as string;
+                                    if (string.IsNullOrEmpty(val)) continue;
+                                    string location = "Registro: " + hives[h].Name + "\\" + regPaths[r] + " -> " + names[n];
+                                    MatchText(matches, byType, names[n] + " " + val, location, RegistryTypes, indicators);
                                 }
                             }
                         }
+                        catch { }
                     }
-                    catch { }
                 }
             }
             catch { }
@@ -438,45 +576,127 @@ namespace ClamGuard
             return matches;
         }
 
+        private static readonly string[] DomainTypes = new string[] { "domain-name:value", "url:value" };
+        private static readonly string[] RegistryTypes = new string[]
+        {
+            "domain-name:value", "url:value", "file:name", "file:path", "process:name"
+        };
+
+        /// <summary>
+        /// Indica si un indicador es lo bastante largo para buscarlo como
+        /// subcadena dentro de otro texto sin provocar falsos positivos masivos.
+        /// </summary>
+        public static bool IsUsableForSubstring(string indicator)
+        {
+            return !string.IsNullOrEmpty(indicator) && indicator.Trim().Length >= MinSubstringLength;
+        }
+
+        /// <summary>
+        /// Regla de coincidencia por tipo:
+        /// - hashes: igualdad exacta;
+        /// - nombres de archivo y de proceso: igualdad (sin distinguir mayúsculas);
+        /// - rutas, dominios y URL: subcadena, solo si el indicador es lo bastante largo.
+        /// </summary>
+        public static bool Matches(string type, string indicator, string value)
+        {
+            if (string.IsNullOrEmpty(indicator) || string.IsNullOrEmpty(value)) return false;
+            if (type.IndexOf(":hashes.", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                type == "file:name" || type == "process:name")
+            {
+                return string.Equals(indicator, value, StringComparison.OrdinalIgnoreCase);
+            }
+            if (string.Equals(indicator, value, StringComparison.OrdinalIgnoreCase)) return true;
+            return IsUsableForSubstring(indicator) && value.IndexOf(indicator, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static void CheckIndicator(List<IocMatch> matches, Dictionary<string, List<string>> byType, string type, string value, string location, List<IocIndicator> indicators)
         {
             if (string.IsNullOrEmpty(value)) return;
-            if (!byType.ContainsKey(type)) return;
-            List<string> list = byType[type];
+            List<string> list;
+            if (!byType.TryGetValue(type, out list)) return;
             for (int i = 0; i < list.Count; i++)
             {
-                string ind = list[i];
-                bool hit = false;
-                if (type.IndexOf("hashes") >= 0)
+                if (!Matches(type, list[i], value)) continue;
+                AddMatch(matches, type, list[i], location, indicators);
+            }
+        }
+
+        /// <summary>
+        /// Busca indicadores dentro de un texto libre (archivo hosts, caché DNS,
+        /// valores del registro). Los nombres de archivo y proceso se buscan como
+        /// palabra completa dentro de una ruta.
+        /// </summary>
+        private static void MatchText(List<IocMatch> matches, Dictionary<string, List<string>> byType, string text,
+            string location, string[] types, List<IocIndicator> indicators)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            for (int t = 0; t < types.Length; t++)
+            {
+                List<string> list;
+                if (!byType.TryGetValue(types[t], out list)) continue;
+                for (int i = 0; i < list.Count; i++)
                 {
-                    hit = string.Equals(ind, value, StringComparison.OrdinalIgnoreCase);
-                }
-                else
-                {
-                    hit = value.IndexOf(ind, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                          string.Equals(value, ind, StringComparison.OrdinalIgnoreCase);
-                }
-                if (hit)
-                {
-                    IocMatch m = new IocMatch();
-                    m.Type = type;
-                    m.Indicator = ind;
-                    m.Location = location;
-                    m.Source = FindSource(indicators, type, ind);
-                    matches.Add(m);
+                    string ind = list[i];
+                    bool hit;
+                    if (types[t] == "file:name" || types[t] == "process:name")
+                        hit = ContainsFileName(text, ind);
+                    else
+                        hit = IsUsableForSubstring(ind) && text.IndexOf(ind, StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (hit) AddMatch(matches, types[t], ind, location, indicators);
                 }
             }
         }
 
+        /// <summary>
+        /// Comprueba si el texto contiene el nombre de archivo como componente
+        /// completo (precedido de inicio, espacio, comilla o barra).
+        /// </summary>
+        public static bool ContainsFileName(string text, string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length < 3 || string.IsNullOrEmpty(text)) return false;
+            int index = 0;
+            while ((index = text.IndexOf(name, index, StringComparison.OrdinalIgnoreCase)) >= 0)
+            {
+                bool startOk = index == 0 || "\\/\" '".IndexOf(text[index - 1]) >= 0;
+                int end = index + name.Length;
+                bool endOk = end == text.Length || "\" ,;".IndexOf(text[end]) >= 0;
+                if (startOk && endOk) return true;
+                index = end;
+            }
+            return false;
+        }
+
+        private static void AddMatch(List<IocMatch> matches, string type, string indicator, string location, List<IocIndicator> indicators)
+        {
+            for (int i = 0; i < matches.Count; i++)
+            {
+                if (matches[i].Type == type && matches[i].Indicator == indicator && matches[i].Location == location) return;
+            }
+            IocMatch m = new IocMatch();
+            m.Type = type;
+            m.Indicator = indicator;
+            m.Location = location;
+            m.Source = FindSource(indicators, type, indicator);
+            matches.Add(m);
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<List<IocIndicator>, Dictionary<string, string>> SourceMaps =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<List<IocIndicator>, Dictionary<string, string>>();
+
         private static string FindSource(List<IocIndicator> indicators, string type, string value)
         {
-            for (int i = 0; i < indicators.Count; i++)
+            Dictionary<string, string> map = SourceMaps.GetValue(indicators, delegate(List<IocIndicator> list)
             {
-                if (string.Equals(indicators[i].Type, type, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(indicators[i].Value, value, StringComparison.OrdinalIgnoreCase))
-                    return indicators[i].Source;
-            }
-            return string.Empty;
+                Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < list.Count; i++)
+                {
+                    string key = list[i].Type + "|" + list[i].Value;
+                    if (!d.ContainsKey(key)) d[key] = list[i].Source;
+                }
+                return d;
+            });
+            string source;
+            return map.TryGetValue(type + "|" + value, out source) ? source : string.Empty;
         }
 
         private static IEnumerable<string> SafeEnumerateFiles(string root)
@@ -516,31 +736,48 @@ namespace ClamGuard
             return result;
         }
 
-        private static string ComputeHash(string path, string algo)
+        /// <summary>
+        /// Calcula solo los hashes que se necesitan, leyendo el archivo una vez.
+        /// Claves: sha256, sha1, md5.
+        /// </summary>
+        private static Dictionary<string, string> ComputeHashes(string path, bool sha256, bool sha1, bool md5)
         {
+            Dictionary<string, string> result = new Dictionary<string, string>();
+            List<KeyValuePair<string, HashAlgorithm>> algos = new List<KeyValuePair<string, HashAlgorithm>>();
             try
             {
-                using (FileStream fs = File.OpenRead(path))
+                if (sha256) algos.Add(new KeyValuePair<string, HashAlgorithm>("sha256", SHA256.Create()));
+                if (sha1) algos.Add(new KeyValuePair<string, HashAlgorithm>("sha1", SHA1.Create()));
+                if (md5) algos.Add(new KeyValuePair<string, HashAlgorithm>("md5", MD5.Create()));
+                if (algos.Count == 0) return result;
+
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
-                    byte[] hash;
-                    if (algo == "md5")
+                    byte[] buffer = new byte[65536];
+                    int read;
+                    while ((read = fs.Read(buffer, 0, buffer.Length)) > 0)
                     {
-                        using (MD5 md5 = MD5.Create()) hash = md5.ComputeHash(fs);
+                        for (int i = 0; i < algos.Count; i++) algos[i].Value.TransformBlock(buffer, 0, read, null, 0);
                     }
-                    else if (algo == "sha1")
-                    {
-                        using (SHA1 sha1 = SHA1.Create()) hash = sha1.ComputeHash(fs);
-                    }
-                    else
-                    {
-                        using (SHA256 sha256 = SHA256.Create()) hash = sha256.ComputeHash(fs);
-                    }
-                    StringBuilder sb = new StringBuilder();
-                    for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
-                    return sb.ToString();
+                }
+                for (int i = 0; i < algos.Count; i++)
+                {
+                    algos[i].Value.TransformFinalBlock(new byte[0], 0, 0);
+                    byte[] hash = algos[i].Value.Hash;
+                    StringBuilder sb = new StringBuilder(hash.Length * 2);
+                    for (int j = 0; j < hash.Length; j++) sb.Append(hash[j].ToString("x2"));
+                    result[algos[i].Key] = sb.ToString();
                 }
             }
-            catch { return null; }
+            catch
+            {
+                result.Clear();
+            }
+            finally
+            {
+                for (int i = 0; i < algos.Count; i++) algos[i].Value.Dispose();
+            }
+            return result;
         }
 
         private static void Report(IProgress<IocProgress> progress, string stage, int percent, bool indeterminate)

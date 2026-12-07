@@ -256,6 +256,25 @@ inicio del registro.
 - **Buscar en el equipo**: muestra en tiempo real cada elemento analizado y lista
   las coincidencias.
 - Los IOCs cubren spyware (Pegasus, Predator, stalkerware, etc.) y otras amenazas.
+- Las descargas solo usan `https`, tienen tiempo y tamaño máximos (50 MB por
+  archivo), validan los orígenes del índice de MVT y que el contenido sea STIX2,
+  y conservan la versión anterior si algo falla. Cada origen se guarda con un
+  nombre único.
+- Los hashes STIX (`file:hashes.'SHA-256'`, `MD5`, `SHA-1`) se reconocen
+  correctamente y cada archivo se lee una sola vez. Los nombres de archivo y de
+  proceso deben coincidir exactamente, y las rutas y dominios solo se buscan como
+  subcadena si tienen al menos 6 caracteres, para evitar falsos positivos.
+
+## Auditoría de archivos
+
+Activa la auditoría de acceso a archivos de Windows (`auditpol` y SACL) y muestra
+los eventos 4663 de forma legible. Los scripts de PowerShell que usa (igual que
+los de Windows Defender y la limpieza final de la desinstalación) se ejecutan
+sin escribirse en disco (`-EncodedCommand`) y reciben los datos por variables de
+entorno, de modo que una ruta con comillas no puede alterar el script. Todas las
+herramientas del sistema (`cmd`, `powershell`, `msiexec`, `auditpol`,
+`ipconfig`…) se lanzan con su ruta completa de `System32`, nunca desde la carpeta
+de ClamGuard.
 
 ## Cortafuegos de Windows
 

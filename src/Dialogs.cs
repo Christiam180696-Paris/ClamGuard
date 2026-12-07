@@ -1843,7 +1843,7 @@ namespace ClamGuard
             try
             {
                 Directory.CreateDirectory(path);
-                Process.Start("explorer.exe", Cmd.Quote(path));
+                Process.Start(SystemTools.Resolve("explorer.exe"), Cmd.Quote(path));
             }
             catch (Exception ex)
             {

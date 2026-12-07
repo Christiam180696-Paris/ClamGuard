@@ -1000,11 +1000,8 @@ namespace ClamGuard
         private static bool SchedulePowershellCleanup(
             string appDir, string exe, UninstallOptions options, UninstallReport report)
         {
-            string scriptPath = null;
             try
             {
-                scriptPath = Path.Combine(Path.GetTempPath(),
-                    "ClamGuard-uninstall-" + Guid.NewGuid().ToString("N") + ".ps1");
 
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("$ErrorActionPreference = 'SilentlyContinue'");
@@ -1066,25 +1063,21 @@ namespace ClamGuard
                 sb.AppendLine("  $left = Get-ChildItem -LiteralPath $app -Force -ErrorAction SilentlyContinue");
                 sb.AppendLine("  if (-not $left) { Remove-Item -LiteralPath $app -Force -ErrorAction SilentlyContinue }");
                 sb.AppendLine("}");
-                sb.AppendLine("Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue");
-
-                File.WriteAllText(scriptPath, sb.ToString(), new UTF8Encoding(false));
-
+                // El script no se guarda en %TEMP%: un programa sin privilegios
+                // podría sustituirlo antes de que se ejecute como administrador.
                 ProcessStartInfo info = new ProcessStartInfo();
-                info.FileName = Defender.PowerShellPath();
-                info.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File " +
-                    Cmd.Quote(scriptPath);
+                info.FileName = SystemTools.Resolve("powershell.exe");
+                info.Arguments = "-WindowStyle Hidden " + PsScript.EncodedArguments(sb.ToString());
                 info.UseShellExecute = false;
                 info.CreateNoWindow = true;
                 info.WindowStyle = ProcessWindowStyle.Hidden;
-                info.WorkingDirectory = Path.GetTempPath();
+                info.WorkingDirectory = SystemTools.System32;
                 Process.Start(info);
                 return true;
             }
             catch (Exception ex)
             {
                 report.AddWarning("No se pudo programar la limpieza final: " + ex.Message);
-                try { if (scriptPath != null && File.Exists(scriptPath)) File.Delete(scriptPath); } catch { }
                 return false;
             }
         }
@@ -1108,7 +1101,7 @@ namespace ClamGuard
 
         private static string PsQuote(string value)
         {
-            return "'" + (value ?? string.Empty).Replace("'", "''") + "'";
+            return PsScript.Quote(value);
         }
 
         private static void Report(

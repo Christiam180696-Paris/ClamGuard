@@ -94,13 +94,15 @@ namespace ClamGuard
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = exe;
+                psi.FileName = SystemTools.Resolve(exe);
                 psi.Arguments = arguments;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
-                if (!string.IsNullOrEmpty(workingDirectory)) psi.WorkingDirectory = workingDirectory;
+                // Sin carpeta de trabajo explícita se usa System32 y no la del
+                // usuario, para no cargar nada colocado junto a ClamGuard.exe.
+                psi.WorkingDirectory = !string.IsNullOrEmpty(workingDirectory) ? workingDirectory : SystemTools.System32;
                 if (environment != null)
                 {
                     foreach (KeyValuePair<string, string> pair in environment)
@@ -254,6 +256,86 @@ namespace ClamGuard
             output = result.Output;
             error = result.Error;
             return result.ExitCode;
+        }
+    }
+
+    /// <summary>
+    /// Resuelve las herramientas del sistema (cmd.exe, powershell.exe,
+    /// msiexec.exe…) a su ruta completa en System32. Si se lanzaran solo por
+    /// nombre, Windows buscaría primero en la carpeta de ClamGuard.exe (por
+    /// ejemplo, Descargas) y un programa con ese nombre se ejecutaría como
+    /// administrador.
+    /// </summary>
+    public static class SystemTools
+    {
+        public static string System32
+        {
+            get { return Environment.GetFolderPath(Environment.SpecialFolder.System); }
+        }
+
+        public static string Resolve(string exe)
+        {
+            if (string.IsNullOrEmpty(exe)) return exe;
+            if (exe.IndexOf('\\') >= 0 || exe.IndexOf('/') >= 0 || Path.IsPathRooted(exe)) return exe;
+            string name = exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? exe : exe + ".exe";
+            if (string.Equals(name, "powershell.exe", StringComparison.OrdinalIgnoreCase))
+                return Path.Combine(System32, @"WindowsPowerShell\v1.0\powershell.exe");
+            if (string.Equals(name, "explorer.exe", StringComparison.OrdinalIgnoreCase))
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+            string candidate = Path.Combine(System32, name);
+            if (File.Exists(candidate)) return candidate;
+            throw new FileNotFoundException("No se encontró la herramienta del sistema " + name + " en " + System32 + ".");
+        }
+    }
+
+    /// <summary>
+    /// Ejecuta scripts de PowerShell sin escribirlos en disco (-EncodedCommand).
+    /// Un script guardado en %TEMP% podía ser sustituido por un programa sin
+    /// privilegios entre su escritura y su ejecución como administrador.
+    /// </summary>
+    public static class PsScript
+    {
+        /// <summary>
+        /// Cita un texto como cadena literal de PowerShell. PowerShell también
+        /// trata como comillas simples ‘ ’ ‚ ‛, así que se duplican todas.
+        /// </summary>
+        public static string Quote(string value)
+        {
+            StringBuilder sb = new StringBuilder("'");
+            foreach (char c in value ?? string.Empty)
+            {
+                if (c == '\'' || c == '‘' || c == '’' || c == '‚' || c == '‛') sb.Append(c);
+                sb.Append(c);
+            }
+            sb.Append('\'');
+            return sb.ToString();
+        }
+
+        public static string EncodedArguments(string script)
+        {
+            // La salida se fuerza a UTF-8 para leer bien rutas con acentos.
+            string full = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n" + script;
+            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(full));
+            return "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded;
+        }
+
+        /// <summary>
+        /// Ejecuta el script y devuelve todas las líneas de salida estándar.
+        /// Los datos variables deben pasarse en <paramref name="environment"/> y
+        /// leerse con $env:NOMBRE, en lugar de incrustarlos en el script.
+        /// </summary>
+        public static ProcessResult Run(string script, IDictionary<string, string> environment, int timeoutMs,
+            CancellationToken token, List<string> allLines)
+        {
+            object sync = new object();
+            return Proc.RunStreaming("powershell.exe", EncodedArguments(script), null, timeoutMs, token,
+                delegate(string line, bool isError)
+                {
+                    if (!isError && allLines != null)
+                    {
+                        lock (sync) { allLines.Add(line); }
+                    }
+                }, environment);
         }
     }
 }
