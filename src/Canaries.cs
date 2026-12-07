@@ -64,8 +64,22 @@ namespace ClamGuard
         public static bool IsCanaryName(string fileName)
         {
             if (string.IsNullOrEmpty(fileName)) return false;
-            return fileName.IndexOf(Prefix, StringComparison.OrdinalIgnoreCase) >= 0
-                && (fileName.StartsWith("!!!", StringComparison.Ordinal) || fileName.StartsWith("~~~", StringComparison.Ordinal));
+            // Forma exacta: !!!Prefijo-ETIQUETA.docx o ~~~Prefijo-ETIQUETA.xlsx (etiqueta no vacía).
+            string ext;
+            if (fileName.StartsWith("!!!" + Prefix, StringComparison.OrdinalIgnoreCase)) ext = ".docx";
+            else if (fileName.StartsWith("~~~" + Prefix, StringComparison.OrdinalIgnoreCase)) ext = ".xlsx";
+            else return false;
+            if (!fileName.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) return false;
+            int start = 3 + Prefix.Length;
+            int end = fileName.Length - ext.Length;
+            if (end <= start) return false;
+            for (int i = start; i < end; i++)
+            {
+                char c = fileName[i];
+                bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+                if (!ok) return false;
+            }
+            return true;
         }
 
         public bool IsOwnCanary(string path)

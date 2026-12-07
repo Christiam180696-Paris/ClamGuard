@@ -443,6 +443,10 @@ $names = [ClamGuard.CanaryStore]::CanaryNames('PC-1')
 Check 'Nombres de trampa' ($names[0] -eq '!!!ClamGuard-no-tocar-PC-1.docx' -and $names[1] -eq '~~~ClamGuard-no-tocar-PC-1.xlsx')
 Check 'Patron de trampa de cualquier equipo' ([ClamGuard.CanaryStore]::IsCanaryName('~~~ClamGuard-no-tocar-OTRO.xlsx'))
 Check 'Un archivo normal no es trampa' (-not [ClamGuard.CanaryStore]::IsCanaryName('informe.docx'))
+Check 'Un exe con nombre de trampa no es trampa' (-not [ClamGuard.CanaryStore]::IsCanaryName('!!!ClamGuard-no-tocar-x.exe'))
+Check 'Extension cruzada no es trampa' (-not [ClamGuard.CanaryStore]::IsCanaryName('!!!ClamGuard-no-tocar-PC-1.xlsx'))
+Check 'Etiqueta vacia no es trampa' (-not [ClamGuard.CanaryStore]::IsCanaryName('!!!ClamGuard-no-tocar-.docx'))
+Check 'Mayusculas y minusculas indiferentes' ([ClamGuard.CanaryStore]::IsCanaryName('!!!clamguard-NO-TOCAR-pc-1.DOCX'))
 $roots = New-Object 'System.Collections.Generic.List[string]'
 $r1 = Join-Path $work 'canary\Docs'; $r2 = Join-Path $work 'canary\AppData\Local\Temp'
 New-Item -ItemType Directory $r1, $r2 -Force | Out-Null
