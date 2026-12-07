@@ -59,9 +59,11 @@ namespace ClamGuard
             return new Font("Segoe UI", size, style, GraphicsUnit.Point);
         }
 
+        public const string IconFontName = "Segoe MDL2 Assets";
+
         public static Font Icon(float size)
         {
-            return new Font("Segoe MDL2 Assets", size, FontStyle.Regular, GraphicsUnit.Point);
+            return new Font(IconFontName, size, FontStyle.Regular, GraphicsUnit.Point);
         }
 
         public static GraphicsPath RoundedRect(Rectangle bounds, int radius)

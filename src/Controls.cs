@@ -393,14 +393,27 @@ namespace ClamGuard
             using (SolidBrush brush = new SolidBrush(_badgeColor))
                 g.FillPath(brush, path);
 
-            float size = Math.Max(9f, Height * 0.44f);
-            using (Font font = Theme.Icon(size))
-            using (StringFormat format = new StringFormat())
+            if (string.IsNullOrEmpty(_glyph)) return;
+            // El tamaño va en píxeles y proporcional al recuadro: en puntos, el
+            // escalado de Windows (125 %, 150 %…) se aplicaba dos veces (al
+            // recuadro y a la fuente) y el icono se salía del fondo. Además se
+            // centra el dibujo real del icono, no la caja de la letra, que en
+            // Segoe MDL2 Assets no coincide con él.
+            float emPixels = Math.Max(9f, Math.Min(Width, Height) * 0.55f);
+            using (FontFamily family = new FontFamily(Theme.IconFontName))
+            using (GraphicsPath glyph = new GraphicsPath())
             {
-                format.Alignment = StringAlignment.Center;
-                format.LineAlignment = StringAlignment.Center;
+                glyph.AddString(_glyph, family, (int)FontStyle.Regular, emPixels, PointF.Empty,
+                    StringFormat.GenericTypographic);
+                RectangleF ink = glyph.GetBounds();
+                if (ink.Width <= 0 || ink.Height <= 0) return;
+                using (Matrix move = new Matrix())
+                {
+                    move.Translate(Width / 2f - (ink.X + ink.Width / 2f), Height / 2f - (ink.Y + ink.Height / 2f));
+                    glyph.Transform(move);
+                }
                 using (SolidBrush brush = new SolidBrush(_glyphColor))
-                    g.DrawString(_glyph, font, brush, rect, format);
+                    g.FillPath(brush, glyph);
             }
         }
     }

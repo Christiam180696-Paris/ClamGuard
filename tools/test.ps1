@@ -323,6 +323,42 @@ Check 'Las rutas y datos no se alteran' ([ClamGuard.L10n]::Tr('C:\Users\ana\Cuar
 Check 'Plantilla con orden distinto en ingles' ([ClamGuard.L10n]::T('hace {0} min', 5) -eq '5 min ago')
 [ClamGuard.L10n]::Load('es-ES')
 
+# --- Iconos de las tarjetas ------------------------------------------------------
+Section 'Iconos centrados en su recuadro'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+function Get-InkBox([string]$glyph, [int]$size) {
+    $badge = New-Object ClamGuard.IconBadge
+    $badge.Size = New-Object System.Drawing.Size $size, $size
+    $badge.BackColor = [System.Drawing.Color]::White
+    $badge.BadgeColor = [System.Drawing.Color]::White
+    $badge.GlyphColor = [System.Drawing.Color]::Black
+    $badge.Glyph = $glyph
+    $bmp = New-Object System.Drawing.Bitmap $size, $size
+    $badge.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle 0, 0, $size, $size))
+    $minX = $size; $minY = $size; $maxX = -1; $maxY = -1
+    for ($y = 0; $y -lt $size; $y++) { for ($x = 0; $x -lt $size; $x++) {
+        if ($bmp.GetPixel($x, $y).R -lt 160) {
+            if ($x -lt $minX) { $minX = $x }; if ($x -gt $maxX) { $maxX = $x }
+            if ($y -lt $minY) { $minY = $y }; if ($y -gt $maxY) { $maxY = $y }
+        } } }
+    $bmp.Dispose(); $badge.Dispose()
+    return @{ MinX = $minX; MinY = $minY; MaxX = $maxX; MaxY = $maxY }
+}
+$glyphs = [ordered]@{ 'escudo' = [ClamGuard.Theme]::GlyphShield; 'lupa' = [ClamGuard.Theme]::GlyphScan;
+                      'actualizar' = [ClamGuard.Theme]::GlyphRefresh; 'informacion' = [ClamGuard.Theme]::GlyphInfo }
+foreach ($size in 42, 52) {
+    foreach ($name in $glyphs.Keys) {
+        $box = Get-InkBox $glyphs[$name] $size
+        $drawn = $box.MaxX -ge 0
+        $margin = [Math]::Min([Math]::Min($box.MinX, $box.MinY), [Math]::Min($size - 1 - $box.MaxX, $size - 1 - $box.MaxY))
+        $cx = ($box.MinX + $box.MaxX) / 2.0; $cy = ($box.MinY + $box.MaxY) / 2.0
+        $mid = ($size - 1) / 2.0
+        $detail = "caja=($($box.MinX),$($box.MinY))-($($box.MaxX),$($box.MaxY)) en ${size}px"
+        Check "Icono $name dibujado y con margen en ${size}px" ($drawn -and $margin -ge [Math]::Floor($size * 0.2)) $detail
+        Check "Icono $name centrado en ${size}px" ($drawn -and [Math]::Abs($cx - $mid) -le 1.5 -and [Math]::Abs($cy - $mid) -le 1.5) $detail
+    }
+}
+
 # --- Valores por defecto y politica ante amenazas ---------------------------------
 Section 'Valores por defecto y politica ante amenazas'
 $def = New-Object ClamGuard.AppSettings
