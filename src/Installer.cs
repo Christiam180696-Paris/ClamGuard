@@ -50,6 +50,7 @@ namespace ClamGuard
         private const string FallbackUrlX64 = "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.4/clamav-1.5.4.win.x64.msi";
         private const string FallbackShaX64 = "a025fa23a4b9d64fce448d5a211afcf30dc26ba6528186e6223d1b945f9d95d6";
         private const long RequiredFreeSpace = 2L * 1024 * 1024 * 1024;
+        private const long MaxMsiBytes = 1024L * 1024 * 1024;
 
         public static InstallResult Install(
             AppSettings settings,
@@ -160,6 +161,17 @@ namespace ClamGuard
                 }
                 Log(log, LogLevel.Ok, "SHA-256 del instalador verificado: " + actualHash);
 
+                string signatureMessage;
+                if (!Authenticode.CheckOptionalPublisher(msiPath, "Cisco", out signatureMessage))
+                {
+                    try { File.Delete(msiPath); } catch { }
+                    result.Message = "La firma digital del instalador no es válida o no es de Cisco: " + signatureMessage +
+                        ". Se descartó el archivo.";
+                    AppLog.Error(result.Message);
+                    return result;
+                }
+                Log(log, LogLevel.Info, signatureMessage);
+
                 Report(progress, "Instalando ClamAV (MSI)...", 65, true);
                 Log(log, LogLevel.Info, "Ejecutando el instalador oficial de ClamAV en modo silencioso...");
                 string msiArgs = "/i " + Cmd.Quote(msiPath) + " /qn /norestart /l*v " + Cmd.Quote(AppPaths.MsiLog);
@@ -179,6 +191,10 @@ namespace ClamGuard
                     return result;
                 }
 
+                // Se recuerda qué producto instaló ClamGuard para no desinstalar
+                // después un ClamAV que el usuario ya tenía.
+                string productCode = Uninstaller.FindClamAvProductCode();
+                StateStore.Mutate(delegate(AppState s) { s.ClamAvProductCode = productCode; });
                 settings.ClamAvDirectory = installed;
                 settings.Save();
                 ClamAv.WriteConfigs(settings);
@@ -306,8 +322,12 @@ namespace ClamGuard
                 while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                 {
                     token.ThrowIfCancellationRequested();
-                    output.Write(buffer, 0, read);
                     received += read;
+                    // Tamaño máximo: el esperado más un margen, o 1 GB si no se conoce.
+                    long limit = expectedSize > 0 ? expectedSize + 1024 * 1024 : MaxMsiBytes;
+                    if (received > limit || received > MaxMsiBytes)
+                        throw new InvalidDataException("La descarga supera el tamaño esperado del instalador.");
+                    output.Write(buffer, 0, read);
                     if (onProgress != null && (DateTime.UtcNow - last).TotalMilliseconds > 300)
                     {
                         last = DateTime.UtcNow;

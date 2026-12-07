@@ -314,9 +314,11 @@ namespace ClamGuard
         public static string EncodedArguments(string script)
         {
             // La salida se fuerza a UTF-8 para leer bien rutas con acentos.
-            string full = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n" + script;
+            // Sin barras de progreso (ensucian la salida de error) y en UTF-8.
+            string full = "$ProgressPreference = 'SilentlyContinue'\r\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n" + script;
             string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(full));
-            return "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded;
+            // -OutputFormat Text: los errores llegan como texto legible y no en CLIXML.
+            return "-NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand " + encoded;
         }
 
         /// <summary>

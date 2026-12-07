@@ -343,17 +343,31 @@ namespace ClamGuard
                 FileSystemSecurity security = info.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
                 if (!IsSecure(security, true, out reason)) { reason = "la carpeta " + reason; return false; }
 
+                // Además de los ejecutables, las DLL de la carpeta: clamd las carga.
+                List<string> files = new List<string>();
                 if (executables != null)
                 {
-                    for (int i = 0; i < executables.Length; i++)
-                    {
-                        string file = Path.Combine(dir, executables[i]);
-                        if (!File.Exists(file)) continue;
-                        FileInfo fi = new FileInfo(file);
-                        if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) { reason = executables[i] + " es un enlace"; return false; }
-                        FileSystemSecurity fileSec = fi.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
-                        if (!IsSecure(fileSec, false, out reason)) { reason = executables[i] + ": " + reason; return false; }
-                    }
+                    for (int i = 0; i < executables.Length; i++) files.Add(Path.Combine(dir, executables[i]));
+                }
+                try { files.AddRange(Directory.GetFiles(dir, "*.dll")); } catch { }
+                for (int i = 0; i < files.Count; i++)
+                {
+                    if (!File.Exists(files[i])) continue;
+                    FileInfo fi = new FileInfo(files[i]);
+                    if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) { reason = fi.Name + " es un enlace"; return false; }
+                    FileSystemSecurity fileSec = fi.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+                    if (!IsSecure(fileSec, false, out reason)) { reason = fi.Name + ": " + reason; return false; }
+                }
+
+                // Ninguna carpeta superior debe permitir a un usuario sin
+                // privilegios renombrar o sustituir la carpeta de ClamAV.
+                DirectoryInfo parent = info.Parent;
+                while (parent != null)
+                {
+                    if ((parent.Attributes & FileAttributes.ReparsePoint) != 0) { reason = "la carpeta superior " + parent.FullName + " es un enlace"; return false; }
+                    FileSystemSecurity parentSec = parent.GetAccessControl(AccessControlSections.Access);
+                    if (!AncestorIsSecure(parentSec, out reason)) { reason = "la carpeta superior " + parent.FullName + " " + reason; return false; }
+                    parent = parent.Parent;
                 }
                 return true;
             }
@@ -362,6 +376,32 @@ namespace ClamGuard
                 reason = "no se pudieron leer los permisos (" + ex.Message + ")";
                 return false;
             }
+        }
+
+        /// <summary>
+        /// En una carpeta superior basta con que nadie sin privilegios pueda borrar
+        /// o renombrar su contenido ni cambiar sus permisos o su propietario.
+        /// </summary>
+        private static bool AncestorIsSecure(FileSystemSecurity security, out string reason)
+        {
+            reason = string.Empty;
+            const int dangerous =
+                (int)FileSystemRights.DeleteSubdirectoriesAndFiles |
+                (int)FileSystemRights.ChangePermissions |
+                (int)FileSystemRights.TakeOwnership;
+            const int genericAll = 0x10000000;
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            {
+                if (rule.AccessControlType != AccessControlType.Allow) continue;
+                if ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
+                int rights = (int)rule.FileSystemRights;
+                if ((rights & (dangerous | genericAll)) == 0) continue;
+                SecurityIdentifier sid = rule.IdentityReference as SecurityIdentifier;
+                if (sid != null && IsTrustedPrincipal(sid)) continue;
+                reason = "permite modificar su contenido a " + Describe(sid);
+                return false;
+            }
+            return true;
         }
 
         private static bool IsSecure(FileSystemSecurity security, bool isDirectory, out string reason)

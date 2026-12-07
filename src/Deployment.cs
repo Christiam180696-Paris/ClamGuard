@@ -54,9 +54,12 @@ namespace ClamGuard
         {
             get
             {
+                // Solo la copia de Archivos de programa: registrar en todo el equipo
+                // un ejecutable de Descargas permitiría a cualquier programa del
+                // usuario sustituirlo y que se ejecutara con privilegios.
                 if (File.Exists(InstalledExe) && SecureFs.IsTrustedExecutableDirectory(InstallDir, ExeName))
                     return InstalledExe;
-                return AppPaths.ExePath;
+                return null;
             }
         }
 
@@ -138,8 +141,24 @@ namespace ClamGuard
         {
             string staging = InstalledExe + ".new";
             if (File.Exists(staging)) File.Delete(staging);
-            File.Copy(source, staging, false);
-            if (!string.Equals(ClamInstaller.ComputeSha256(staging), ClamInstaller.ComputeSha256(source), StringComparison.OrdinalIgnoreCase))
+            // El original se abre sin permitir escrituras, borrados ni cambios de
+            // nombre mientras se copia, y el hash se calcula sobre lo leído.
+            string sourceHash;
+            using (FileStream input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (FileStream output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] buffer = new byte[65536];
+                int read;
+                while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    sha.TransformBlock(buffer, 0, read, null, 0);
+                    output.Write(buffer, 0, read);
+                }
+                sha.TransformFinalBlock(new byte[0], 0, 0);
+                sourceHash = QuarantineStore.ToHex(sha.Hash);
+            }
+            if (!string.Equals(ClamInstaller.ComputeSha256(staging), sourceHash, StringComparison.OrdinalIgnoreCase))
             {
                 File.Delete(staging);
                 throw new IOException("La copia del ejecutable no coincide con el original.");
@@ -287,12 +306,14 @@ namespace ClamGuard
             try
             {
                 SecureExistingService(log);
-                if (!IsRunningInstalled && File.Exists(InstalledExe))
+                if (!IsRunningInstalled)
                 {
-                    // Mantiene la copia instalada al día si se ejecuta una versión más nueva.
+                    // Instala (o actualiza, si esta versión es más nueva) la copia de
+                    // Archivos de programa, a la que apuntan el servicio, el menú
+                    // contextual y el registro de desinstalación.
                     string exe;
                     string error;
-                    Deploy(out exe, out error);
+                    if (!Deploy(out exe, out error)) Emit(log, LogLevel.Warn, error);
                 }
             }
             catch (Exception ex)
@@ -306,6 +327,68 @@ namespace ClamGuard
         private static string ScExePath()
         {
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "sc.exe");
+        }
+
+        // ------------------------------------------------------------------
+        // Icono de la bandeja al iniciar sesión
+        // ------------------------------------------------------------------
+
+        private const string TrayTaskName = "ClamGuard Bandeja";
+
+        /// <summary>
+        /// Indica si existe la tarea programada que abre ClamGuard en la bandeja
+        /// al iniciar sesión.
+        /// </summary>
+        public static bool IsTrayAtLogonEnabled()
+        {
+            try
+            {
+                ProcessResult r = Proc.Run("schtasks.exe", "/Query /TN " + Cmd.Quote(TrayTaskName), null, 20000,
+                    System.Threading.CancellationToken.None);
+                return r.ExitCode == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Crea o quita la tarea programada que abre ClamGuard en la bandeja al
+        /// iniciar sesión el usuario actual, con privilegios elevados y sin
+        /// aviso de UAC (así la interfaz no pide permiso en cada arranque).
+        /// Solo se usa la copia de Archivos de programa.
+        /// </summary>
+        public static bool SetTrayAtLogon(bool enable, out string error)
+        {
+            error = string.Empty;
+            try
+            {
+                if (!enable)
+                {
+                    Proc.Run("schtasks.exe", "/Delete /TN " + Cmd.Quote(TrayTaskName) + " /F", null, 20000,
+                        System.Threading.CancellationToken.None);
+                    return true;
+                }
+                string exe;
+                if (!Deploy(out exe, out error)) return false;
+                string user = Environment.UserDomainName + "\\" + Environment.UserName;
+                string arguments = "/Create /TN " + Cmd.Quote(TrayTaskName) +
+                    " /TR " + Cmd.Quote("\"" + exe + "\" --tray") +
+                    " /SC ONLOGON /RL HIGHEST /IT /F /RU " + Cmd.Quote(user);
+                ProcessResult r = Proc.Run("schtasks.exe", arguments, null, 30000, System.Threading.CancellationToken.None);
+                if (r.ExitCode != 0)
+                {
+                    error = (r.Error + " " + r.Output).Trim();
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
         }
 
         // ------------------------------------------------------------------

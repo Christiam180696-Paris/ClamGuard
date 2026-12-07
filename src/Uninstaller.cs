@@ -221,6 +221,7 @@ namespace ClamGuard
             {
                 string menuError;
                 ExplorerMenu.Apply(false, out menuError);
+                Deployment.SetTrayAtLogon(false, out menuError);
             }
             catch
             {
@@ -591,9 +592,21 @@ namespace ClamGuard
             StopClamAvProcesses(engineDir);
 
             string productCode = FindClamAvProductCode();
+            string installedByUs = StateStore.Load().ClamAvProductCode;
+            if (!string.IsNullOrEmpty(productCode) &&
+                !string.Equals(productCode, installedByUs, StringComparison.OrdinalIgnoreCase))
+            {
+                // Solo se desinstala el ClamAV que instaló ClamGuard: si ya estaba
+                // instalado (u otra aplicación depende de él), se conserva.
+                report.AddWarning("ClamAV no lo instaló ClamGuard (o lo instaló una versión anterior), así que se conserva. " +
+                    "Si quieres quitarlo, desinstálalo desde Aplicaciones instaladas.");
+                return;
+            }
             if (!string.IsNullOrEmpty(productCode))
             {
-                string msiLog = Path.Combine(Path.GetTempPath(), "ClamGuard-uninstall-msi.log");
+                // El registro va a la carpeta protegida, no a %TEMP% del usuario,
+                // donde un enlace podría redirigir la escritura como administrador.
+                string msiLog = Path.Combine(AppPaths.LogsDir, "msi-uninstall.log");
                 string arguments = "/x " + productCode + " /qn /norestart /l*v " + Cmd.Quote(msiLog);
                 Emit(log, LogLevel.Info, "Desinstalando ClamAV con msiexec " + productCode + "…");
                 ProcessResult result = Proc.Run("msiexec.exe", arguments, null,
@@ -781,7 +794,13 @@ namespace ClamGuard
                 {
                     try
                     {
-                        if (Directory.Exists(dirs[i])) DeletePath(dirs[i]);
+                        if (!Directory.Exists(dirs[i])) continue;
+                        // Son carpetas del perfil del usuario: se borran con PowerShell,
+                        // que no atraviesa uniones, en lugar de recorrerlas por ruta.
+                        Dictionary<string, string> env = new Dictionary<string, string>();
+                        env["CG_DELETE_PATH"] = dirs[i];
+                        PsScript.Run("Remove-Item -LiteralPath $env:CG_DELETE_PATH -Recurse -Force -ErrorAction SilentlyContinue",
+                            env, 60000, CancellationToken.None, null);
                     }
                     catch
                     {
@@ -915,14 +934,13 @@ namespace ClamGuard
 
             DeleteShortcuts(report);
 
-            // Archivos que no están en uso se pueden borrar ahora.
-            string[] names = new string[]
-            {
-                "ClamGuard.exe.config",
-                "ClamGuard.exe.manifest",
-                "ClamGuard.pdb",
-                "README.md"
-            };
+            // Archivos que no están en uso se pueden borrar ahora. README.md solo se
+            // borra en la carpeta de instalación: en Descargas o el Escritorio podría
+            // ser un archivo del usuario.
+            bool ownFolder = Deployment.SamePath(appDir, Deployment.InstallDir);
+            string[] names = ownFolder
+                ? new string[] { "ClamGuard.exe.config", "ClamGuard.exe.manifest", "ClamGuard.pdb", "README.md" }
+                : new string[] { "ClamGuard.exe.config", "ClamGuard.exe.manifest", "ClamGuard.pdb" };
             for (int i = 0; i < names.Length; i++)
             {
                 try
@@ -1014,7 +1032,9 @@ namespace ClamGuard
                 sb.AppendLine("Start-Sleep -Milliseconds 800");
                 sb.AppendLine("$app = " + PsQuote(appDir));
                 sb.AppendLine("$exe = " + PsQuote(exe));
-                sb.AppendLine("$names = @('ClamGuard.exe.config','ClamGuard.exe.manifest','ClamGuard.pdb','README.md')");
+                sb.AppendLine(Deployment.SamePath(appDir, Deployment.InstallDir)
+                    ? "$names = @('ClamGuard.exe.config','ClamGuard.exe.manifest','ClamGuard.pdb','README.md')"
+                    : "$names = @('ClamGuard.exe.config','ClamGuard.exe.manifest','ClamGuard.pdb')");
                 sb.AppendLine("foreach ($n in $names) { Remove-Item -LiteralPath (Join-Path $app $n) -Force -ErrorAction SilentlyContinue }");
                 sb.AppendLine("Get-ChildItem -LiteralPath $app -Filter 'ClamGuard-*-win.zip' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue");
                 sb.AppendLine("Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue");

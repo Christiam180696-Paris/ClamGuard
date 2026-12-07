@@ -15,7 +15,6 @@ namespace ClamGuard
         private ListBox _lstPrograms;
         private ListBox _lstPorts;
         private TextBox _txtPort;
-        private string _lastRulesOutput = string.Empty;
         private string _editingRuleName = string.Empty;
 
         public FirewallDialog()
@@ -325,125 +324,71 @@ namespace ClamGuard
             RefreshStatus();
         }
 
-        private void RefreshStatus()
-        {
-            string status = Firewall.GetStatus();
-            _rtbStatus.Clear();
-            _rtbStatus.AppendText(status + Environment.NewLine + Environment.NewLine);
+        private List<FirewallRule> _rules = new List<FirewallRule>();
+        private bool _refreshing;
 
-            string rulesOutput, err;
-            Firewall.RunNetsh("advfirewall firewall show rule name=all", out rulesOutput, out err);
-            _lastRulesOutput = rulesOutput ?? string.Empty;
-            _rtbStatus.AppendText("=== REGLAS ===" + Environment.NewLine + rulesOutput);
+        /// <summary>
+        /// Consulta el estado y las reglas en segundo plano (PowerShell tarda unos
+        /// segundos) y actualiza las listas al terminar.
+        /// </summary>
+        private async void RefreshStatus()
+        {
+            if (_refreshing) return;
+            _refreshing = true;
+            _lblStatus.Text = "Consultando el cortafuegos…";
+            string status = null;
+            string error = null;
+            List<FirewallRule> rules = null;
+            try
+            {
+                await System.Threading.Tasks.Task.Run(delegate
+                {
+                    status = Firewall.GetStatus();
+                    rules = Firewall.ListRules(out error);
+                });
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+            _refreshing = false;
+            if (IsDisposed) return;
+
+            _rules = rules ?? new List<FirewallRule>();
+            _rtbStatus.Clear();
+            _rtbStatus.AppendText((status ?? string.Empty) + Environment.NewLine + Environment.NewLine);
+            if (!string.IsNullOrEmpty(error)) _rtbStatus.AppendText("Error: " + error + Environment.NewLine);
+            int enabled = 0;
+            foreach (FirewallRule r in _rules) if (r.Enabled) enabled++;
+            _rtbStatus.AppendText("=== REGLAS === " + _rules.Count + " en total, " + enabled + " activas" + Environment.NewLine);
+            foreach (FirewallRule r in _rules)
+            {
+                if (!r.Enabled) continue;
+                _rtbStatus.AppendText((r.IsInbound ? "Entrada" : "Salida") + " · " + (r.IsAllow ? "Permitir" : "Bloquear") +
+                    " · " + r.DisplayName + (r.HasLocalPort ? " · " + r.Protocol + "/" + r.LocalPort : string.Empty) + Environment.NewLine);
+            }
 
             _lstPrograms.Items.Clear();
-            _lstPorts.Items.Clear();
-            ParseRules(rulesOutput);
+            foreach (FirewallRule r in _rules)
+            {
+                if (!r.HasProgram || !r.IsInbound) continue;
+                string item = r.DisplayName + " -> " + r.Program;
+                if (!_lstPrograms.Items.Contains(item)) _lstPrograms.Items.Add(item);
+            }
             PopulatePorts("all");
             _lblStatus.Text = "Estado: consultado. Puertos listados: " + _lstPorts.Items.Count +
                 (Firewall.IsElevated ? " (Administrador)" : " (Sin permisos de administrador)");
         }
 
-        private void ParseRules(string output)
-        {
-            if (string.IsNullOrEmpty(output)) return;
-            string[] lines = output.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.None);
-            Dictionary<string, string> current = null;
-            List<Dictionary<string, string>> blocks = new List<Dictionary<string, string>>();
-            for (int i = 0; i < lines.Length; i++)
-            {
-                string line = lines[i].Trim();
-                if (line.IndexOf("Nombre de regla", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    line.IndexOf("Rule Name", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    if (current != null && current.Count > 0) blocks.Add(current);
-                    current = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                }
-                if (current == null) continue;
-                if (string.IsNullOrEmpty(line)) continue;
-                int colon = line.IndexOf(':');
-                if (colon > 0)
-                {
-                    string key = line.Substring(0, colon).Trim();
-                    string val = line.Substring(colon + 1).Trim();
-                    if (!current.ContainsKey(key)) current[key] = val;
-                }
-            }
-            if (current != null && current.Count > 0) blocks.Add(current);
-
-            foreach (Dictionary<string, string> b in blocks)
-            {
-                string name = GetDictVal(b, "Nombre de regla", "Rule Name");
-                string program = GetDictVal(b, "Programa", "Program");
-                string localPort = GetDictVal(b, "Puerto local", "LocalPort");
-                string action = GetDictVal(b, "Acción", "Action", "Accion");
-
-                if (!string.IsNullOrEmpty(program) && program.IndexOf("N/A", StringComparison.OrdinalIgnoreCase) < 0 &&
-                    program.IndexOf("Cualquiera", StringComparison.OrdinalIgnoreCase) < 0)
-                {
-                    string item = name + " -> " + program;
-                    if (!_lstPrograms.Items.Contains(item)) _lstPrograms.Items.Add(item);
-                }
-                if (!string.IsNullOrEmpty(localPort) && localPort.IndexOf("Cualquiera", StringComparison.OrdinalIgnoreCase) < 0 &&
-                    localPort.IndexOf("Any", StringComparison.OrdinalIgnoreCase) < 0)
-                {
-                    string item = name + " (" + localPort + ")";
-                    if (!_lstPorts.Items.Contains(item)) _lstPorts.Items.Add(item);
-                }
-            }
-        }
-
         private void PopulatePorts(string filter)
         {
-            if (string.IsNullOrEmpty(_lastRulesOutput))
-            {
-                string o, e;
-                Firewall.RunNetsh("advfirewall firewall show rule name=all", out o, out e);
-                _lastRulesOutput = o ?? string.Empty;
-            }
             _lstPorts.Items.Clear();
-            if (string.IsNullOrEmpty(_lastRulesOutput)) return;
-
-            string[] lines = _lastRulesOutput.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.None);
-            Dictionary<string, string> current = null;
-            List<Dictionary<string, string>> blocks = new List<Dictionary<string, string>>();
-            for (int i = 0; i < lines.Length; i++)
+            foreach (FirewallRule r in _rules)
             {
-                string line = lines[i].Trim();
-                if (line.IndexOf("Nombre de regla", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    line.IndexOf("Rule Name", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    if (current != null && current.Count > 0) blocks.Add(current);
-                    current = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                }
-                if (current == null) continue;
-                if (string.IsNullOrEmpty(line)) continue;
-                int colon = line.IndexOf(':');
-                if (colon > 0)
-                {
-                    string key = line.Substring(0, colon).Trim();
-                    string val = line.Substring(colon + 1).Trim();
-                    if (!current.ContainsKey(key)) current[key] = val;
-                }
-            }
-            if (current != null && current.Count > 0) blocks.Add(current);
-
-            foreach (Dictionary<string, string> b in blocks)
-            {
-                string name = GetDictVal(b, "Nombre de regla", "Rule Name");
-                string localPort = GetDictVal(b, "Puerto local", "LocalPort");
-                string action = GetDictVal(b, "Acción", "Action", "Accion");
-                if (string.IsNullOrEmpty(localPort) ||
-                    localPort.IndexOf("Cualquiera", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    localPort.IndexOf("Any", StringComparison.OrdinalIgnoreCase) >= 0)
-                    continue;
-
-                bool isAllow = action.IndexOf("Allow", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                               action.IndexOf("Permitir", StringComparison.OrdinalIgnoreCase) >= 0;
-                if (filter == "allow" && !isAllow) continue;
-                if (filter == "block" && isAllow) continue;
-
-                string item = name + " (" + localPort + ")";
+                if (!r.HasLocalPort || !r.IsInbound || !r.Enabled) continue;
+                if (filter == "allow" && !r.IsAllow) continue;
+                if (filter == "block" && r.IsAllow) continue;
+                string item = r.DisplayName + " (" + r.Protocol + "/" + r.LocalPort + ")";
                 if (!_lstPorts.Items.Contains(item)) _lstPorts.Items.Add(item);
             }
         }
@@ -604,23 +549,5 @@ namespace ClamGuard
             }
         }
 
-        private static string GetDictVal(Dictionary<string, string> b, params string[] keys)
-        {
-            foreach (string k in keys)
-            {
-                foreach (KeyValuePair<string, string> kv in b)
-                {
-                    if (kv.Key.Equals(k, StringComparison.OrdinalIgnoreCase)) return kv.Value;
-                }
-            }
-            foreach (string k in keys)
-            {
-                foreach (KeyValuePair<string, string> kv in b)
-                {
-                    if (kv.Key.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0) return kv.Value;
-                }
-            }
-            return string.Empty;
-        }
     }
 }

@@ -569,7 +569,7 @@ namespace ClamGuard
             return _list.SelectedItems[0].Tag as QuarantineEntry;
         }
 
-        private void Restore_Click(object sender, EventArgs e)
+        private async void Restore_Click(object sender, EventArgs e)
         {
             QuarantineEntry entry = SelectedEntry();
             if (entry == null)
@@ -584,16 +584,27 @@ namespace ClamGuard
                 "Restaurar archivo", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) return;
 
-            string error;
-            bool ok = QuarantineStore.Restore(entry, false, out error);
-            if (!ok && error.IndexOf("Ya existe", StringComparison.OrdinalIgnoreCase) >= 0)
+            // Si es un falso positivo, se puede marcar como seguro para que el
+            // residente no lo vuelva a poner en cuarentena nada más restaurarlo.
+            bool allow = Msg.Show(this,
+                "¿Marcar este archivo como seguro?\n\nSi lo marcas, ClamGuard no volverá a actuar sobre este archivo " +
+                "exacto (por su huella SHA-256) aunque el motor lo detecte. Hazlo solo si estás seguro de que es un falso positivo.",
+                "Restaurar archivo", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+            if (allow) AllowList.Add(entry.Sha256, entry.ThreatName + " " + entry.OriginalPath);
+
+            string error = null;
+            Enabled = false;
+            bool ok = await System.Threading.Tasks.Task.Run(delegate { return QuarantineStore.Restore(entry, false, out error); });
+            if (!ok && error != null && error.IndexOf("Ya existe", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 DialogResult overwrite = Msg.Show(this,
                     "Ya existe un archivo en la ruta original. ¿Sobrescribirlo?",
                     "Restaurar archivo", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
                 if (overwrite == DialogResult.Yes)
-                    ok = QuarantineStore.Restore(entry, true, out error);
+                    ok = await System.Threading.Tasks.Task.Run(delegate { return QuarantineStore.Restore(entry, true, out error); });
             }
+            if (IsDisposed) return;
+            Enabled = true;
 
             if (ok)
             {
@@ -1426,6 +1437,13 @@ namespace ClamGuard
         private TextBox _txtSignatureUrls;
         private CheckBox _chkContextMenu;
         private ComboBox _cboLanguage;
+        private NumericUpDown _numQuarantineDays;
+        private NumericUpDown _numQuarantineMB;
+        private NumericUpDown _numThreads;
+        private CheckBox _chkLowPrivilege;
+        private CheckBox _chkAllProfiles;
+        private CheckBox _chkTrayLogon;
+        private bool _trayLogonInitial;
         private ListBox _lstCustomSignatures;
 
         private CheckBox MakeOption(string text, bool value, int top)
@@ -1625,11 +1643,75 @@ namespace ClamGuard
             _cboLanguage.Width = 140;
             page.Controls.Add(_cboLanguage);
 
+            // --- Residente y cuarentena
+            page.Controls.Add(SectionLabel("Residente y cuarentena", 752));
+            _chkAllProfiles = MakeOption("Vigilar también Escritorio, Descargas, Documentos y temporal de todos los usuarios del equipo.",
+                _settings.MonitorAllProfiles, 780);
+            page.Controls.Add(_chkAllProfiles);
+            _chkLowPrivilege = MakeOption("Ejecutar el motor con una cuenta de pocos privilegios (LocalService) en lugar de SYSTEM (recomendado).",
+                _settings.ClamdLowPrivilege, 806);
+            page.Controls.Add(_chkLowPrivilege);
+            _trayLogonInitial = Deployment.IsTrayAtLogonEnabled();
+            _chkTrayLogon = MakeOption("Mostrar el icono de ClamGuard en la bandeja al iniciar sesión (sin aviso de UAC).",
+                _trayLogonInitial, 832);
+            page.Controls.Add(_chkTrayLogon);
+
+            _numThreads = AddNumber(page, "Hilos de análisis del residente:", 1, 8, _settings.ScanThreads, 866, string.Empty);
+            _numQuarantineDays = AddNumber(page, "Borrar de la cuarentena tras:", 0, 3650, _settings.QuarantineMaxDays, 898,
+                "días (0 = nunca)");
+            _numQuarantineMB = AddNumber(page, "Espacio máximo de la cuarentena:", 100, 102400, _settings.QuarantineMaxTotalMB, 930,
+                "MB (se borran los más antiguos)");
+
+            RoundedButton allowed = new RoundedButton();
+            allowed.Text = "Archivos marcados como seguros…";
+            allowed.Style = ButtonStyle.Secondary;
+            allowed.BackColor = Theme.Surface;
+            allowed.Size = new Size(250, 32);
+            allowed.Location = new Point(0, 964);
+            allowed.Click += delegate
+            {
+                using (AllowListDialog dialog = new AllowListDialog()) dialog.ShowDialog(this);
+            };
+            page.Controls.Add(allowed);
+
             Panel spacer = new Panel();
-            spacer.Location = new Point(0, 750);
+            spacer.Location = new Point(0, 1010);
             spacer.Size = new Size(10, 10);
             spacer.BackColor = Theme.Surface;
             page.Controls.Add(spacer);
+        }
+
+        private static NumericUpDown AddNumber(TabPage page, string label, int min, int max, int value, int top, string unit)
+        {
+            Label text = new Label();
+            text.Text = label;
+            text.Font = Theme.Ui(9f, FontStyle.Regular);
+            text.BackColor = Theme.Surface;
+            text.AutoSize = true;
+            text.Location = new Point(0, top + 3);
+            page.Controls.Add(text);
+
+            NumericUpDown number = new NumericUpDown();
+            number.Minimum = min;
+            number.Maximum = max;
+            number.Value = Math.Max(min, Math.Min(max, value));
+            number.Font = Theme.Ui(9f, FontStyle.Regular);
+            number.Location = new Point(260, top);
+            number.Width = 90;
+            page.Controls.Add(number);
+
+            if (!string.IsNullOrEmpty(unit))
+            {
+                Label unitLabel = new Label();
+                unitLabel.Text = unit;
+                unitLabel.Font = Theme.Ui(8.5f, FontStyle.Regular);
+                unitLabel.ForeColor = Theme.TextSecondary;
+                unitLabel.BackColor = Theme.Surface;
+                unitLabel.AutoSize = true;
+                unitLabel.Location = new Point(358, top + 3);
+                page.Controls.Add(unitLabel);
+            }
+            return number;
         }
 
         private void ReloadCustomSignatures()
@@ -1937,6 +2019,19 @@ namespace ClamGuard
                 string menuError;
                 if (!ExplorerMenu.Apply(_settings.ContextMenuEnabled, out menuError))
                     Msg.Show(this, "No se pudo cambiar el menú contextual: " + menuError, "Configuración",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+
+            _settings.MonitorAllProfiles = _chkAllProfiles.Checked;
+            _settings.ClamdLowPrivilege = _chkLowPrivilege.Checked;
+            _settings.ScanThreads = (int)_numThreads.Value;
+            _settings.QuarantineMaxDays = (int)_numQuarantineDays.Value;
+            _settings.QuarantineMaxTotalMB = (int)_numQuarantineMB.Value;
+            if (_chkTrayLogon.Checked != _trayLogonInitial)
+            {
+                string trayError;
+                if (!Deployment.SetTrayAtLogon(_chkTrayLogon.Checked, out trayError))
+                    Msg.Show(this, "No se pudo cambiar el inicio en la bandeja: " + trayError, "Configuración",
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
 

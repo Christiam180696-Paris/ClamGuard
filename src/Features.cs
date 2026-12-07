@@ -361,7 +361,11 @@ namespace ClamGuard
                     return true;
                 }
                 string exe = Deployment.PreferredExe;
-                if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) { error = "No se encontró ClamGuard.exe."; return false; }
+                if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
+                {
+                    string deployError;
+                    if (!Deployment.Deploy(out exe, out deployError)) { error = deployError; return false; }
+                }
                 for (int i = 0; i < Roots.Length; i++)
                 {
                     using (RegistryKey key = Registry.LocalMachine.CreateSubKey(Roots[i]))
@@ -646,17 +650,10 @@ namespace ClamGuard
             {
             }
 
-            string fw;
-            string err;
-            bool fwOn = false;
-            if (Firewall.RunNetsh("advfirewall show allprofiles state", out fw, out err))
-            {
-                string lower = (fw ?? string.Empty).ToLowerInvariant();
-                int on = CountOccurrences(lower, "on") + CountOccurrences(lower, "activado");
-                int off = CountOccurrences(lower, "off") + CountOccurrences(lower, "desactivado");
-                fwOn = off == 0 && on > 0;
-                Line(sb, fwOn, "Cortafuegos de Windows activo en todos los perfiles", ref problems);
-            }
+            // Se consulta con Get-NetFirewallProfile: no depende del idioma de Windows.
+            string fwDetail;
+            bool fwOn = Firewall.AllProfilesEnabled(out fwDetail);
+            Line(sb, fwOn, "Cortafuegos de Windows activo en todos los perfiles" + (fwOn ? string.Empty : " (" + fwDetail.Trim() + ")"), ref problems);
 
             Line(sb, !settings.PauseDefender, "La pausa automática de Defender está desactivada", ref problems);
             sb.AppendLine(new string('-', 70));

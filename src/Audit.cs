@@ -1,49 +1,104 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 
 namespace ClamGuard
 {
+    /// <summary>
+    /// Auditoría de acceso a archivos de Windows.
+    /// - La directiva se consulta y cambia con la API de Windows
+    ///   (AuditQuerySystemPolicy/AuditSetSystemPolicy), sin interpretar el texto
+    ///   de auditpol, que depende del idioma del sistema.
+    /// - Los eventos 4663 se leen por campos (no por el mensaje traducido).
+    /// - Al desactivar la auditoría de una carpeta solo se quitan las reglas que
+    ///   añadió ClamGuard.
+    /// </summary>
     public static class Audit
     {
-        private const string SubcategoryGuid = "{0CCE921D-69AE-11D9-BED3-505054503030}";
+        // Subcategoría «Sistema de archivos» (File System).
+        private static readonly Guid FileSystemSubcategory = new Guid("0CCE921D-69AE-11D9-BED3-505054503030");
+        private const uint POLICY_AUDIT_EVENT_SUCCESS = 0x1;
+        private const uint POLICY_AUDIT_EVENT_FAILURE = 0x2;
+        private const uint POLICY_AUDIT_EVENT_NONE = 0x4;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AUDIT_POLICY_INFORMATION
+        {
+            public Guid AuditSubCategoryGuid;
+            public uint AuditingInformation;
+            public Guid AuditCategoryGuid;
+        }
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool AuditQuerySystemPolicy(Guid[] subCategories, uint count, out IntPtr policy);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool AuditSetSystemPolicy(AUDIT_POLICY_INFORMATION[] policy, uint count);
+
+        [DllImport("advapi32.dll")]
+        private static extern void AuditFree(IntPtr buffer);
 
         public static bool IsElevated { get { return Elevation.IsElevated; } }
 
+        private static void EnablePrivileges()
+        {
+            Privileges.Enable("SeSecurityPrivilege");
+        }
+
         public static bool IsPolicyEnabled()
         {
-            string o, e;
-            if (!RunAuditpol("/get /subcategory:" + SubcategoryGuid, out o, out e)) return false;
-            string lower = (o ?? string.Empty).ToLowerInvariant();
-            if (lower.Contains("sin auditor") || lower.Contains("no auditing") || lower.Contains("none")) return false;
-            return lower.Contains("acierto") || lower.Contains("success") || lower.Contains("error") || lower.Contains("failure");
+            try
+            {
+                EnablePrivileges();
+                IntPtr buffer;
+                if (!AuditQuerySystemPolicy(new Guid[] { FileSystemSubcategory }, 1, out buffer)) return false;
+                try
+                {
+                    AUDIT_POLICY_INFORMATION info = (AUDIT_POLICY_INFORMATION)Marshal.PtrToStructure(buffer, typeof(AUDIT_POLICY_INFORMATION));
+                    return (info.AuditingInformation & (POLICY_AUDIT_EVENT_SUCCESS | POLICY_AUDIT_EVENT_FAILURE)) != 0;
+                }
+                finally
+                {
+                    AuditFree(buffer);
+                }
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static bool EnablePolicy(out string error)
         {
-            error = string.Empty;
-            string o, e;
-            if (!RunAuditpol("/set /subcategory:" + SubcategoryGuid + " /success:enable /failure:enable", out o, out e))
-            {
-                error = string.IsNullOrEmpty(e) ? o : e;
-                return false;
-            }
-            return true;
+            return SetPolicy(POLICY_AUDIT_EVENT_SUCCESS | POLICY_AUDIT_EVENT_FAILURE, out error);
         }
 
         public static bool DisablePolicy(out string error)
         {
+            return SetPolicy(POLICY_AUDIT_EVENT_NONE, out error);
+        }
+
+        private static bool SetPolicy(uint flags, out string error)
+        {
             error = string.Empty;
-            string o, e;
-            if (!RunAuditpol("/set /subcategory:" + SubcategoryGuid + " /success:disable /failure:disable", out o, out e))
+            try
             {
-                error = string.IsNullOrEmpty(e) ? o : e;
+                EnablePrivileges();
+                AUDIT_POLICY_INFORMATION info = new AUDIT_POLICY_INFORMATION();
+                info.AuditSubCategoryGuid = FileSystemSubcategory;
+                info.AuditingInformation = flags;
+                if (AuditSetSystemPolicy(new AUDIT_POLICY_INFORMATION[] { info }, 1)) return true;
+                error = new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message;
                 return false;
             }
-            return true;
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
         }
 
         private static readonly string[] AllowedRights = new string[]
@@ -59,18 +114,22 @@ namespace ClamGuard
             string[] parts = rights.Split(',');
             for (int i = 0; i < parts.Length; i++)
             {
-                string part = parts[i].Trim();
-                if (Array.IndexOf(AllowedRights, part) < 0) return false;
+                if (Array.IndexOf(AllowedRights, parts[i].Trim()) < 0) return false;
             }
             return true;
         }
 
+        /// <summary>
+        /// Añade (o quita) la regla de auditoría de ClamGuard en una carpeta o
+        /// archivo. La cuenta puede ser un SID («S-1-1-0» = Todos) o un nombre.
+        /// </summary>
         public static bool SetSacl(string path, string account, string rights, bool enable, out string error)
         {
             error = string.Empty;
             if (string.IsNullOrEmpty(path)) { error = "Ruta vacía."; return false; }
             if (!Directory.Exists(path) && !File.Exists(path)) { error = "La ruta no existe."; return false; }
             if (enable && !IsAllowedRights(rights)) { error = "Permisos de auditoría no válidos."; return false; }
+            if (string.IsNullOrEmpty(account)) account = "S-1-1-0";
 
             try
             {
@@ -79,15 +138,17 @@ namespace ClamGuard
                 Dictionary<string, string> env = new Dictionary<string, string>();
                 env["CG_AUDIT_PATH"] = path;
                 env["CG_AUDIT_RIGHTS"] = rights ?? string.Empty;
+                env["CG_AUDIT_ACCOUNT"] = account;
 
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("$ErrorActionPreference = 'Stop'");
                 sb.AppendLine("$path = $env:CG_AUDIT_PATH");
+                sb.AppendLine("if ($env:CG_AUDIT_ACCOUNT -like 'S-1-*') { $sid = New-Object System.Security.Principal.SecurityIdentifier $env:CG_AUDIT_ACCOUNT }");
+                sb.AppendLine("else { $sid = (New-Object System.Security.Principal.NTAccount $env:CG_AUDIT_ACCOUNT).Translate([System.Security.Principal.SecurityIdentifier]) }");
+                sb.AppendLine("$acl = Get-Acl -LiteralPath $path -Audit");
                 if (enable)
                 {
                     sb.AppendLine("$rights = [System.Security.AccessControl.FileSystemRights]$env:CG_AUDIT_RIGHTS");
-                    sb.AppendLine("$sid = New-Object System.Security.Principal.SecurityIdentifier 'S-1-1-0'");
-                    sb.AppendLine("$acl = Get-Acl -LiteralPath $path -Audit");
                     sb.AppendLine("$rule = New-Object System.Security.AccessControl.FileSystemAuditRule($sid, $rights, 'ContainerInherit,ObjectInherit', 'None', 'Success,Failure')");
                     sb.AppendLine("$acl.AddAuditRule($rule)");
                     sb.AppendLine("Set-Acl -LiteralPath $path -AclObject $acl");
@@ -95,10 +156,12 @@ namespace ClamGuard
                 }
                 else
                 {
-                    sb.AppendLine("$acl = Get-Acl -LiteralPath $path -Audit");
-                    sb.AppendLine("$acl.Audit | ForEach-Object { $acl.RemoveAuditRule($_) | Out-Null }");
+                    // Solo las reglas de ClamGuard: misma cuenta, éxito y error,
+                    // heredadas a carpetas y archivos. Las demás se conservan.
+                    sb.AppendLine("$ours = @($acl.Audit | Where-Object { -not $_.IsInherited -and $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]) -eq $sid -and $_.AuditFlags -eq 'Success, Failure' -and $_.InheritanceFlags -eq 'ContainerInherit, ObjectInherit' })");
+                    sb.AppendLine("foreach ($r in $ours) { $acl.RemoveAuditRuleSpecific($r) }");
                     sb.AppendLine("Set-Acl -LiteralPath $path -AclObject $acl");
-                    sb.AppendLine("'SACL_REMOVED'");
+                    sb.AppendLine("'SACL_REMOVED ' + $ours.Count");
                 }
 
                 ProcessResult r = PsScript.Run(sb.ToString(), env, 60000, System.Threading.CancellationToken.None, null);
@@ -116,6 +179,11 @@ namespace ClamGuard
             }
         }
 
+        /// <summary>
+        /// Lee los eventos 4663 (acceso a objetos) desde la fecha indicada. Se
+        /// usan los campos del evento, que no dependen del idioma de Windows:
+        /// 1 = usuario, 2 = dominio, 6 = objeto, 9 = máscara de acceso, 11 = proceso.
+        /// </summary>
         public static List<string> ReadRecentEvents(int maxEvents, DateTime sinceUtc)
         {
             List<string> result = new List<string>();
@@ -124,16 +192,17 @@ namespace ClamGuard
                 if (maxEvents < 1) maxEvents = 1;
                 if (maxEvents > 5000) maxEvents = 5000;
                 Dictionary<string, string> env = new Dictionary<string, string>();
-                env["CG_AUDIT_SINCE"] = sinceUtc.ToUniversalTime().ToString("o", System.Globalization.CultureInfo.InvariantCulture);
-                env["CG_AUDIT_MAX"] = maxEvents.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                env["CG_AUDIT_SINCE"] = sinceUtc.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
+                env["CG_AUDIT_MAX"] = maxEvents.ToString(CultureInfo.InvariantCulture);
 
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("$ErrorActionPreference = 'SilentlyContinue'");
                 sb.AppendLine("$since = [DateTime]::Parse($env:CG_AUDIT_SINCE, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)");
                 sb.AppendLine("$events = Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4663; StartTime=$since} -MaxEvents ([int]$env:CG_AUDIT_MAX) 2>$null");
                 sb.AppendLine("foreach ($e in $events) {");
-                sb.AppendLine("  $msg = $e.Message -replace \"`r|`n\", ' '");
-                sb.AppendLine("  $e.TimeCreated.ToString('o') + [char]0x00A7 + $msg");
+                sb.AppendLine("  $p = $e.Properties");
+                sb.AppendLine("  $f = @($e.TimeCreated.ToString('o'), $p[1].Value, $p[2].Value, $p[6].Value, ('{0}' -f $p[9].Value), $p[11].Value)");
+                sb.AppendLine("  ($f | ForEach-Object { ([string]$_) -replace \"[`t`r`n]\", ' ' }) -join \"`t\"");
                 sb.AppendLine("}");
 
                 List<string> lines = new List<string>();
@@ -141,88 +210,60 @@ namespace ClamGuard
                 for (int i = 0; i < lines.Count; i++)
                 {
                     if (string.IsNullOrEmpty(lines[i])) continue;
-                    result.Add(ToReadable(lines[i]));
+                    string readable = ToReadable(lines[i]);
+                    if (readable != null) result.Add(readable);
                 }
             }
             catch { }
             return result;
         }
 
-        private static string ToReadable(string raw)
+        /// <summary>
+        /// Convierte una línea «fecha\tusuario\tdominio\tobjeto\tmáscara\tproceso»
+        /// en una frase legible.
+        /// </summary>
+        public static string ToReadable(string line)
         {
-            if (string.IsNullOrEmpty(raw)) return raw;
-            string[] parts = raw.Split(new string[] { "\u00A7" }, StringSplitOptions.None);
-            string time = parts.Length > 0 ? parts[0] : "";
-            string msg = parts.Length > 1 ? parts[1] : raw;
-
-            string user = Extract(msg, @"(?:Nombre de cuenta|Account Name):\s*(.+)");
-            string obj = Extract(msg, @"(?:Nombre del objeto|Object Name):\s*(.+)");
-            string accesses = Extract(msg, @"(?:Accesos|Accesses):\s*(.+?)(?:M[aá]scara de acceso|Access Mask|Properties|$)");
-            string process = Extract(msg, @"(?:Nombre de proceso|Process Name):\s*(.+)");
-
-            accesses = accesses.Replace("\r", " ").Replace("\n", " ").Trim();
-            if (accesses.Length > 80) accesses = accesses.Substring(0, 80);
-
-            string friendly = FriendlyAccess(accesses);
+            if (string.IsNullOrEmpty(line)) return null;
+            string[] f = line.Split('\t');
+            if (f.Length < 6) return null;
+            string time = f[0];
+            DateTime parsed;
+            if (DateTime.TryParse(f[0], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out parsed))
+                time = parsed.ToLocalTime().ToString("dd/MM/yyyy HH:mm:ss");
+            string user = string.IsNullOrEmpty(f[2]) ? f[1] : f[2] + "\\" + f[1];
+            if (string.IsNullOrEmpty(user.Trim('\\'))) user = "?";
+            string obj = string.IsNullOrEmpty(f[3]) ? "?" : f[3];
+            string process = f[5];
+            string action = DescribeMask(ParseMask(f[4]));
 
             StringBuilder sb = new StringBuilder();
-            sb.Append(time).Append(" - ");
-            string action = string.IsNullOrEmpty(friendly) ? accesses : friendly;
-            if (string.IsNullOrEmpty(user)) user = "?";
-            if (string.IsNullOrEmpty(obj)) obj = "?";
-            if (action == "Eliminado")
-                sb.Append("El usuario ").Append(user.Trim()).Append(" eliminó ").Append(obj.Trim());
-            else if (action == "Creado/Modificado")
-                sb.Append("El usuario ").Append(user.Trim()).Append(" creó o modificó ").Append(obj.Trim());
-            else if (action == "Leido")
-                sb.Append("El usuario ").Append(user.Trim()).Append(" accedió (lectura) a ").Append(obj.Trim());
-            else if (action == "Ejecutado")
-                sb.Append("El usuario ").Append(user.Trim()).Append(" ejecutó ").Append(obj.Trim());
-            else
-                sb.Append("El usuario ").Append(user.Trim()).Append(" realizó '").Append(action).Append("' sobre ").Append(obj.Trim());
-            if (!string.IsNullOrEmpty(process))
-                sb.Append(" (proceso: ").Append(process.Trim()).Append(")");
+            sb.Append(time).Append(" - ").Append("El usuario ").Append(user).Append(' ').Append(action).Append(' ').Append(obj);
+            if (!string.IsNullOrEmpty(process)) sb.Append(" (proceso: ").Append(process).Append(")");
             return sb.ToString();
         }
 
-        private static string FriendlyAccess(string accesses)
+        public static uint ParseMask(string value)
         {
-            if (string.IsNullOrEmpty(accesses)) return accesses;
-            string a = accesses.ToUpperInvariant();
-            if (a.Contains("DELETE")) return "Eliminado";
-            if (a.Contains("ADD") || a.Contains("CREATE") || a.Contains("WRITE DATA") || a.Contains("WRITE_DAC") || a.Contains("WRITE_OWNER") || a.Contains("APPEND")) return "Creado/Modificado";
-            if (a.Contains("READ") || a.Contains("LIST")) return "Leido";
-            if (a.Contains("EXECUTE") || a.Contains("TRAVERSE")) return "Ejecutado";
-            return accesses;
+            if (string.IsNullOrEmpty(value)) return 0;
+            value = value.Trim();
+            uint mask;
+            if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
+                uint.TryParse(value.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out mask))
+                return mask;
+            if (uint.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out mask)) return mask;
+            return 0;
         }
 
-        private static string Extract(string text, string pattern)
+        /// <summary>Verbo según la máscara de acceso del evento.</summary>
+        public static string DescribeMask(uint mask)
         {
-            try
-            {
-                Match m = Regex.Match(text, pattern, RegexOptions.IgnoreCase | RegexOptions.Singleline);
-                if (m.Success) return m.Groups[1].Value.Trim();
-            }
-            catch { }
-            return string.Empty;
-        }
-
-        private static bool RunAuditpol(string arguments, out string output, out string error)
-        {
-            output = string.Empty;
-            error = string.Empty;
-            try
-            {
-                ProcessResult r = Proc.Run("auditpol.exe", arguments, null, 60000, System.Threading.CancellationToken.None);
-                output = r.Output;
-                error = r.Error;
-                return r.ExitCode == 0;
-            }
-            catch (Exception ex)
-            {
-                error = ex.Message;
-                return false;
-            }
+            if ((mask & 0x10000) != 0) return "eliminó";                       // DELETE
+            if ((mask & 0x40000) != 0 || (mask & 0x80000) != 0) return "cambió los permisos de"; // WRITE_DAC / WRITE_OWNER
+            if ((mask & 0x2) != 0 || (mask & 0x4) != 0) return "creó o modificó"; // WriteData / AppendData
+            if ((mask & 0x20) != 0) return "ejecutó";                          // Execute
+            if ((mask & 0x1) != 0) return "accedió (lectura) a";                // ReadData
+            return "accedió a";
         }
     }
 }

@@ -181,7 +181,10 @@ namespace ClamGuard
                 exe = Path.Combine(dir, "clamdscan.exe");
                 engine = "clamd";
                 arguments.Append("--config-file=").Append(Cmd.Quote(AppPaths.ClamdConf));
-                arguments.Append(" --stdout --multiscan --file-list=").Append(Cmd.Quote(listPath));
+                // --stream: clamdscan lee cada archivo y envía su contenido al motor.
+                // clamd se ejecuta con una cuenta de pocos privilegios que no puede
+                // abrir los archivos de los usuarios por sí misma.
+                arguments.Append(" --stdout --stream --file-list=").Append(Cmd.Quote(listPath));
             }
             else
             {
@@ -209,6 +212,7 @@ namespace ClamGuard
             ProcessResult proc = Proc.RunStreaming(exe, arguments.ToString(), dir, 0, token,
                 state.HandleLine, env);
             state.Complete(proc, watch.Elapsed);
+            FilterThreats(result, log);
 
             result.Canceled = proc.Canceled;
             result.Duration = watch.Elapsed;
@@ -672,6 +676,7 @@ namespace ClamGuard
                 env["TEMP"] = AppPaths.TempDir;
                 ProcessResult proc = Proc.RunStreaming(exe, arguments.ToString(), dir, 0, token, state.HandleLine, env);
                 state.Complete(proc, watch.Elapsed);
+                FilterThreats(result, log);
                 result.Canceled = proc.Canceled;
                 result.Duration = watch.Elapsed;
                 if (result.Canceled)
@@ -690,6 +695,32 @@ namespace ClamGuard
                 result.Failed = true;
                 result.Error = "Error en el análisis de memoria: " + ex.Message;
                 return result;
+            }
+        }
+
+        /// <summary>
+        /// Quita de los resultados los avisos de «límite superado» (no son
+        /// amenazas: el archivo no se pudo analizar entero) y los archivos que el
+        /// usuario marcó como permitidos.
+        /// </summary>
+        public static void FilterThreats(ScanResult result, Action<LogLevel, string> log)
+        {
+            if (result == null || result.Threats.Count == 0) return;
+            for (int i = result.Threats.Count - 1; i >= 0; i--)
+            {
+                ScanThreat threat = result.Threats[i];
+                string hash;
+                if (FileMonitor.IsLimitsExceeded(threat.Signature))
+                {
+                    if (log != null) log(LogLevel.Warn, "No se pudo analizar por completo (supera los límites): " + threat.Path);
+                    result.Threats.RemoveAt(i);
+                    result.SkippedFiles++;
+                }
+                else if (AllowList.IsAllowed(threat.Path, out hash))
+                {
+                    if (log != null) log(LogLevel.Info, "Archivo permitido por el usuario: " + threat.Path);
+                    result.Threats.RemoveAt(i);
+                }
             }
         }
 
