@@ -2090,13 +2090,27 @@ namespace ClamGuard
                 Msg.Show(this, error, "Actualizaciones", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
-            AppendLog(LogLevel.Ok, "Actualización verificada: " + path);
+            // La descarga está en la carpeta protegida, que el Explorador no puede
+            // abrir: se copia (ya verificada) a la carpeta Descargas del usuario.
+            string visible = path;
+            try
+            {
+                string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                Directory.CreateDirectory(downloads);
+                visible = Path.Combine(downloads, Path.GetFileName(path));
+                File.Copy(path, visible, true);
+            }
+            catch (Exception ex)
+            {
+                AppendLog(LogLevel.Warn, "No se pudo copiar la actualización a Descargas: " + ex.Message);
+            }
+            AppendLog(LogLevel.Ok, "Actualización verificada: " + visible);
             Msg.Show(this,
                 "La actualización se descargó y su SHA-256 coincide con el publicado en GitHub.\n\n" +
-                "Se abrirá la carpeta que la contiene. Cierra ClamGuard (Salir desde la bandeja), " +
+                "Se abrirá la carpeta Descargas con el paquete. Cierra ClamGuard (Salir desde la bandeja), " +
                 "descomprime el paquete y sustituye ClamGuard.exe.",
                 "Actualizaciones", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            SafeShell.SelectFile(path);
+            SafeShell.SelectFile(visible);
         }
 
         private void ShowSignatureDetails()

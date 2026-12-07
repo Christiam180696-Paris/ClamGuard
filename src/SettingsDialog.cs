@@ -803,7 +803,7 @@ namespace ClamGuard
             logs.BackColor = Theme.Surface;
             logs.Size = new Size(140, 34);
             logs.Location = new Point(0, 172);
-            logs.Click += delegate { OpenFolder(AppPaths.LogsDir); };
+            logs.Click += delegate { ShowDataFolder(AppPaths.LogsDir); };
             page.Controls.Add(logs);
 
             RoundedButton data = new RoundedButton();
@@ -812,7 +812,7 @@ namespace ClamGuard
             data.BackColor = Theme.Surface;
             data.Size = new Size(170, 34);
             data.Location = new Point(150, 172);
-            data.Click += delegate { OpenFolder(AppPaths.DataDir); };
+            data.Click += delegate { ShowDataFolder(AppPaths.DataDir); };
             page.Controls.Add(data);
 
             RoundedButton quarantine = new RoundedButton();
@@ -821,7 +821,10 @@ namespace ClamGuard
             quarantine.BackColor = Theme.Surface;
             quarantine.Size = new Size(150, 34);
             quarantine.Location = new Point(330, 172);
-            quarantine.Click += delegate { OpenFolder(AppPaths.QuarantineDir); };
+            quarantine.Click += delegate
+            {
+                using (QuarantineDialog dialog = new QuarantineDialog()) dialog.ShowDialog(this);
+            };
             page.Controls.Add(quarantine);
 
             page.Controls.Add(Divider(230));
@@ -959,12 +962,17 @@ namespace ClamGuard
             UpdateServiceState();
         }
 
-        private void OpenFolder(string path)
+        /// <summary>
+        /// La carpeta de datos solo es accesible para administradores, así que el
+        /// Explorador (que se ejecuta sin elevar) no puede abrirla: se muestra en
+        /// un visor dentro de ClamGuard, que sí tiene permisos.
+        /// </summary>
+        private void ShowDataFolder(string path)
         {
             try
             {
                 Directory.CreateDirectory(path);
-                Process.Start(SystemTools.Resolve("explorer.exe"), Cmd.Quote(path));
+                using (DataFolderDialog dialog = new DataFolderDialog(path)) dialog.ShowDialog(this);
             }
             catch (Exception ex)
             {
