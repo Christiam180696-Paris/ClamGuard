@@ -86,7 +86,7 @@ namespace ClamGuard
 
             _cboMode = new ComboBox();
             _cboMode.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cboMode.Items.AddRange(new object[] { "Normal (recomendado)", "Permitir salidas", "Bloquear todo", "Desactivado" });
+            _cboMode.Items.AddRange(new object[] { "Normal (recomendado)", "Permitir salidas", "Bloquear todo", "Permitir todo (no recomendado)" });
             _cboMode.SelectedIndex = 0;
             _cboMode.Location = new Point(0, 32);
             _cboMode.Size = new Size(260, 26);
@@ -498,6 +498,15 @@ namespace ClamGuard
             string mode = "active";
             if (_cboMode.SelectedIndex == 2) mode = "blockall";
             if (_cboMode.SelectedIndex == 3) mode = "allowall";
+            if (mode == "allowall")
+            {
+                DialogResult confirm = MessageBox.Show(this,
+                    "El modo «Permitir todo» deja pasar TODAS las conexiones entrantes: cualquier programa " +
+                    "del equipo quedará accesible desde la red (incluidas redes Wi-Fi públicas).\n\n" +
+                    "Úsalo solo para diagnosticar un problema y vuelve al modo Activo al terminar.\n\n¿Continuar?",
+                    "Cortafuegos", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                if (confirm != DialogResult.Yes) return;
+            }
             string error;
             if (Firewall.SetMode(mode, out error))
             {

@@ -58,19 +58,29 @@ namespace ClamGuard
         private bool _trayHintShown;
         private bool _startUninstall;
         private ResidentState _lastResidentState = ResidentState.Unknown;
+        private string _initialScanPath;
+        private string _lastThreatSeen;
+        private readonly CancellationTokenSource _channelCts = new CancellationTokenSource();
 
-        public MainForm() : this(false)
+        public MainForm() : this(false, null)
         {
         }
 
-        public MainForm(bool startUninstall)
+        public MainForm(bool startUninstall) : this(startUninstall, null)
+        {
+        }
+
+        public MainForm(bool startUninstall, string initialScanPath)
         {
             _startUninstall = startUninstall;
+            _initialScanPath = initialScanPath;
             _settings = AppSettings.Load();
             AppPaths.EnsureLayout();
             AppLog.Init("clamguard");
             L10n.Load(_settings.Language);
             Uninstaller.Register();
+            ExplorerMenu.Refresh(_settings);
+            _lastThreatSeen = StateStore.Load().LastThreatUtc;
             BuildUi();
             TrySetIcon();
             CreateTray();
@@ -89,21 +99,7 @@ namespace ClamGuard
                     if (info != null && !IsDisposed)
                     {
                         LogFromAnyThread(LogLevel.Ok, "Nueva version disponible: " + info.Version);
-                        BeginInvoke(new Action(delegate
-                        {
-                            DialogResult answer = MessageBox.Show(this,
-                                "Hay una nueva version disponible: " + info.Version + "\n\n¿Deseas descargarla?",
-                                "Actualizacion disponible", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                            if (answer == DialogResult.Yes)
-                            {
-                                try
-                                {
-                                    string url = string.IsNullOrEmpty(info.DownloadUrl) ? info.ReleaseUrl : info.DownloadUrl;
-                                    if (!string.IsNullOrEmpty(url)) Process.Start(url);
-                                }
-                                catch { }
-                            }
-                        }));
+                        BeginInvoke(new Action(delegate { OfferUpdate(info); }));
                     }
                     else
                     {
@@ -111,9 +107,21 @@ namespace ClamGuard
                     }
                 });
 
+                GuiChannel.StartServer(delegate(string path)
+                {
+                    if (IsDisposed) return;
+                    try { BeginInvoke(new Action(delegate { ScanFromShell(path); })); } catch { }
+                }, _channelCts.Token);
+
                 if (_startUninstall)
                 {
                     BeginInvoke(new Action(ShowUninstall));
+                }
+                else if (!string.IsNullOrEmpty(_initialScanPath))
+                {
+                    string path = _initialScanPath;
+                    _initialScanPath = null;
+                    BeginInvoke(new Action(delegate { ScanFromShell(path); }));
                 }
             };
         }
@@ -188,6 +196,7 @@ namespace ClamGuard
             {
                 if (IsDisposed) return;
                 UpdateTray(ResidentService.GetState());
+                CheckThreatNotification();
             };
             _trayTimer.Start();
 
@@ -676,6 +685,11 @@ namespace ClamGuard
             _lnkChoose.Location = new Point(20, 201);
             card.Controls.Add(_lnkChoose);
 
+            LinkLabel memory = Links.Create("Analizar memoria", delegate { MemoryScan(); });
+            memory.BackColor = Theme.Surface;
+            memory.Location = new Point(150, 201);
+            card.Controls.Add(memory);
+
             card.Resize += delegate { _btnQuick.Width = Math.Max(100, card.ClientSize.Width - 40); };
             return card;
         }
@@ -752,6 +766,11 @@ namespace ClamGuard
             _btnIoc.Click += delegate { ShowIoc(); };
             card.Controls.Add(_btnIoc);
 
+            LinkLabel selfTest = Links.Create("Autodiagnóstico", delegate { ShowSelfTest(); });
+            selfTest.BackColor = Theme.Surface;
+            selfTest.Location = new Point(20, 201);
+            card.Controls.Add(selfTest);
+
             card.Resize += delegate { _btnIoc.Width = Math.Max(100, card.ClientSize.Width - 40); };
             return card;
         }
@@ -791,6 +810,11 @@ namespace ClamGuard
             _btnAudit.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _btnAudit.Click += delegate { ShowAudit(); };
             card.Controls.Add(_btnAudit);
+
+            LinkLabel history = Links.Create("Historial de amenazas", delegate { ShowHistory(); });
+            history.BackColor = Theme.Surface;
+            history.Location = new Point(20, 201);
+            card.Controls.Add(history);
 
             card.Resize += delegate { _btnAudit.Width = Math.Max(100, card.ClientSize.Width - 40); };
             return card;
@@ -1255,6 +1279,129 @@ namespace ClamGuard
                 List<string> targets = new List<string>();
                 targets.Add(dialog.SelectedPath);
                 await StartScan(targets);
+            }
+        }
+
+        /// <summary>
+        /// Análisis pedido desde «Analizar con ClamGuard» en el Explorador.
+        /// </summary>
+        private async void ScanFromShell(string path)
+        {
+            if (IsDisposed) return;
+            if (!Visible) ShowFromTray();
+            Activate();
+            if (_busy)
+            {
+                MessageBox.Show(this, "ClamGuard está ocupado con otra operación. Inténtalo cuando termine.",
+                    "Analizar con ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!File.Exists(path) && !Directory.Exists(path)) return;
+            if (!EnsureEngine()) return;
+            List<string> targets = new List<string>();
+            targets.Add(path);
+            await StartScan(targets);
+        }
+
+        private async void MemoryScan()
+        {
+            if (_busy || !EnsureEngine()) return;
+            CancellationTokenSource cts = new CancellationTokenSource();
+            _operation = cts;
+            SetBusy(true, "Analizando la memoria…", true);
+            _progress.IsIndeterminate = true;
+            _lblPercent.Text = string.Empty;
+            Progress<ScanProgress> progress = new Progress<ScanProgress>(UpdateScanProgress);
+            ScanResult result = null;
+            try
+            {
+                result = await Task.Run(delegate
+                {
+                    return Scanner.ScanMemory(_settings, cts.Token, progress, new Action<LogLevel, string>(LogFromAnyThread));
+                });
+            }
+            catch (Exception ex)
+            {
+                AppendLog(LogLevel.Error, "Error en el análisis de memoria: " + ex.Message);
+            }
+            if (IsDisposed) return;
+            _progress.IsIndeterminate = false;
+            if (result == null) { EndOperation("El análisis de memoria no pudo completarse."); return; }
+            if (result.Canceled) { EndOperation("Análisis de memoria cancelado."); return; }
+            if (result.Failed)
+            {
+                EndOperation("El análisis de memoria falló.");
+                MessageBox.Show(this, result.Error, "Análisis de memoria", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            EndOperation(string.Format("Memoria analizada · {0} amenaza(s) · {1:0.0} s",
+                result.Threats.Count, result.Duration.TotalSeconds));
+            if (result.Threats.Count > 0)
+            {
+                MessageBox.Show(this,
+                    "Se encontraron amenazas en programas que están en ejecución. Si no puedes ponerlas en " +
+                    "cuarentena porque el archivo está en uso, cierra el programa o reinicia y vuelve a intentarlo.",
+                    "Análisis de memoria", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                using (ThreatDialog dialog = new ThreatDialog(result, _settings, new Action<LogLevel, string>(LogFromAnyThread)))
+                    dialog.ShowDialog(this);
+                RefreshStatusAsync();
+            }
+            else
+            {
+                AppendLog(LogLevel.Ok, "No se encontraron amenazas en la memoria.");
+            }
+        }
+
+        private async void ShowSelfTest()
+        {
+            if (_busy) return;
+            bool eicar = MessageBox.Show(this,
+                "¿Incluir la prueba EICAR? Se envía al motor un archivo de prueba inofensivo para comprobar " +
+                "que detecta amenazas (solo si la protección residente está en marcha).",
+                "Autodiagnóstico", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+            SetBusy(true, "Ejecutando el autodiagnóstico…", false);
+            string report;
+            try
+            {
+                AppSettings settings = _settings;
+                report = await Task.Run(delegate { return SelfTest.Run(settings, eicar); });
+            }
+            catch (Exception ex)
+            {
+                report = "El autodiagnóstico falló: " + ex.Message;
+            }
+            if (IsDisposed) return;
+            SetBusy(false, "Listo.", false);
+            using (TextReportDialog dialog = new TextReportDialog("Autodiagnóstico", report))
+                dialog.ShowDialog(this);
+        }
+
+        private void ShowHistory()
+        {
+            using (HistoryDialog dialog = new HistoryDialog())
+                dialog.ShowDialog(this);
+        }
+
+        /// <summary>
+        /// Avisa en la bandeja cuando el servicio residente registra una amenaza.
+        /// </summary>
+        private void CheckThreatNotification()
+        {
+            try
+            {
+                AppState state = StateStore.Load();
+                if (string.IsNullOrEmpty(state.LastThreatUtc) ||
+                    string.Equals(state.LastThreatUtc, _lastThreatSeen, StringComparison.Ordinal)) return;
+                _lastThreatSeen = state.LastThreatUtc;
+                if (_tray == null) return;
+                _tray.BalloonTipTitle = "ClamGuard: amenaza detectada";
+                _tray.BalloonTipText = (state.LastThreatName ?? "Amenaza") + "\n" + (state.LastThreatPath ?? string.Empty);
+                _tray.BalloonTipIcon = ToolTipIcon.Warning;
+                _tray.ShowBalloonTip(8000);
+                AppendLog(LogLevel.Threat, "Amenaza detectada: " + state.LastThreatPath + " [" + state.LastThreatName + "]");
+            }
+            catch
+            {
             }
         }
 
@@ -1754,23 +1901,53 @@ namespace ClamGuard
                 return;
             }
             AppendLog(LogLevel.Ok, "Nueva version disponible: " + info.Version);
-            DialogResult answer = MessageBox.Show(this,
-                "Hay una nueva version disponible: " + info.Version + "\n\n" +
-                (string.IsNullOrEmpty(info.Notes) ? string.Empty : info.Notes + "\n\n") +
-                "¿Deseas descargarla ahora?",
-                "Actualizacion disponible", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-            if (answer == DialogResult.Yes)
+            OfferUpdate(info);
+        }
+
+        /// <summary>
+        /// Ofrece la nueva versión. Si GitHub publica el SHA-256 del paquete, se
+        /// descarga y verifica antes de mostrarlo; si no, solo se abre la página
+        /// oficial de la versión en el navegador (sin privilegios).
+        /// </summary>
+        private async void OfferUpdate(UpdateInfo info)
+        {
+            if (info == null || IsDisposed) return;
+            string notes = string.IsNullOrEmpty(info.Notes) ? string.Empty : info.Notes + "\n\n";
+            if (!info.CanVerify)
             {
-                try
-                {
-                    string url = string.IsNullOrEmpty(info.DownloadUrl) ? info.ReleaseUrl : info.DownloadUrl;
-                    if (!string.IsNullOrEmpty(url)) Process.Start(url);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(this, ex.Message, "Actualizaciones", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                }
+                DialogResult open = MessageBox.Show(this,
+                    "Hay una nueva versión disponible: " + info.Version + "\n\n" + notes +
+                    "GitHub no publica un hash verificable para el paquete, así que ClamGuard no lo descargará " +
+                    "automáticamente. ¿Abrir la página oficial de la versión?",
+                    "Actualización disponible", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (open == DialogResult.Yes) SafeShell.OpenUrl(info.ReleaseUrl);
+                return;
             }
+
+            DialogResult answer = MessageBox.Show(this,
+                "Hay una nueva versión disponible: " + info.Version + "\n\n" + notes +
+                "¿Descargarla ahora? Se comprobará su huella SHA-256 antes de mostrártela.",
+                "Actualización disponible", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+            if (answer != DialogResult.Yes || _busy) return;
+
+            SetBusy(true, "Descargando la actualización…", false);
+            string error = null;
+            string path = await Task.Run(delegate { return UpdateChecker.DownloadVerified(info, CancellationToken.None, out error); });
+            if (IsDisposed) return;
+            SetBusy(false, "Listo.", false);
+            if (path == null)
+            {
+                AppendLog(LogLevel.Error, error);
+                MessageBox.Show(this, error, "Actualizaciones", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            AppendLog(LogLevel.Ok, "Actualización verificada: " + path);
+            MessageBox.Show(this,
+                "La actualización se descargó y su SHA-256 coincide con el publicado en GitHub.\n\n" +
+                "Se abrirá la carpeta que la contiene. Cierra ClamGuard (Salir desde la bandeja), " +
+                "descomprime el paquete y sustituye ClamGuard.exe.",
+                "Actualizaciones", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            SafeShell.SelectFile(path);
         }
 
         private void ShowSignatureDetails()
@@ -1882,8 +2059,7 @@ namespace ClamGuard
             link.Location = new Point(110, y);
             link.LinkClicked += delegate
             {
-                try { Process.Start(url); }
-                catch { }
+                SafeShell.OpenUrl(url);
             };
             about.Controls.Add(link);
             y += 24;
@@ -1927,6 +2103,10 @@ namespace ClamGuard
 
         protected override void Dispose(bool disposing)
         {
+            if (disposing)
+            {
+                try { _channelCts.Cancel(); } catch { }
+            }
             if (disposing)
             {
                 if (_trayTimer != null)

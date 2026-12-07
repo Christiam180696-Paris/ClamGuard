@@ -22,28 +22,52 @@ namespace ClamGuard
         [DataMember(Order = 9)] public bool PauseDefender;
         [DataMember(Order = 10)] public int MaxScanFileSizeMB;
         [DataMember(Order = 11)] public string Language;
+        [DataMember(Order = 12)] public int SettingsVersion;
+        [DataMember(Order = 13)] public bool DetectPua;
+        [DataMember(Order = 14)] public bool ScheduledScanEnabled;
+        /// <summary>0 = todos los días; 1 = lunes … 7 = domingo.</summary>
+        [DataMember(Order = 15)] public int ScheduledScanDay;
+        [DataMember(Order = 16)] public int ScheduledScanHour;
+        [DataMember(Order = 17)] public List<string> ExcludedPaths;
+        [DataMember(Order = 18)] public List<string> ExcludedExtensions;
+        [DataMember(Order = 19)] public List<string> ExtraSignatureUrls;
+        [DataMember(Order = 20)] public bool ContextMenuEnabled;
+
+        public const int CurrentSettingsVersion = 2;
 
         public AppSettings()
         {
-            PauseDefender = true;
+            // La pausa de Windows Defender ya no está activada por defecto:
+            // ClamGuard no bloquea la ejecución como lo hace Defender.
+            PauseDefender = false;
             MaxScanFileSizeMB = 200;
             Language = "es-ES";
-            Language = "es-ES";
+            SettingsVersion = CurrentSettingsVersion;
+            ScheduledScanHour = 12;
             Normalize();
         }
 
         [OnDeserializing]
         private void OnDeserializing(StreamingContext context)
         {
-            // Los archivos antiguos no contienen PauseDefender...
-            PauseDefender = true;
+            PauseDefender = false;
             MaxScanFileSizeMB = 200;
             Language = "es-ES";
+            SettingsVersion = 0;
+            ScheduledScanHour = 12;
         }
 
         [OnDeserialized]
         private void OnDeserialized(StreamingContext context)
         {
+            if (SettingsVersion < 2)
+            {
+                // Migración: las versiones anteriores pausaban Defender por
+                // defecto. Por seguridad se desactiva una vez; el usuario puede
+                // volver a activarlo en Configuración.
+                PauseDefender = false;
+                SettingsVersion = CurrentSettingsVersion;
+            }
             Normalize();
         }
 
@@ -71,6 +95,11 @@ namespace ClamGuard
             if (!string.Equals(Language, "en", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(Language, "es-ES", StringComparison.OrdinalIgnoreCase))
                 Language = "es-ES";
+            if (ScheduledScanDay < 0 || ScheduledScanDay > 7) ScheduledScanDay = 0;
+            if (ScheduledScanHour < 0 || ScheduledScanHour > 23) ScheduledScanHour = 12;
+            ExcludedPaths = ExcludedPaths == null ? new List<string>() : CleanPathList(ExcludedPaths);
+            ExcludedExtensions = CleanExtensions(ExcludedExtensions);
+            ExtraSignatureUrls = CleanUrls(ExtraSignatureUrls);
             if (!string.Equals(QuarantineAction, "delete", StringComparison.OrdinalIgnoreCase))
                 QuarantineAction = "quarantine";
             else
@@ -95,6 +124,86 @@ namespace ClamGuard
                 if (!AppPaths.ContainsPath(result, path)) result.Add(path);
             }
             return result;
+        }
+
+        private static List<string> CleanExtensions(List<string> input)
+        {
+            List<string> result = new List<string>();
+            if (input == null) return result;
+            for (int i = 0; i < input.Count; i++)
+            {
+                string ext = (input[i] ?? string.Empty).Trim().TrimStart('*').Trim();
+                if (ext.Length == 0) continue;
+                if (!ext.StartsWith(".")) ext = "." + ext;
+                if (ext.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) continue;
+                ext = ext.ToLowerInvariant();
+                if (!result.Contains(ext)) result.Add(ext);
+            }
+            return result;
+        }
+
+        private static List<string> CleanUrls(List<string> input)
+        {
+            List<string> result = new List<string>();
+            if (input == null) return result;
+            for (int i = 0; i < input.Count; i++)
+            {
+                string url = (input[i] ?? string.Empty).Trim();
+                if (IsValidSignatureUrl(url) && !result.Contains(url)) result.Add(url);
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Solo se aceptan URL https que terminen en una extensión de base de
+        /// firmas de ClamAV o reglas YARA.
+        /// </summary>
+        public static bool IsValidSignatureUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+            if (url.IndexOfAny(new char[] { '"', ' ', '\r', '\n', '\t' }) >= 0) return false;
+            return IsSignatureFileName(Path.GetFileName(uri.AbsolutePath));
+        }
+
+        public static readonly string[] SignatureExtensions = new string[]
+        {
+            ".ndb", ".hdb", ".hsb", ".mdb", ".msb", ".ldb", ".cdb", ".ndu", ".ldu",
+            ".yar", ".yara", ".ign2", ".fp", ".sfp", ".cbc", ".pdb", ".gdb", ".wdb", ".ftm", ".idb", ".crb"
+        };
+
+        public static bool IsSignatureFileName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            string ext = Path.GetExtension(name).ToLowerInvariant();
+            for (int i = 0; i < SignatureExtensions.Length; i++)
+                if (ext == SignatureExtensions[i]) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Indica si una ruta está en la lista de exclusiones del usuario.
+        /// </summary>
+        public bool IsUserExcluded(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            if (ExcludedPaths != null)
+            {
+                for (int i = 0; i < ExcludedPaths.Count; i++)
+                {
+                    if (AppPaths.IsUnder(path, ExcludedPaths[i])) return true;
+                }
+            }
+            if (ExcludedExtensions != null && ExcludedExtensions.Count > 0)
+            {
+                string ext;
+                try { ext = Path.GetExtension(path).ToLowerInvariant(); }
+                catch { return false; }
+                if (ext.Length > 0 && ExcludedExtensions.Contains(ext)) return true;
+            }
+            return false;
         }
 
         public bool IsResidentScanEnabled { get { return OnAccessEnabled; } }
@@ -145,6 +254,7 @@ namespace ClamGuard
         [DataMember(Order = 7)] public string LastScanUtc;
         [DataMember(Order = 8)] public long LastScanFiles;
         [DataMember(Order = 9)] public int LastScanThreats;
+        [DataMember(Order = 10)] public string LastScheduledScanUtc;
 
         public static DateTime? ParseUtc(string value)
         {

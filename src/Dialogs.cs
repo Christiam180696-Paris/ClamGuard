@@ -502,6 +502,28 @@ namespace ClamGuard
             refresh.Click += delegate { LoadEntries(); };
             buttons.Controls.Add(refresh);
 
+            RoundedButton virusTotal = new RoundedButton();
+            virusTotal.Text = "Ver en VirusTotal";
+            virusTotal.Style = ButtonStyle.Ghost;
+            virusTotal.BackColor = Theme.Surface;
+            virusTotal.Size = new Size(140, 36);
+            virusTotal.Location = new Point(refresh.Right + 8, 14);
+            virusTotal.Click += delegate
+            {
+                QuarantineEntry entry = SelectedEntry();
+                if (entry == null) return;
+                string url = ThreatHistory.VirusTotalUrl(entry.Sha256);
+                if (url == null) return;
+                if (MessageBox.Show(this,
+                    "Se abrirá VirusTotal en el navegador para consultar la huella SHA-256 del archivo:\n\n" + entry.Sha256 +
+                    "\n\nSolo se envía la huella, no el archivo. ¿Continuar?",
+                    "VirusTotal", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                {
+                    SafeShell.OpenUrl(url);
+                }
+            };
+            buttons.Controls.Add(virusTotal);
+
             buttons.Resize += delegate
             {
                 close.Left = buttons.Width - close.Width - 24;
@@ -1028,6 +1050,13 @@ namespace ClamGuard
             tabs.TabPages.Add(maintenance);
             BuildMaintenanceTab(maintenance);
 
+            TabPage advanced = new TabPage("Protección avanzada");
+            advanced.BackColor = Theme.Surface;
+            advanced.Padding = new Padding(18);
+            advanced.AutoScroll = true;
+            tabs.TabPages.Add(advanced);
+            BuildAdvancedTab(advanced);
+
             if (_selectedTab >= 0 && _selectedTab < tabs.TabPages.Count)
                 tabs.SelectedIndex = _selectedTab;
 
@@ -1388,6 +1417,218 @@ namespace ClamGuard
             page.Controls.Add(remove);
         }
 
+        private CheckBox _chkPua;
+        private CheckBox _chkSchedule;
+        private ComboBox _cboScheduleDay;
+        private NumericUpDown _numScheduleHour;
+        private ListBox _lstExcluded;
+        private TextBox _txtExtensions;
+        private TextBox _txtSignatureUrls;
+        private CheckBox _chkContextMenu;
+        private ListBox _lstCustomSignatures;
+
+        private CheckBox MakeOption(string text, bool value, int top)
+        {
+            CheckBox box = new CheckBox();
+            box.Text = text;
+            box.Checked = value;
+            box.Font = Theme.Ui(9f, FontStyle.Regular);
+            box.ForeColor = Theme.TextPrimary;
+            box.BackColor = Theme.Surface;
+            box.AutoSize = true;
+            box.Location = new Point(0, top);
+            return box;
+        }
+
+        private static Label Hint(string text, int top, int height)
+        {
+            Label label = new Label();
+            label.Text = text;
+            label.Font = Theme.Ui(8.5f, FontStyle.Regular);
+            label.ForeColor = Theme.TextSecondary;
+            label.BackColor = Theme.Surface;
+            label.AutoSize = false;
+            label.Location = new Point(0, top);
+            label.Size = new Size(740, height);
+            return label;
+        }
+
+        private void BuildAdvancedTab(TabPage page)
+        {
+            // --- Detección
+            page.Controls.Add(SectionLabel("Detección", 0));
+            _chkPua = MakeOption("Detectar aplicaciones potencialmente no deseadas (PUA: adware, toolbars, mineros…).",
+                _settings.DetectPua, 28);
+            page.Controls.Add(_chkPua);
+            page.Controls.Add(Hint("Puede producir más falsos positivos. Las firmas y reglas YARA importadas se cargan junto a las oficiales.", 52, 20));
+
+            // --- Análisis programado
+            page.Controls.Add(SectionLabel("Análisis programado", 86));
+            _chkSchedule = MakeOption("Ejecutar un análisis rápido automáticamente (lo hace el servicio residente):",
+                _settings.ScheduledScanEnabled, 114);
+            page.Controls.Add(_chkSchedule);
+
+            _cboScheduleDay = new ComboBox();
+            _cboScheduleDay.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cboScheduleDay.Font = Theme.Ui(9f, FontStyle.Regular);
+            _cboScheduleDay.Items.AddRange(new object[] { "Todos los días", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo" });
+            _cboScheduleDay.SelectedIndex = Math.Max(0, Math.Min(7, _settings.ScheduledScanDay));
+            _cboScheduleDay.Location = new Point(20, 142);
+            _cboScheduleDay.Width = 160;
+            page.Controls.Add(_cboScheduleDay);
+
+            Label at = new Label();
+            at.Text = "a las";
+            at.Font = Theme.Ui(9f, FontStyle.Regular);
+            at.BackColor = Theme.Surface;
+            at.AutoSize = true;
+            at.Location = new Point(190, 145);
+            page.Controls.Add(at);
+
+            _numScheduleHour = new NumericUpDown();
+            _numScheduleHour.Minimum = 0;
+            _numScheduleHour.Maximum = 23;
+            _numScheduleHour.Value = Math.Max(0, Math.Min(23, _settings.ScheduledScanHour));
+            _numScheduleHour.Font = Theme.Ui(9f, FontStyle.Regular);
+            _numScheduleHour.Location = new Point(230, 142);
+            _numScheduleHour.Width = 60;
+            page.Controls.Add(_numScheduleHour);
+
+            Label hoursLabel = new Label();
+            hoursLabel.Text = ":00 h (si el equipo estaba apagado, se hace en las 6 horas siguientes)";
+            hoursLabel.Font = Theme.Ui(8.5f, FontStyle.Regular);
+            hoursLabel.ForeColor = Theme.TextSecondary;
+            hoursLabel.BackColor = Theme.Surface;
+            hoursLabel.AutoSize = true;
+            hoursLabel.Location = new Point(296, 145);
+            page.Controls.Add(hoursLabel);
+
+            // --- Exclusiones
+            page.Controls.Add(SectionLabel("Exclusiones", 182));
+            page.Controls.Add(Hint("Carpetas que no se analizan (ni en tiempo real, ni en los análisis). Úsalas con cuidado.", 208, 20));
+            _lstExcluded = new ListBox();
+            _lstExcluded.Font = Theme.Ui(9f, FontStyle.Regular);
+            _lstExcluded.Location = new Point(0, 232);
+            _lstExcluded.Size = new Size(620, 84);
+            _lstExcluded.IntegralHeight = false;
+            for (int i = 0; i < _settings.ExcludedPaths.Count; i++) _lstExcluded.Items.Add(_settings.ExcludedPaths[i]);
+            page.Controls.Add(_lstExcluded);
+            AddFolderButtons(page, _lstExcluded, 232);
+
+            Label extLabel = new Label();
+            extLabel.Text = "Extensiones excluidas (separadas por comas, p. ej. .iso, .vhdx):";
+            extLabel.Font = Theme.Ui(9f, FontStyle.Regular);
+            extLabel.BackColor = Theme.Surface;
+            extLabel.AutoSize = true;
+            extLabel.Location = new Point(0, 326);
+            page.Controls.Add(extLabel);
+            _txtExtensions = new TextBox();
+            _txtExtensions.Font = Theme.Ui(9f, FontStyle.Regular);
+            _txtExtensions.Location = new Point(0, 348);
+            _txtExtensions.Width = 620;
+            _txtExtensions.Text = string.Join(", ", _settings.ExcludedExtensions.ToArray());
+            page.Controls.Add(_txtExtensions);
+
+            // --- Firmas adicionales
+            page.Controls.Add(SectionLabel("Firmas adicionales", 388));
+            page.Controls.Add(Hint("URL https de bases de firmas de terceros (una por línea, terminadas en .ndb, .hdb, .ldb, .yar…). " +
+                "freshclam las descarga junto a las oficiales. Usa solo fuentes de confianza.", 414, 34));
+            _txtSignatureUrls = new TextBox();
+            _txtSignatureUrls.Multiline = true;
+            _txtSignatureUrls.ScrollBars = ScrollBars.Vertical;
+            _txtSignatureUrls.Font = Theme.Ui(9f, FontStyle.Regular);
+            _txtSignatureUrls.Location = new Point(0, 452);
+            _txtSignatureUrls.Size = new Size(620, 60);
+            _txtSignatureUrls.Text = string.Join("\r\n", _settings.ExtraSignatureUrls.ToArray());
+            page.Controls.Add(_txtSignatureUrls);
+
+            Label customLabel = new Label();
+            customLabel.Text = "Archivos de firmas o reglas YARA importados:";
+            customLabel.Font = Theme.Ui(9f, FontStyle.Regular);
+            customLabel.BackColor = Theme.Surface;
+            customLabel.AutoSize = true;
+            customLabel.Location = new Point(0, 522);
+            page.Controls.Add(customLabel);
+            _lstCustomSignatures = new ListBox();
+            _lstCustomSignatures.Font = Theme.Ui(9f, FontStyle.Regular);
+            _lstCustomSignatures.Location = new Point(0, 544);
+            _lstCustomSignatures.Size = new Size(620, 64);
+            _lstCustomSignatures.IntegralHeight = false;
+            page.Controls.Add(_lstCustomSignatures);
+            ReloadCustomSignatures();
+
+            RoundedButton import = new RoundedButton();
+            import.Text = "Importar…";
+            import.Style = ButtonStyle.Secondary;
+            import.BackColor = Theme.Surface;
+            import.Size = new Size(108, 32);
+            import.Location = new Point(632, 544);
+            import.Click += delegate
+            {
+                using (OpenFileDialog dialog = new OpenFileDialog())
+                {
+                    dialog.Filter = "Firmas ClamAV y reglas YARA|*.ndb;*.hdb;*.hsb;*.ldb;*.cdb;*.yar;*.yara;*.ign2;*.fp;*.sfp;*.mdb;*.msb|Todos (*.*)|*.*";
+                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                    string error;
+                    if (!CustomSignatures.Import(dialog.FileName, out error))
+                        MessageBox.Show(this, error, "Importar firmas", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    else
+                    {
+                        ReloadCustomSignatures();
+                        ReloadEngineSignatures();
+                    }
+                }
+            };
+            page.Controls.Add(import);
+
+            RoundedButton removeSig = new RoundedButton();
+            removeSig.Text = "Quitar";
+            removeSig.Style = ButtonStyle.Ghost;
+            removeSig.BackColor = Theme.Surface;
+            removeSig.Size = new Size(108, 32);
+            removeSig.Location = new Point(632, 580);
+            removeSig.Click += delegate
+            {
+                if (_lstCustomSignatures.SelectedIndex < 0) return;
+                string error;
+                if (!CustomSignatures.Remove(_lstCustomSignatures.SelectedItem.ToString(), out error))
+                    MessageBox.Show(this, error, "Quitar firmas", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                ReloadCustomSignatures();
+                ReloadEngineSignatures();
+            };
+            page.Controls.Add(removeSig);
+
+            // --- Integración
+            page.Controls.Add(SectionLabel("Integración con Windows", 624));
+            _chkContextMenu = MakeOption("Añadir «Analizar con ClamGuard» al menú contextual del Explorador (archivos, carpetas y unidades).",
+                _settings.ContextMenuEnabled, 652);
+            page.Controls.Add(_chkContextMenu);
+            page.Controls.Add(Hint("Como ClamGuard necesita permisos de administrador, Windows pedirá confirmación (UAC) si la ventana no está abierta.", 676, 20));
+
+            Panel spacer = new Panel();
+            spacer.Location = new Point(0, 700);
+            spacer.Size = new Size(10, 10);
+            spacer.BackColor = Theme.Surface;
+            page.Controls.Add(spacer);
+        }
+
+        private void ReloadCustomSignatures()
+        {
+            if (_lstCustomSignatures == null) return;
+            _lstCustomSignatures.Items.Clear();
+            List<string> files = CustomSignatures.List();
+            for (int i = 0; i < files.Count; i++) _lstCustomSignatures.Items.Add(files[i]);
+        }
+
+        private void ReloadEngineSignatures()
+        {
+            int port = _settings.ClamdPort;
+            System.Threading.Tasks.Task.Run(delegate
+            {
+                if (ClamAv.PingTrusted(port, 1000)) ClamAv.ReloadClamd(port, 60000);
+            });
+        }
+
         private void BuildMaintenanceTab(TabPage page)
         {
             Label serviceLabel = SectionLabel("Servicio residente", 0);
@@ -1620,6 +1861,17 @@ namespace ClamGuard
                     "Ruta de ClamAV", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
                 if (answer != DialogResult.Yes) return;
             }
+            else if (dir != null && !AppPaths.IsTrustedClamAvDir(dir))
+            {
+                MessageBox.Show(this,
+                    "La carpeta de ClamAV indicada no es segura: " +
+                    SecureFs.DescribeTrust(dir, "clamd.exe", "clamscan.exe", "freshclam.exe") + ".\n\n" +
+                    "El servicio ejecuta esos programas con privilegios de sistema, así que solo se aceptan carpetas " +
+                    "que únicamente puedan modificar los administradores (por ejemplo, Archivos de programa\\ClamAV). " +
+                    "Se usará la instalación de confianza que se detecte automáticamente.",
+                    "Ruta de ClamAV", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                dir = null;
+            }
 
             if (dir == null) dir = AppPaths.FindClamAvDirectory(null);
             _settings.ClamAvDirectory = dir == null ? string.Empty : dir;
@@ -1633,6 +1885,41 @@ namespace ClamGuard
             _settings.QuarantineAction = _cboAction.SelectedIndex == 1 ? "delete" : "quarantine";
             _settings.UpdateIntervalHours = (int)_numInterval.Value;
             _settings.ClamdPort = (int)_numPort.Value;
+
+            _settings.DetectPua = _chkPua.Checked;
+            _settings.ScheduledScanEnabled = _chkSchedule.Checked;
+            _settings.ScheduledScanDay = _cboScheduleDay.SelectedIndex;
+            _settings.ScheduledScanHour = (int)_numScheduleHour.Value;
+            _settings.ExcludedPaths = CollectList(_lstExcluded);
+            _settings.ExcludedExtensions = new List<string>(_txtExtensions.Text.Split(
+                new char[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries));
+
+            List<string> urls = new List<string>();
+            List<string> rejected = new List<string>();
+            foreach (string raw in _txtSignatureUrls.Text.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string url = raw.Trim();
+                if (url.Length == 0) continue;
+                if (AppSettings.IsValidSignatureUrl(url)) urls.Add(url);
+                else rejected.Add(url);
+            }
+            if (rejected.Count > 0)
+            {
+                MessageBox.Show(this, "Se ignoran estas URL porque no son https o no terminan en una extensión de firmas:\n\n" +
+                    string.Join("\n", rejected.ToArray()), "Firmas adicionales", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            _settings.ExtraSignatureUrls = urls;
+
+            bool menuChanged = _settings.ContextMenuEnabled != _chkContextMenu.Checked;
+            _settings.ContextMenuEnabled = _chkContextMenu.Checked;
+            if (menuChanged)
+            {
+                string menuError;
+                if (!ExplorerMenu.Apply(_settings.ContextMenuEnabled, out menuError))
+                    MessageBox.Show(this, "No se pudo cambiar el menú contextual: " + menuError, "Configuración",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+
             _settings.Normalize();
             _settings.Save();
             ClamAv.WriteConfigs(_settings);

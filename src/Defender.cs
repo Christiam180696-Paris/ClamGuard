@@ -294,8 +294,9 @@ namespace ClamGuard
         {
             try
             {
-                List<string> paths = CollectExclusionPaths(settings, true);
+                List<string> paths = CollectExclusionPaths(settings, true, false);
                 if (paths.Count == 0) return;
+                string legacy = LegacyAppDirExclusion();
 
                 StringBuilder script = new StringBuilder();
                 script.AppendLine("$ErrorActionPreference = 'Stop'");
@@ -306,6 +307,12 @@ namespace ClamGuard
                     script.Append(PsQuote(paths[i]));
                 }
                 script.AppendLine(")");
+                if (legacy != null)
+                {
+                    // Versiones anteriores excluían la carpeta del ejecutable (por
+                    // ejemplo, Descargas). Se retira esa exclusión peligrosa.
+                    script.AppendLine("try { Remove-MpPreference -ExclusionPath " + PsQuote(legacy) + " -ErrorAction Stop } catch { }");
+                }
                 script.AppendLine("try {");
                 script.AppendLine("  Add-MpPreference -ExclusionPath $paths -ErrorAction Stop");
                 script.AppendLine("  'EXCLUSIONS=OK'");
@@ -342,7 +349,7 @@ namespace ClamGuard
         {
             try
             {
-                List<string> paths = CollectExclusionPaths(settings, includeEngineDir);
+                List<string> paths = CollectExclusionPaths(settings, includeEngineDir, true);
                 if (paths.Count == 0) return true;
 
                 StringBuilder script = new StringBuilder();
@@ -384,14 +391,38 @@ namespace ClamGuard
             }
         }
 
-        private static List<string> CollectExclusionPaths(AppSettings settings, bool includeEngineDir)
+        private static List<string> CollectExclusionPaths(AppSettings settings, bool includeEngineDir, bool forRemoval)
         {
             List<string> paths = new List<string>();
             AddDirectory(paths, AppPaths.DataDir);
             if (includeEngineDir)
                 AddDirectory(paths, AppPaths.FindClamAvDirectory(settings == null ? null : settings.ClamAvDirectory));
-            AddDirectory(paths, AppPaths.AppDir);
+            // La carpeta del programa solo se excluye si está en Archivos de
+            // programa: si ClamGuard.exe está en Descargas o en el Escritorio,
+            // excluirla dejaría esa carpeta sin vigilancia de Defender.
+            if (forRemoval || IsAppDirSafeToExclude())
+                AddDirectory(paths, AppPaths.AppDir);
             return paths;
+        }
+
+        private static bool IsAppDirSafeToExclude()
+        {
+            string dir = AppPaths.AppDir;
+            if (string.IsNullOrEmpty(dir)) return false;
+            string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            bool underProgramFiles = (!string.IsNullOrEmpty(pf) && AppPaths.IsUnder(dir, pf)) ||
+                (!string.IsNullOrEmpty(pf86) && AppPaths.IsUnder(dir, pf86));
+            return underProgramFiles && SecureFs.IsTrustedExecutableDirectory(dir, "ClamGuard.exe");
+        }
+
+        private static string LegacyAppDirExclusion()
+        {
+            if (IsAppDirSafeToExclude()) return null;
+            string dir = AppPaths.AppDir;
+            if (string.IsNullOrEmpty(dir)) return null;
+            try { return Path.GetFullPath(dir).TrimEnd('\\'); }
+            catch { return null; }
         }
 
         private static void AddDirectory(List<string> list, string path)

@@ -21,6 +21,7 @@ namespace ClamGuard
 
             bool serviceMode = false;
             bool uninstallMode = false;
+            string scanPath = null;
             if (args != null)
             {
                 for (int i = 0; i < args.Length; i++)
@@ -29,6 +30,8 @@ namespace ClamGuard
                         serviceMode = true;
                     if (string.Equals(args[i], "--uninstall", StringComparison.OrdinalIgnoreCase))
                         uninstallMode = true;
+                    if (string.Equals(args[i], "--scan", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                        scanPath = args[i + 1];
                 }
             }
 
@@ -86,6 +89,9 @@ namespace ClamGuard
             {
                 if (!created)
                 {
+                    // «Analizar con ClamGuard» con la ventana ya abierta: se le
+                    // entrega la ruta en lugar de abrir otra instancia.
+                    if (!string.IsNullOrEmpty(scanPath) && GuiChannel.Send(scanPath)) return;
                     MessageBox.Show(
                         uninstallMode
                             ? "ClamGuard ya está abierto.\n\nUsa el enlace «Desinstalar» de la ventana abierta " +
@@ -99,7 +105,7 @@ namespace ClamGuard
                 {
                     AppPaths.EnsureLayout();
                     AppLog.Init("clamguard");
-                    Application.Run(new MainForm(uninstallMode));
+                    Application.Run(new MainForm(uninstallMode, scanPath));
                 }
                 catch (Exception ex)
                 {

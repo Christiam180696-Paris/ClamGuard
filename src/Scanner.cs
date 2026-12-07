@@ -79,7 +79,7 @@ namespace ClamGuard
                     log(LogLevel.Info, string.Format("Preparando análisis de {0} ruta(s)...", validTargets.Count));
                 }
 
-                FileListResult list = BuildFileList(validTargets, token, progress, log);
+                FileListResult list = BuildFileList(validTargets, settings, token, progress, log);
                 listPath = list.Path;
                 result.TotalFiles = list.Total;
                 result.SkippedFiles = list.Skipped;
@@ -108,7 +108,7 @@ namespace ClamGuard
                         log(LogLevel.Info, string.Format("{0} archivo(s) preparados para el análisis.", list.Total));
                 }
 
-                bool useDaemon = ClamAv.Ping(settings.ClamdPort, 900) &&
+                bool useDaemon = ClamAv.PingTrusted(settings.ClamdPort, 900) &&
                     File.Exists(Path.Combine(dir, "clamdscan.exe"));
 
                 if (useDaemon)
@@ -189,6 +189,7 @@ namespace ClamGuard
                 engine = "clamscan";
                 arguments.Append("--stdout --database=").Append(Cmd.Quote(AppPaths.DatabaseDir));
                 arguments.Append(" --max-filesize=").Append(settings.MaxScanFileSizeMB).Append("M --max-scansize=").Append(settings.MaxScanFileSizeMB * 2).Append("M --max-recursion=12");
+                if (settings.DetectPua) arguments.Append(" --detect-pua=yes");
                 arguments.Append(" --file-list=").Append(Cmd.Quote(listPath));
             }
 
@@ -292,6 +293,7 @@ namespace ClamGuard
         /// </summary>
         private static FileListResult BuildFileList(
             IList<string> targets,
+            AppSettings settings,
             CancellationToken token,
             IProgress<ScanProgress> progress,
             Action<LogLevel, string> log)
@@ -317,7 +319,7 @@ namespace ClamGuard
                         if (File.Exists(target))
                         {
                             FileInfo single = new FileInfo(target);
-                            if (ShouldIncludeFile(single))
+                            if (ShouldIncludeFile(single, settings))
                             {
                                 writer.WriteLine(single.FullName);
                                 count++;
@@ -367,7 +369,7 @@ namespace ClamGuard
                     {
                         try
                         {
-                            if (ShouldIncludeFile(files[i]))
+                            if (ShouldIncludeFile(files[i], settings))
                             {
                                 writer.WriteLine(files[i].FullName);
                                 count++;
@@ -387,7 +389,7 @@ namespace ClamGuard
                     {
                         try
                         {
-                            if (!IsExcluded(subdirs[i].FullName) && !IsReparsePoint(subdirs[i].FullName))
+                            if (!IsExcluded(subdirs[i].FullName) && !settings.IsUserExcluded(subdirs[i].FullName) && !IsReparsePoint(subdirs[i].FullName))
                                 pending.Push(subdirs[i].FullName);
                         }
                         catch
@@ -420,12 +422,13 @@ namespace ClamGuard
             return result;
         }
 
-        private static bool ShouldIncludeFile(FileInfo file)
+        private static bool ShouldIncludeFile(FileInfo file, AppSettings settings)
         {
             try
             {
                 if (!file.Exists) return false;
                 if (IsExcluded(file.FullName)) return false;
+                if (settings != null && settings.IsUserExcluded(file.FullName)) return false;
                 if (file.Length <= 0) return true;
                 if (file.Length > MaxFileBytes) return false;
                 return true;
@@ -629,6 +632,72 @@ namespace ClamGuard
                 int colon = line.IndexOf(':');
                 return colon >= 0 ? line.Substring(colon + 1).Trim() : line.Trim();
             }
+        }
+
+        /// <summary>
+        /// Analiza la memoria de los procesos en ejecución y los módulos que
+        /// tienen cargados (opción --memory de clamscan, solo en Windows). No
+        /// termina procesos: las amenazas se muestran para que el usuario decida.
+        /// </summary>
+        public static ScanResult ScanMemory(
+            AppSettings settings,
+            CancellationToken token,
+            IProgress<ScanProgress> progress,
+            Action<LogLevel, string> log)
+        {
+            ScanResult result = new ScanResult();
+            Stopwatch watch = Stopwatch.StartNew();
+            try
+            {
+                if (settings == null) settings = AppSettings.Load();
+                string dir = AppPaths.FindClamAvDirectory(settings.ClamAvDirectory);
+                string exe = dir == null ? null : Path.Combine(dir, "clamscan.exe");
+                if (exe == null || !File.Exists(exe))
+                {
+                    result.Failed = true;
+                    result.Error = "No se encontró clamscan.exe. Instala ClamAV primero.";
+                    return result;
+                }
+
+                StringBuilder arguments = new StringBuilder();
+                arguments.Append("--memory --stdout --infected --database=").Append(Cmd.Quote(AppPaths.DatabaseDir));
+                if (settings.DetectPua) arguments.Append(" --detect-pua=yes");
+                if (log != null) log(LogLevel.Info, "Analizando la memoria de los procesos en ejecución (puede tardar varios minutos)...");
+
+                result.Engine = "clamscan --memory";
+                ScanState state = new ScanState(result, progress, log, result.Engine, 0);
+                state.ReportProgress();
+                Dictionary<string, string> env = new Dictionary<string, string>();
+                env["TMP"] = AppPaths.TempDir;
+                env["TEMP"] = AppPaths.TempDir;
+                ProcessResult proc = Proc.RunStreaming(exe, arguments.ToString(), dir, 0, token, state.HandleLine, env);
+                state.Complete(proc, watch.Elapsed);
+                result.Canceled = proc.Canceled;
+                result.Duration = watch.Elapsed;
+                if (result.Canceled)
+                {
+                    result.Error = "Análisis de memoria cancelado.";
+                }
+                else if (proc.ExitCode != 0 && proc.ExitCode != 1 && result.Threats.Count == 0)
+                {
+                    result.Failed = true;
+                    result.Error = "clamscan devolvió el código " + proc.ExitCode + ". " + LastLine(proc.Error);
+                }
+                return result;
+            }
+            catch (Exception ex)
+            {
+                result.Failed = true;
+                result.Error = "Error en el análisis de memoria: " + ex.Message;
+                return result;
+            }
+        }
+
+        private static string LastLine(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            string[] lines = text.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            return lines.Length == 0 ? string.Empty : lines[lines.Length - 1];
         }
 
         public static List<string> ExistingQuickTargets(AppSettings settings)

@@ -7,6 +7,7 @@ using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace ClamGuard
 {
@@ -55,10 +56,6 @@ namespace ClamGuard
         private const int IvLength = 16;
         private const int MacLength = 32;
         private const long MaxQuarantineBytes = 1024L * 1024 * 1024;
-
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern bool MoveFileEx(string existingFileName, string newFileName, int flags);
-        private const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;
 
         public static List<QuarantineEntry> List()
         {
@@ -114,6 +111,7 @@ namespace ClamGuard
             bool locked = false;
             string payloadTemp = null;
             string payload = null;
+            SafeFileHandle handle = null;
             try
             {
                 AppPaths.EnsureLayout();
@@ -121,6 +119,18 @@ namespace ClamGuard
                 try { locked = mutex.WaitOne(TimeSpan.FromSeconds(30)); }
                 catch (AbandonedMutexException) { locked = true; }
                 if (!locked) { result.Error = "La cuarentena está ocupada. Inténtalo de nuevo."; return result; }
+
+                // Se abre el archivo una sola vez, se verifica que su ruta real no
+                // pase por enlaces y se cifra y borra a través del mismo handle.
+                bool canDelete;
+                string openError;
+                handle = SecureFs.OpenVerified(filePath, true, out canDelete, out openError);
+                if (handle == null)
+                {
+                    result.Error = openError;
+                    AppLog.Warn("Cuarentena rechazada para " + filePath + ": " + openError);
+                    return result;
+                }
 
                 FileInfo info = new FileInfo(filePath);
                 if (info.Length > MaxQuarantineBytes)
@@ -142,7 +152,7 @@ namespace ClamGuard
                 byte[] key = GetKey();
                 byte[] iv;
                 byte[] hash;
-                EncryptFile(filePath, payloadTemp, key, out iv, out hash);
+                EncryptFile(handle, payloadTemp, key, out iv, out hash);
 
                 using (FileStream output = new FileStream(payload, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
@@ -169,17 +179,21 @@ namespace ClamGuard
                 entry.QuarantinedUtc = AppState.ToUtc(DateTime.UtcNow);
                 JsonStore.Save(EntryPath(id), entry);
 
-                bool deleted = TryDeleteSource(filePath, out result.DeleteScheduled);
+                string deleteError = "el archivo está en uso o es un vínculo físico";
+                bool deleted = canDelete && SecureFs.DeleteByHandle(handle, out deleteError);
+                handle.Dispose();
+                handle = null;
                 result.OriginalDeleted = deleted;
                 result.Entry = entry;
-                result.Success = deleted || result.DeleteScheduled;
-                if (!result.Success)
-                    result.Error = "Se guardó una copia cifrada, pero no se pudo eliminar el original (archivo en uso).";
-                else if (!deleted)
-                    result.Error = "El original está bloqueado: se eliminará al reiniciar Windows.";
+                result.Success = deleted;
+                if (!deleted)
+                    result.Error = "Se guardó una copia cifrada, pero no se pudo eliminar el original (" + deleteError +
+                        "). Cierra el programa que lo usa y vuelve a intentarlo.";
 
                 AppLog.Threat("En cuarentena: " + entry.OriginalPath + " [" + entry.ThreatName + "]");
                 StateStore.RecordThreat(entry.OriginalPath, entry.ThreatName);
+                ThreatHistory.Add(entry.OriginalPath, entry.ThreatName,
+                    deleted ? "cuarentena" : "copia en cuarentena (original en uso)", entry.Sha256);
                 return result;
             }
             catch (Exception ex)
@@ -192,6 +206,7 @@ namespace ClamGuard
             }
             finally
             {
+                if (handle != null) handle.Dispose();
                 if (locked && mutex != null) { try { mutex.ReleaseMutex(); } catch { } }
                 if (mutex != null) mutex.Dispose();
             }
@@ -216,9 +231,22 @@ namespace ClamGuard
 
                 string target = entry.OriginalPath;
                 if (string.IsNullOrEmpty(target)) { error = "Ruta original desconocida."; return false; }
+                target = Path.GetFullPath(target);
                 string parent = Path.GetDirectoryName(target);
                 if (string.IsNullOrEmpty(parent)) { error = "Ruta de destino no válida."; return false; }
+                if (SecureFs.IsProtectedSystemLocation(target))
+                {
+                    error = "Por seguridad no se restauran archivos en carpetas del sistema, Archivos de programa " +
+                        "ni en la carpeta de ClamGuard. Restáuralo manualmente si estás seguro.";
+                    return false;
+                }
                 Directory.CreateDirectory(parent);
+                string parentError;
+                if (!SecureFs.IsDirectoryPathGenuine(parent, out parentError))
+                {
+                    error = "No se restaura: " + parentError;
+                    return false;
+                }
                 if (File.Exists(target) && !overwrite)
                 {
                     error = "Ya existe un archivo en la ruta original.";
@@ -301,45 +329,34 @@ namespace ClamGuard
                     error = "El archivo ya no existe.";
                     return false;
                 }
-                bool wasScheduled;
-                bool ok = TryDeleteSource(path, out wasScheduled);
-                scheduled = wasScheduled;
-                if (!ok)
+                if (AppPaths.IsUnder(path, AppPaths.DataDir))
                 {
-                    error = "No se pudo eliminar el archivo (puede estar en uso).";
+                    error = "No se elimina un archivo interno de ClamGuard.";
                     return false;
                 }
+                bool canDelete;
+                using (SafeFileHandle handle = SecureFs.OpenVerified(path, true, out canDelete, out error))
+                {
+                    if (handle == null) return false;
+                    if (!canDelete)
+                    {
+                        error = "No se pudo eliminar el archivo (está en uso o es un vínculo físico).";
+                        return false;
+                    }
+                    string deleteError;
+                    if (!SecureFs.DeleteByHandle(handle, out deleteError))
+                    {
+                        error = "No se pudo eliminar el archivo: " + deleteError;
+                        return false;
+                    }
+                }
                 AppLog.Ok("Archivo eliminado: " + path);
+                ThreatHistory.Add(path, string.Empty, "eliminado", string.Empty);
                 return true;
             }
             catch (Exception ex)
             {
                 error = "No se pudo eliminar: " + ex.Message;
-                return false;
-            }
-        }
-
-        private static bool TryDeleteSource(string path, out bool scheduled)
-        {
-            scheduled = false;
-            try
-            {
-                File.Delete(path);
-                return true;
-            }
-            catch
-            {
-                try
-                {
-                    if (MoveFileEx(path, null, MOVEFILE_DELAY_UNTIL_REBOOT))
-                    {
-                        scheduled = true;
-                        return true;
-                    }
-                }
-                catch
-                {
-                }
                 return false;
             }
         }
@@ -382,7 +399,7 @@ namespace ClamGuard
             }
         }
 
-        private static void EncryptFile(string source, string destination, byte[] key, out byte[] iv, out byte[] hash)
+        private static void EncryptFile(SafeFileHandle source, string destination, byte[] key, out byte[] iv, out byte[] hash)
         {
             iv = new byte[IvLength];
             using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
@@ -397,14 +414,14 @@ namespace ClamGuard
                 aes.IV = iv;
 
                 using (SHA256 sha = SHA256.Create())
-                using (FileStream input = new FileStream(source, FileMode.Open, FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete))
                 using (FileStream output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
                 using (CryptoStream crypto = new CryptoStream(output, aes.CreateEncryptor(), CryptoStreamMode.Write))
                 {
+                    // Se lee con ReadFile sobre el handle verificado (sin FileStream,
+                    // que cerraría el handle al terminar y no se podría borrar después).
                     byte[] buffer = new byte[65536];
                     int read;
-                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                    while ((read = SecureFs.Read(source, buffer)) > 0)
                     {
                         sha.TransformBlock(buffer, 0, read, null, 0);
                         crypto.Write(buffer, 0, read);

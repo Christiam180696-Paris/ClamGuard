@@ -21,6 +21,7 @@ namespace ClamGuard
         private FileMonitor _monitor;
         private RemovableDriveWatcher _usb;
         private UpdaterLoop _updater;
+        private ScheduledScanLoop _scheduled;
         private Thread _supervisor;
         private readonly object _settingsSync = new object();
         private DateTime _settingsWriteUtc = DateTime.MinValue;
@@ -62,6 +63,7 @@ namespace ClamGuard
             _monitor = new FileMonitor(delegate { return CurrentSettings; }, _clamd, _stop.Token);
             _usb = new RemovableDriveWatcher(delegate { return CurrentSettings; }, _stop.Token);
             _updater = new UpdaterLoop(delegate { return CurrentSettings; }, _stop.Token);
+            _scheduled = new ScheduledScanLoop(delegate { return CurrentSettings; }, _stop.Token);
 
             // Convivencia con Windows Defender: exclusiones y pausa temporal de
             // la protección en tiempo real mientras el residente esté activo.
@@ -81,6 +83,7 @@ namespace ClamGuard
 
             _updater.Start();
             _usb.Start();
+            _scheduled.Start();
 
             AppLog.Ok("Servicio residente en marcha.");
         }
@@ -192,6 +195,7 @@ namespace ClamGuard
                 if (_monitor != null) _monitor.Stop();
                 if (_usb != null) _usb.Stop();
                 if (_updater != null) _updater.Stop();
+                if (_scheduled != null) _scheduled.Stop();
                 if (_clamd != null) _clamd.Stop();
                 if (_supervisor != null) _supervisor.Join(TimeSpan.FromSeconds(15));
             }
@@ -265,9 +269,23 @@ namespace ClamGuard
                 int port = _settings().ClamdPort;
                 if (ClamAv.Ping(port, 800))
                 {
+                    ClamdTrust.Invalidate();
+                    if (!ClamdTrust.IsTrusted(port))
+                    {
+                        // Otro programa ocupa el puerto y responde como clamd. No se
+                        // le envían archivos: podría leerlos o marcarlos siempre limpios.
+                        if (!_reportedExternal)
+                        {
+                            AppLog.Error("Se ignora el programa que ocupa el puerto " + port + ": " +
+                                ClamdTrust.LastProblem + ". Cambia el puerto en Configuración o cierra ese programa.");
+                            _reportedExternal = true;
+                        }
+                        _lastFailure = DateTime.UtcNow;
+                        return false;
+                    }
                     if (!_owned && !_reportedExternal)
                     {
-                        AppLog.Info("Se usará la instancia de clamd que ya está en el puerto " + port + ".");
+                        AppLog.Info("Se usará la instancia de clamd de confianza que ya está en el puerto " + port + ".");
                         _reportedExternal = true;
                     }
                     return true;
@@ -336,7 +354,7 @@ namespace ClamGuard
                 }
 
                 AppLog.Info("Esperando a que clamd cargue la base de firmas...");
-                if (ClamAv.WaitForClamd(port, 180000, _token))
+                if (ClamAv.WaitForClamd(port, 180000, _token) && ClamdTrust.IsTrusted(port))
                 {
                     AppLog.Ok("clamd listo en el puerto " + port + ".");
                     _reportedExternal = false;
@@ -585,6 +603,7 @@ namespace ClamGuard
             try
             {
                 if (AppPaths.IsUnder(path, AppPaths.DataDir)) return;
+                if (_settings().IsUserExcluded(path)) return;
                 if (path.IndexOf(@"\System Volume Information", StringComparison.OrdinalIgnoreCase) >= 0) return;
                 if (path.IndexOf(@"\$Recycle.Bin", StringComparison.OrdinalIgnoreCase) >= 0) return;
                 if (Directory.Exists(path) && !File.Exists(path)) return;
@@ -698,6 +717,12 @@ namespace ClamGuard
             Action<LogLevel, string> log)
         {
             if (settings == null) settings = AppSettings.Load();
+            if (settings.IsUserExcluded(path))
+            {
+                if (log != null) log(LogLevel.Info, "Amenaza en ruta excluida; no se actúa sobre ella: " + path);
+                ThreatHistory.Add(path, signature, "ignorada (excluida)", string.Empty);
+                return;
+            }
             if (settings.IsDeletePolicy)
             {
                 bool scheduled;

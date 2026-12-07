@@ -1,0 +1,651 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace ClamGuard
+{
+    /// <summary>
+    /// Utilidades de seguridad del sistema de archivos:
+    /// - Endurece los permisos de la carpeta de datos (solo SYSTEM y Administradores escriben).
+    /// - Comprueba que una carpeta de ejecutables no sea modificable por usuarios sin privilegios.
+    /// - Abre, borra y verifica archivos por identificador (handle) para evitar ataques
+    ///   con uniones (junctions) o enlaces simbólicos entre la comprobación y la acción.
+    /// </summary>
+    public static class SecureFs
+    {
+        private const string TrustedInstallerSid = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+        private static readonly object Sync = new object();
+        private static bool _dataHardened;
+        private static readonly Dictionary<string, KeyValuePair<DateTime, bool>> TrustCache =
+            new Dictionary<string, KeyValuePair<DateTime, bool>>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> WarnedUntrusted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        private static SecurityIdentifier SystemSid { get { return new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null); } }
+        private static SecurityIdentifier AdminsSid { get { return new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null); } }
+        private static SecurityIdentifier UsersSid { get { return new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null); } }
+
+        // ------------------------------------------------------------------
+        // Permisos de la carpeta de datos
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Aplica una lista de control de acceso protegida a la carpeta de datos:
+        /// SYSTEM y Administradores con control total, Usuarios solo lectura y
+        /// sin acceso a la cuarentena ni a la carpeta temporal del motor.
+        /// Solo se ejecuta una vez por proceso y solo con privilegios.
+        /// </summary>
+        public static void HardenDataDirectory()
+        {
+            lock (Sync)
+            {
+                if (_dataHardened) return;
+                _dataHardened = true;
+            }
+            if (!Elevation.IsElevated) return;
+
+            string root = AppPaths.DataDir;
+            if (!IsOwnDataDirectory(root))
+            {
+                AppLog.Warn("La carpeta de datos " + root + " no parece propia de ClamGuard; no se cambian sus permisos.");
+                return;
+            }
+
+            try
+            {
+                ApplyProtectedAcl(root, true);
+                ApplyProtectedAcl(AppPaths.QuarantineDir, false);
+                ApplyProtectedAcl(AppPaths.TempDir, false);
+                ApplyProtectedAcl(AppPaths.HistoryDir, false);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("No se pudieron reforzar los permisos de " + root + ": " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Evita reescribir permisos de una carpeta ajena si CLAMGUARD_DATA apunta
+        /// a una ubicación de usuario por error.
+        /// </summary>
+        public static bool IsOwnDataDirectory(string root)
+        {
+            if (string.IsNullOrEmpty(root)) return false;
+            try
+            {
+                string full = Path.GetFullPath(root).TrimEnd('\\');
+                if (full.Length <= 3) return false;
+                string name = Path.GetFileName(full);
+                if (name.IndexOf(AppPaths.ProductName, StringComparison.OrdinalIgnoreCase) < 0) return false;
+                string[] forbidden = new string[]
+                {
+                    Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
+                };
+                for (int i = 0; i < forbidden.Length; i++)
+                {
+                    if (string.IsNullOrEmpty(forbidden[i])) continue;
+                    if (string.Equals(full, forbidden[i].TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return false;
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void ApplyProtectedAcl(string dir, bool usersCanRead)
+        {
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+            DirectorySecurity dacl = new DirectorySecurity();
+            dacl.SetAccessRuleProtection(true, false);
+            InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            dacl.AddAccessRule(new FileSystemAccessRule(SystemSid, FileSystemRights.FullControl, inherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            dacl.AddAccessRule(new FileSystemAccessRule(AdminsSid, FileSystemRights.FullControl, inherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            if (usersCanRead)
+            {
+                dacl.AddAccessRule(new FileSystemAccessRule(UsersSid, FileSystemRights.ReadAndExecute, inherit,
+                    PropagationFlags.None, AccessControlType.Allow));
+            }
+            Directory.SetAccessControl(dir, dacl);
+
+            try
+            {
+                DirectorySecurity owner = new DirectorySecurity();
+                owner.SetOwner(AdminsSid);
+                Directory.SetAccessControl(dir, owner);
+            }
+            catch
+            {
+                // Cambiar el propietario no es imprescindible si la DACL ya está protegida.
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Carpetas de ejecutables de confianza
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Indica si una carpeta (y los ejecutables indicados dentro de ella)
+        /// solo puede modificarla SYSTEM, Administradores o TrustedInstaller.
+        /// Evita ejecutar con privilegios un clamd.exe o freshclam.exe colocado
+        /// por un usuario sin permisos de administrador.
+        /// </summary>
+        public static bool IsTrustedExecutableDirectory(string dir, params string[] executables)
+        {
+            if (string.IsNullOrEmpty(dir)) return false;
+            string key = dir + "|" + string.Join("|", executables ?? new string[0]);
+            lock (Sync)
+            {
+                KeyValuePair<DateTime, bool> cached;
+                if (TrustCache.TryGetValue(key, out cached) && DateTime.UtcNow - cached.Key < TimeSpan.FromSeconds(60))
+                    return cached.Value;
+            }
+
+            string reason;
+            bool trusted = CheckTrusted(dir, executables, out reason);
+            lock (Sync)
+            {
+                TrustCache[key] = new KeyValuePair<DateTime, bool>(DateTime.UtcNow, trusted);
+                if (!trusted && WarnedUntrusted.Add(dir))
+                    AppLog.Warn("Se ignora la carpeta de ClamAV " + dir + " porque no es segura: " + reason);
+            }
+            return trusted;
+        }
+
+        public static string DescribeTrust(string dir, params string[] executables)
+        {
+            string reason;
+            return CheckTrusted(dir, executables, out reason) ? "segura" : reason;
+        }
+
+        private static bool CheckTrusted(string dir, string[] executables, out string reason)
+        {
+            reason = string.Empty;
+            try
+            {
+                DirectoryInfo info = new DirectoryInfo(dir);
+                if (!info.Exists) { reason = "no existe"; return false; }
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0) { reason = "es un enlace"; return false; }
+                if (info.FullName.StartsWith(@"\\", StringComparison.Ordinal)) { reason = "es una ruta de red"; return false; }
+
+                FileSystemSecurity security = info.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+                if (!IsSecure(security, true, out reason)) { reason = "la carpeta " + reason; return false; }
+
+                if (executables != null)
+                {
+                    for (int i = 0; i < executables.Length; i++)
+                    {
+                        string file = Path.Combine(dir, executables[i]);
+                        if (!File.Exists(file)) continue;
+                        FileInfo fi = new FileInfo(file);
+                        if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) { reason = executables[i] + " es un enlace"; return false; }
+                        FileSystemSecurity fileSec = fi.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+                        if (!IsSecure(fileSec, false, out reason)) { reason = executables[i] + ": " + reason; return false; }
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                reason = "no se pudieron leer los permisos (" + ex.Message + ")";
+                return false;
+            }
+        }
+
+        private static bool IsSecure(FileSystemSecurity security, bool isDirectory, out string reason)
+        {
+            reason = string.Empty;
+            SecurityIdentifier owner = security.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+            if (owner == null || !IsTrustedPrincipal(owner))
+            {
+                reason = "tiene un propietario sin privilegios (" + Describe(owner) + ")";
+                return false;
+            }
+
+            const int dangerous =
+                (int)FileSystemRights.WriteData |
+                (int)FileSystemRights.AppendData |
+                (int)FileSystemRights.WriteExtendedAttributes |
+                (int)FileSystemRights.WriteAttributes |
+                (int)FileSystemRights.Delete |
+                (int)FileSystemRights.DeleteSubdirectoriesAndFiles |
+                (int)FileSystemRights.ChangePermissions |
+                (int)FileSystemRights.TakeOwnership;
+            const int genericWrite = 0x40000000;
+            const int genericAll = 0x10000000;
+
+            AuthorizationRuleCollection rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier));
+            foreach (FileSystemAccessRule rule in rules)
+            {
+                if (rule.AccessControlType != AccessControlType.Allow) continue;
+                if (isDirectory && (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
+                int rights = (int)rule.FileSystemRights;
+                if ((rights & (dangerous | genericWrite | genericAll)) == 0) continue;
+                SecurityIdentifier sid = rule.IdentityReference as SecurityIdentifier;
+                if (sid != null && IsTrustedPrincipal(sid)) continue;
+                reason = "permite escribir a " + Describe(sid);
+                return false;
+            }
+            return true;
+        }
+
+        private static bool IsTrustedPrincipal(SecurityIdentifier sid)
+        {
+            if (sid == null) return false;
+            if (sid.IsWellKnown(WellKnownSidType.LocalSystemSid)) return true;
+            if (sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)) return true;
+            if (sid.IsWellKnown(WellKnownSidType.CreatorOwnerSid)) return true;
+            if (string.Equals(sid.Value, TrustedInstallerSid, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        private static string Describe(SecurityIdentifier sid)
+        {
+            if (sid == null) return "desconocido";
+            try { return sid.Translate(typeof(NTAccount)).Value; }
+            catch { return sid.Value; }
+        }
+
+        // ------------------------------------------------------------------
+        // Operaciones por identificador (handle) resistentes a enlaces
+        // ------------------------------------------------------------------
+
+        private const uint GENERIC_READ = 0x80000000;
+        private const uint DELETE = 0x00010000;
+        private const uint FILE_READ_ATTRIBUTES = 0x80;
+        private const uint FILE_SHARE_ALL = 0x7;
+        private const uint OPEN_EXISTING = 3;
+        private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        private const int FileDispositionInfo = 4;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string fileName, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint size, uint flags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetLongPathNameW(string shortPath, StringBuilder longPath, uint size);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, ref byte info, uint size);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BY_HANDLE_FILE_INFORMATION
+        {
+            public uint FileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle file, out BY_HANDLE_FILE_INFORMATION info);
+
+        /// <summary>
+        /// Abre un archivo para lectura (y borrado si es posible) comprobando que
+        /// la ruta real coincide con la esperada: si alguna carpeta intermedia es
+        /// una unión o un enlace, o el propio archivo es un enlace, se rechaza.
+        /// </summary>
+        public static SafeFileHandle OpenVerified(string path, bool wantDelete, out bool hasDelete, out string error)
+        {
+            hasDelete = false;
+            error = string.Empty;
+            string expected = ExpectedPath(path);
+            if (expected == null) { error = "Ruta no válida."; return null; }
+
+            SafeFileHandle handle = null;
+            if (wantDelete)
+            {
+                handle = CreateFileW(@"\\?\" + expected, GENERIC_READ | DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_ALL,
+                    IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+                if (handle.IsInvalid) { handle.Dispose(); handle = null; }
+                else hasDelete = true;
+            }
+            if (handle == null)
+            {
+                handle = CreateFileW(@"\\?\" + expected, GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_ALL,
+                    IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+                if (handle.IsInvalid)
+                {
+                    int code = Marshal.GetLastWin32Error();
+                    handle.Dispose();
+                    error = new Win32Exception(code).Message;
+                    return null;
+                }
+            }
+
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(handle, out info))
+            {
+                handle.Dispose();
+                error = "No se pudo leer la información del archivo.";
+                return null;
+            }
+            if ((info.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
+            {
+                handle.Dispose();
+                error = "El archivo es un enlace simbólico o punto de análisis; se omite por seguridad.";
+                return null;
+            }
+            if ((info.FileAttributes & (uint)FileAttributes.Directory) != 0)
+            {
+                handle.Dispose();
+                error = "La ruta es una carpeta.";
+                return null;
+            }
+            if (info.NumberOfLinks > 1)
+            {
+                // Un vínculo físico podría apuntar a un archivo del sistema.
+                hasDelete = false;
+            }
+
+            string final = FinalPath(handle);
+            if (final == null || !string.Equals(final, expected, StringComparison.OrdinalIgnoreCase))
+            {
+                handle.Dispose();
+                error = "La ruta real del archivo (" + (final ?? "?") + ") no coincide con la esperada; " +
+                    "puede haber un enlace o una unión de carpetas. Se omite por seguridad.";
+                return null;
+            }
+            return handle;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ReadFile(SafeFileHandle file, byte[] buffer, int toRead, out int read, IntPtr overlapped);
+
+        /// <summary>
+        /// Lee el siguiente bloque del archivo. Devuelve 0 al final.
+        /// </summary>
+        public static int Read(SafeFileHandle handle, byte[] buffer)
+        {
+            int read;
+            if (!ReadFile(handle, buffer, buffer.Length, out read, IntPtr.Zero))
+                throw new IOException("No se pudo leer el archivo: " + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+            return read;
+        }
+
+        /// <summary>
+        /// Marca para borrar el mismo archivo que se abrió y verificó.
+        /// </summary>
+        public static bool DeleteByHandle(SafeFileHandle handle, out string error)
+        {
+            error = string.Empty;
+            if (handle == null || handle.IsInvalid) { error = "Identificador no válido."; return false; }
+            byte deleteFile = 1;
+            if (SetFileInformationByHandle(handle, FileDispositionInfo, ref deleteFile, 1)) return true;
+            error = new Win32Exception(Marshal.GetLastWin32Error()).Message;
+            return false;
+        }
+
+        /// <summary>
+        /// Comprueba que la carpeta real coincide con la esperada (sin uniones ni enlaces).
+        /// </summary>
+        public static bool IsDirectoryPathGenuine(string dir, out string error)
+        {
+            error = string.Empty;
+            string expected = ExpectedPath(dir);
+            if (expected == null) { error = "Ruta no válida."; return false; }
+            using (SafeFileHandle handle = CreateFileW(@"\\?\" + expected, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL,
+                IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero))
+            {
+                if (handle.IsInvalid)
+                {
+                    error = new Win32Exception(Marshal.GetLastWin32Error()).Message;
+                    return false;
+                }
+                string final = FinalPath(handle);
+                if (final == null || !string.Equals(final.TrimEnd('\\'), expected.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                {
+                    error = "La carpeta " + dir + " es o contiene un enlace (ruta real: " + (final ?? "?") + ").";
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        private static string ExpectedPath(string path)
+        {
+            try
+            {
+                string full = Path.GetFullPath(path);
+                if (full.StartsWith(@"\\", StringComparison.Ordinal)) return null;
+                StringBuilder sb = new StringBuilder(32768);
+                uint len = GetLongPathNameW(@"\\?\" + full, sb, (uint)sb.Capacity);
+                if (len > 0 && len < sb.Capacity) full = StripPrefix(sb.ToString());
+                return full;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string FinalPath(SafeFileHandle handle)
+        {
+            StringBuilder sb = new StringBuilder(32768);
+            uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
+            if (len == 0 || len >= sb.Capacity) return null;
+            return StripPrefix(sb.ToString());
+        }
+
+        private static string StripPrefix(string path)
+        {
+            if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + path.Substring(8);
+            if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) return path.Substring(4);
+            return path;
+        }
+
+        /// <summary>
+        /// Carpetas en las que nunca se restaura un archivo desde la cuarentena.
+        /// </summary>
+        public static bool IsProtectedSystemLocation(string path)
+        {
+            string[] roots = new string[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                AppPaths.DataDir
+            };
+            for (int i = 0; i < roots.Length; i++)
+            {
+                if (!string.IsNullOrEmpty(roots[i]) && AppPaths.IsUnder(path, roots[i])) return true;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Verifica que el proceso que escucha en el puerto local de clamd es el
+    /// clamd.exe de la instalación de confianza de ClamAV, y no otro programa
+    /// que se haya adelantado a ocupar el puerto.
+    /// </summary>
+    public static class ClamdTrust
+    {
+        private const int AF_INET = 2;
+        private const int TCP_TABLE_OWNER_PID_LISTENER = 3;
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+        private static readonly object Sync = new object();
+        private static DateTime _checkedUtc = DateTime.MinValue;
+        private static int _checkedPort;
+        private static bool _lastResult;
+        private static string _lastProblem = string.Empty;
+        private static string _lastLoggedProblem = string.Empty;
+
+        [DllImport("iphlpapi.dll", SetLastError = true)]
+        private static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool sort, int ipVersion,
+            int tableClass, uint reserved);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool QueryFullProcessImageNameW(IntPtr process, int flags, StringBuilder name, ref int size);
+
+        public static string LastProblem { get { lock (Sync) { return _lastProblem; } } }
+
+        /// <summary>
+        /// Devuelve true si todos los procesos que escuchan en el puerto son el
+        /// clamd.exe de confianza. El resultado se guarda unos segundos.
+        /// </summary>
+        public static bool IsTrusted(int port)
+        {
+            lock (Sync)
+            {
+                if (_checkedPort == port && DateTime.UtcNow - _checkedUtc < TimeSpan.FromSeconds(5))
+                    return _lastResult;
+            }
+
+            string problem;
+            bool ok = Check(port, out problem);
+            lock (Sync)
+            {
+                _checkedPort = port;
+                _checkedUtc = DateTime.UtcNow;
+                _lastResult = ok;
+                _lastProblem = problem;
+                if (!ok && !string.Equals(problem, _lastLoggedProblem, StringComparison.Ordinal))
+                {
+                    _lastLoggedProblem = problem;
+                    AppLog.Error("Puerto de clamd no fiable: " + problem);
+                }
+                if (ok) _lastLoggedProblem = string.Empty;
+            }
+            return ok;
+        }
+
+        public static void Invalidate()
+        {
+            lock (Sync) { _checkedUtc = DateTime.MinValue; }
+        }
+
+        private static bool Check(int port, out string problem)
+        {
+            problem = string.Empty;
+            string dir;
+            try
+            {
+                dir = AppPaths.FindClamAvDirectory(AppSettings.Load().ClamAvDirectory);
+            }
+            catch
+            {
+                dir = null;
+            }
+            if (dir == null)
+            {
+                problem = "no hay una instalación de ClamAV de confianza";
+                return false;
+            }
+            string expected = Path.Combine(dir, "clamd.exe");
+
+            List<int> pids = ListenerPids(port);
+            if (pids == null)
+            {
+                problem = "no se pudo consultar la tabla de conexiones";
+                return false;
+            }
+            if (pids.Count == 0)
+            {
+                problem = "nadie escucha en el puerto " + port;
+                return false;
+            }
+            for (int i = 0; i < pids.Count; i++)
+            {
+                string image = ProcessImage(pids[i]);
+                if (image == null || !string.Equals(Path.GetFullPath(image), Path.GetFullPath(expected), StringComparison.OrdinalIgnoreCase))
+                {
+                    problem = "el puerto " + port + " lo ocupa otro programa (PID " + pids[i] + ", " +
+                        (image ?? "ruta desconocida") + ")";
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static List<int> ListenerPids(int port)
+        {
+            int size = 0;
+            GetExtendedTcpTable(IntPtr.Zero, ref size, false, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                size += 4096;
+                IntPtr buffer = Marshal.AllocHGlobal(size);
+                try
+                {
+                    uint result = GetExtendedTcpTable(buffer, ref size, false, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+                    if (result == 122) continue; // ERROR_INSUFFICIENT_BUFFER
+                    if (result != 0) return null;
+                    int count = Marshal.ReadInt32(buffer);
+                    List<int> pids = new List<int>();
+                    IntPtr row = IntPtr.Add(buffer, 4);
+                    for (int i = 0; i < count; i++)
+                    {
+                        // MIB_TCPROW_OWNER_PID: state, localAddr, localPort, remoteAddr, remotePort, pid
+                        uint localAddr = (uint)Marshal.ReadInt32(row, 4);
+                        uint rawPort = (uint)Marshal.ReadInt32(row, 8);
+                        int localPort = (int)(((rawPort & 0xFF) << 8) | ((rawPort >> 8) & 0xFF));
+                        int pid = Marshal.ReadInt32(row, 20);
+                        // 0.0.0.0 o 127.0.0.1 (0x0100007F en orden de red)
+                        if (localPort == port && (localAddr == 0 || localAddr == 0x0100007F))
+                        {
+                            if (!pids.Contains(pid)) pids.Add(pid);
+                        }
+                        row = IntPtr.Add(row, 24);
+                    }
+                    return pids;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+            return null;
+        }
+
+        private static string ProcessImage(int pid)
+        {
+            IntPtr process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (process == IntPtr.Zero) return null;
+            try
+            {
+                StringBuilder sb = new StringBuilder(1024);
+                int size = sb.Capacity;
+                if (!QueryFullProcessImageNameW(process, 0, sb, ref size)) return null;
+                return sb.ToString(0, size);
+            }
+            finally
+            {
+                CloseHandle(process);
+            }
+        }
+    }
+}

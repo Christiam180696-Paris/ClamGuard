@@ -218,6 +218,14 @@ namespace ClamGuard
             catch
             {
             }
+            try
+            {
+                string menuError;
+                ExplorerMenu.Apply(false, out menuError);
+            }
+            catch
+            {
+            }
         }
 
         public static bool IsRegistered()
@@ -685,6 +693,14 @@ namespace ClamGuard
         {
             bool dataExists = Directory.Exists(AppPaths.DataDir);
             bool quarantineExists = Directory.Exists(AppPaths.QuarantineDir);
+            if (dataExists && !SecureFs.IsOwnDataDirectory(AppPaths.DataDir))
+            {
+                // Si CLAMGUARD_DATA apunta a una carpeta ajena (Documentos, una
+                // unidad entera…) no se borra nada para no perder datos.
+                report.AddWarning("La carpeta de datos " + AppPaths.DataDir + " no parece propia de ClamGuard; " +
+                    "no se borra automáticamente. Revísala y elimínala a mano si procede.");
+                return;
+            }
             if (!dataExists && !quarantineExists)
             {
                 report.AddDone("No quedaban datos de ClamGuard.");
@@ -1005,7 +1021,7 @@ namespace ClamGuard
                 sb.AppendLine("Get-ChildItem -LiteralPath $app -Filter 'ClamGuard-*-win.zip' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue");
                 sb.AppendLine("Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue");
 
-                if (options.RemoveData || options.RemoveQuarantine)
+                if ((options.RemoveData || options.RemoveQuarantine) && SecureFs.IsOwnDataDirectory(AppPaths.DataDir))
                 {
                     sb.AppendLine("$data = " + PsQuote(AppPaths.DataDir));
                     sb.AppendLine("$quarantine = " + PsQuote(AppPaths.QuarantineDir));

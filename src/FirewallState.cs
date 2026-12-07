@@ -34,13 +34,19 @@ namespace ClamGuard
             return true;
         }
 
-        public static void SaveEnabledRules()
+        public static bool HasSavedRules()
+        {
+            try { return File.Exists(StateFile); }
+            catch { return false; }
+        }
+
+        public static bool SaveEnabledRules()
         {
             try
             {
                 AppPaths.EnsureLayout();
                 string o, e;
-                if (!Firewall.RunNetsh("advfirewall firewall show rule name=all", out o, out e)) return;
+                if (!Firewall.RunNetsh("advfirewall firewall show rule name=all", out o, out e)) return false;
                 List<string> names = new List<string>();
                 string[] lines = (o ?? string.Empty).Split(new string[] { "\r\n", "\n" }, StringSplitOptions.None);
                 Dictionary<string, string> current = null;
@@ -80,9 +86,11 @@ namespace ClamGuard
                     }
                 }
 
+                if (names.Count == 0) return false;
                 File.WriteAllLines(StateFile, names.ToArray(), new UTF8Encoding(false));
+                return true;
             }
-            catch { }
+            catch { return false; }
         }
 
         public static void RestoreEnabledRules()
@@ -95,6 +103,8 @@ namespace ClamGuard
                 {
                     string name = names[i].Trim();
                     if (string.IsNullOrEmpty(name)) continue;
+                    // Un nombre con caracteres especiales podría alterar la orden.
+                    if (!string.Equals(name, Firewall.SafeRuleName(name), StringComparison.Ordinal)) continue;
                     string o, e;
                     Firewall.RunNetsh("advfirewall firewall set rule name=\"" + name + "\" new enable=yes", out o, out e);
                 }

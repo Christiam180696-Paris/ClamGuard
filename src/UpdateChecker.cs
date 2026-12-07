@@ -1,8 +1,12 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
 using System.Text;
-using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace ClamGuard
 {
@@ -11,38 +15,74 @@ namespace ClamGuard
         public string Version = string.Empty;
         public string TagName = string.Empty;
         public string DownloadUrl = string.Empty;
+        public string AssetName = string.Empty;
+        public string Sha256 = string.Empty;
+        public long Size;
         public string ReleaseUrl = string.Empty;
         public string Notes = string.Empty;
+
+        public bool CanVerify { get { return !string.IsNullOrEmpty(DownloadUrl) && Sha256.Length == 64; } }
+    }
+
+    [DataContract]
+    public sealed class ClamGuardRelease
+    {
+        [DataMember(Name = "tag_name")] public string TagName;
+        [DataMember(Name = "html_url")] public string HtmlUrl;
+        [DataMember(Name = "body")] public string Body;
+        [DataMember(Name = "draft")] public bool Draft;
+        [DataMember(Name = "prerelease")] public bool Prerelease;
+        [DataMember(Name = "assets")] public List<GitHubAsset> Assets;
     }
 
     public static class UpdateChecker
     {
-        private const string ApiUrl = "https://api.github.com/repos/davidcasascompetenciadigital-prog/ClamGuard/releases/latest";
+        private const string Repo = "davidcasascompetenciadigital-prog/ClamGuard";
+        private const string ApiUrl = "https://api.github.com/repos/" + Repo + "/releases/latest";
+        private const string AllowedPrefix = "https://github.com/" + Repo + "/";
+        private const long MaxDownloadBytes = 100L * 1024 * 1024;
 
         public static UpdateInfo Check()
         {
             try
             {
+                string json;
                 using (WebClient wc = new WebClient())
                 {
                     wc.Headers.Add("User-Agent", "ClamGuard/" + AppPaths.ProductVersion);
-                    string json = wc.DownloadString(ApiUrl);
-
-                    UpdateInfo info = new UpdateInfo();
-                    info.TagName = ExtractString(json, "tag_name");
-                    info.Version = info.TagName.TrimStart('v', 'V');
-                    info.ReleaseUrl = ExtractString(json, "html_url");
-                    info.Notes = ExtractString(json, "body");
-
-                    // buscar asset .zip o .exe
-                    string assetUrl = ExtractAssetUrl(json, ".zip");
-                    if (string.IsNullOrEmpty(assetUrl)) assetUrl = ExtractAssetUrl(json, ".exe");
-                    info.DownloadUrl = assetUrl;
-
-                    if (string.IsNullOrEmpty(info.Version)) return null;
-                    if (!IsNewer(info.Version, AppPaths.ProductVersion)) return null;
-                    return info;
+                    wc.Headers.Add("Accept", "application/vnd.github+json");
+                    wc.Encoding = Encoding.UTF8;
+                    json = wc.DownloadString(ApiUrl);
                 }
+
+                ClamGuardRelease release;
+                DataContractJsonSerializer ser = new DataContractJsonSerializer(typeof(ClamGuardRelease));
+                using (MemoryStream ms = new MemoryStream(Encoding.UTF8.GetBytes(json)))
+                    release = (ClamGuardRelease)ser.ReadObject(ms);
+                if (release == null || release.Draft || release.Prerelease) return null;
+
+                UpdateInfo info = new UpdateInfo();
+                info.TagName = release.TagName ?? string.Empty;
+                info.Version = info.TagName.TrimStart('v', 'V');
+                info.ReleaseUrl = IsAllowedUrl(release.HtmlUrl) ? release.HtmlUrl : AllowedPrefix + "releases";
+                info.Notes = release.Body ?? string.Empty;
+                if (info.Notes.Length > 1500) info.Notes = info.Notes.Substring(0, 1500) + "…";
+
+                GitHubAsset asset = PickAsset(release.Assets, ".zip");
+                if (asset == null) asset = PickAsset(release.Assets, ".exe");
+                if (asset != null)
+                {
+                    info.DownloadUrl = asset.DownloadUrl;
+                    info.AssetName = Path.GetFileName(new Uri(asset.DownloadUrl).AbsolutePath);
+                    info.Size = asset.Size;
+                    string digest = asset.Digest ?? string.Empty;
+                    if (digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                        info.Sha256 = digest.Substring(7).Trim().ToLowerInvariant();
+                }
+
+                if (string.IsNullOrEmpty(info.Version)) return null;
+                if (!IsNewer(info.Version, AppPaths.ProductVersion)) return null;
+                return info;
             }
             catch
             {
@@ -50,26 +90,103 @@ namespace ClamGuard
             }
         }
 
-        private static string ExtractString(string json, string key)
+        private static GitHubAsset PickAsset(List<GitHubAsset> assets, string ext)
         {
-            if (string.IsNullOrEmpty(json)) return string.Empty;
-            Regex r = new Regex("\"" + Regex.Escape(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"", RegexOptions.IgnoreCase);
-            Match m = r.Match(json);
-            if (!m.Success) return string.Empty;
-            return m.Groups[1].Value.Replace("\\n", "\n").Replace("\\r", "").Replace("\\\"", "\"");
+            if (assets == null) return null;
+            for (int i = 0; i < assets.Count; i++)
+            {
+                GitHubAsset a = assets[i];
+                if (a == null || string.IsNullOrEmpty(a.DownloadUrl)) continue;
+                if (!IsAllowedUrl(a.DownloadUrl)) continue;
+                if (a.DownloadUrl.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) return a;
+            }
+            return null;
         }
 
-        private static string ExtractAssetUrl(string json, string ext)
+        /// <summary>
+        /// Solo se aceptan enlaces https al repositorio oficial de ClamGuard.
+        /// </summary>
+        public static bool IsAllowedUrl(string url)
         {
-            // busca "browser_download_url": "..." dentro de assets
-            Regex r = new Regex("\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.IgnoreCase);
-            MatchCollection mc = r.Matches(json);
-            for (int i = 0; i < mc.Count; i++)
+            if (string.IsNullOrEmpty(url)) return false;
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            if (uri.Scheme != Uri.UriSchemeHttps) return false;
+            return url.StartsWith(AllowedPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Descarga el paquete de la nueva versión y comprueba su SHA-256 con el
+        /// publicado por GitHub. Si no coincide, el archivo se borra.
+        /// </summary>
+        public static string DownloadVerified(UpdateInfo info, CancellationToken token, out string error)
+        {
+            error = string.Empty;
+            if (info == null || !info.CanVerify)
             {
-                string url = mc[i].Groups[1].Value;
-                if (url.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) return url;
+                error = "GitHub no publicó un hash SHA-256 para este paquete; no se puede verificar.";
+                return null;
             }
-            return string.Empty;
+            if (!IsAllowedUrl(info.DownloadUrl))
+            {
+                error = "El enlace de descarga no pertenece al repositorio oficial.";
+                return null;
+            }
+            if (info.Size > MaxDownloadBytes)
+            {
+                error = "El paquete es demasiado grande.";
+                return null;
+            }
+
+            string name = info.AssetName;
+            if (string.IsNullOrEmpty(name) || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                name = "ClamGuard-update.zip";
+            Directory.CreateDirectory(AppPaths.UpdatesDir);
+            string target = Path.Combine(AppPaths.UpdatesDir, name);
+            string part = target + ".part";
+            try
+            {
+                if (File.Exists(part)) File.Delete(part);
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(info.DownloadUrl);
+                request.UserAgent = "ClamGuard/" + AppPaths.ProductVersion;
+                request.AllowAutoRedirect = true;
+                request.Timeout = 30000;
+                request.ReadWriteTimeout = 60000;
+                using (WebResponse response = request.GetResponse())
+                using (Stream input = response.GetResponseStream())
+                using (FileStream output = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    byte[] buffer = new byte[65536];
+                    long total = 0;
+                    int read;
+                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        total += read;
+                        if (total > MaxDownloadBytes) throw new InvalidDataException("El paquete supera el tamaño máximo.");
+                        output.Write(buffer, 0, read);
+                    }
+                }
+
+                string actual = ClamInstaller.ComputeSha256(part);
+                if (!string.Equals(actual, info.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Delete(part); } catch { }
+                    error = "La verificación SHA-256 falló: el archivo descargado no coincide con el publicado. Se descartó.";
+                    AppLog.Error(error);
+                    return null;
+                }
+                if (File.Exists(target)) File.Delete(target);
+                File.Move(part, target);
+                AppLog.Ok("Actualización descargada y verificada (SHA-256 " + actual + "): " + target);
+                return target;
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(part)) File.Delete(part); } catch { }
+                error = "No se pudo descargar la actualización: " + ex.Message;
+                return null;
+            }
         }
 
         private static bool IsNewer(string remote, string current)
@@ -82,21 +199,65 @@ namespace ClamGuard
             }
             catch
             {
-                return !string.Equals(remote, current, StringComparison.OrdinalIgnoreCase);
+                return false;
             }
         }
 
         private static string Normalize(string v)
         {
             if (string.IsNullOrEmpty(v)) return "0.0.0.0";
-            // quitar prefijo v
             v = v.Trim().TrimStart('v', 'V');
-            // asegurar 4 partes
+            int dash = v.IndexOfAny(new char[] { '-', '+', ' ' });
+            if (dash > 0) v = v.Substring(0, dash);
             string[] parts = v.Split('.');
             if (parts.Length == 1) v += ".0.0.0";
             else if (parts.Length == 2) v += ".0.0";
             else if (parts.Length == 3) v += ".0";
             return v;
+        }
+    }
+
+    /// <summary>
+    /// Abre enlaces y carpetas sin heredar los privilegios de administrador:
+    /// se delega en el Explorador, que se ejecuta con los permisos normales
+    /// del usuario. Así el navegador no se abre como administrador.
+    /// </summary>
+    public static class SafeShell
+    {
+        public static bool OpenUrl(string url)
+        {
+            Uri uri;
+            if (string.IsNullOrEmpty(url) || !Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            if (uri.Scheme != Uri.UriSchemeHttps) return false;
+            if (url.IndexOf('"') >= 0) return false;
+            try
+            {
+                Process.Start(ExplorerPath(), "\"" + uri.AbsoluteUri + "\"");
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void SelectFile(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || path.IndexOf('"') >= 0) return;
+                Process.Start(ExplorerPath(), "/select,\"" + path + "\"");
+            }
+            catch
+            {
+            }
+        }
+
+        private static string ExplorerPath()
+        {
+            string windir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            string path = Path.Combine(windir, "explorer.exe");
+            return File.Exists(path) ? path : "explorer.exe";
         }
     }
 }

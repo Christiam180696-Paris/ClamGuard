@@ -201,6 +201,15 @@ namespace ClamGuard
             fresh.AppendLine("ConnectTimeout 30");
             fresh.AppendLine("ReceiveTimeout 120");
             fresh.AppendLine("Checks 4");
+            if (settings.ExtraSignatureUrls != null)
+            {
+                for (int i = 0; i < settings.ExtraSignatureUrls.Count; i++)
+                {
+                    string url = settings.ExtraSignatureUrls[i];
+                    if (AppSettings.IsValidSignatureUrl(url))
+                        fresh.AppendLine("DatabaseCustomURL " + url);
+                }
+            }
 
             StringBuilder clamd = new StringBuilder();
             clamd.AppendLine("# Generado automáticamente por ClamGuard. No editar a mano.");
@@ -226,6 +235,7 @@ namespace ClamGuard
             clamd.AppendLine("CommandReadTimeout 30");
             clamd.AppendLine("SelfCheck 1800");
             clamd.AppendLine("AlertExceedsMax yes");
+            clamd.AppendLine("DetectPUA " + (settings.DetectPua ? "yes" : "no"));
 
             WriteIfChanged(AppPaths.FreshclamConf, fresh.ToString());
             WriteIfChanged(AppPaths.ClamdConf, clamd.ToString());
@@ -334,8 +344,41 @@ namespace ClamGuard
             try { SendCommand("zSHUTDOWN\0", port, 3000); } catch { }
         }
 
+        /// <summary>
+        /// Indica si clamd responde y el proceso que escucha en el puerto es el
+        /// clamd.exe de confianza (no otro programa que suplante al motor).
+        /// </summary>
+        public static bool PingTrusted(int port, int timeoutMs)
+        {
+            return Ping(port, timeoutMs) && ClamdTrust.IsTrusted(port);
+        }
+
         public static ClamdScanResult ScanStream(string filePath, int port, int timeoutMs)
         {
+            try
+            {
+                using (FileStream file = new FileStream(filePath, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete))
+                {
+                    return ScanSource(file, port, timeoutMs);
+                }
+            }
+            catch (Exception ex)
+            {
+                return ClamdScanResult.ErrorResult(ex.Message);
+            }
+        }
+
+        public static ClamdScanResult ScanBytes(byte[] data, int port, int timeoutMs)
+        {
+            using (MemoryStream ms = new MemoryStream(data ?? new byte[0], false))
+                return ScanSource(ms, port, timeoutMs);
+        }
+
+        private static ClamdScanResult ScanSource(Stream source, int port, int timeoutMs)
+        {
+            if (!ClamdTrust.IsTrusted(port))
+                return ClamdScanResult.ErrorResult("clamd no es de confianza: " + ClamdTrust.LastProblem);
             try
             {
                 using (TcpClient client = new TcpClient())
@@ -351,8 +394,7 @@ namespace ClamGuard
                         byte[] command = Encoding.ASCII.GetBytes("zINSTREAM\0");
                         stream.Write(command, 0, command.Length);
 
-                        using (FileStream file = new FileStream(filePath, FileMode.Open, FileAccess.Read,
-                            FileShare.ReadWrite | FileShare.Delete))
+                        Stream file = source;
                         {
                             byte[] buffer = new byte[32768];
                             byte[] length = new byte[4];
@@ -517,7 +559,7 @@ namespace ClamGuard
                 if (result.Success)
                 {
                     AppLog.Ok("freshclam: " + result.Message);
-                    if (Ping(settings.ClamdPort, 1200))
+                    if (PingTrusted(settings.ClamdPort, 1200))
                     {
                         if (ReloadClamd(settings.ClamdPort, 60000))
                             AppLog.Info("clamd ha recargado la base de firmas.");

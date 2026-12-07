@@ -66,10 +66,16 @@ ClamGuard:
 
 1. Añade **exclusiones** en Windows Defender para sus propias carpetas de datos,
    cuarentena, firmas y para la carpeta de instalación de ClamAV. Así Defender no
-   vuelve a analizar los archivos internos de ClamGuard.
+   vuelve a analizar los archivos internos de ClamGuard. La carpeta donde está
+   `ClamGuard.exe` solo se excluye si está dentro de *Archivos de programa*: si
+   lo ejecutas desde Descargas o el Escritorio, esa carpeta **no** se excluye
+   (y se retira la exclusión que añadían versiones anteriores).
 2. Si la opción **«Pausar Windows Defender mientras el residente esté activo»**
-   está marcada (lo está por defecto), pausa la **protección en tiempo real** de
-   Windows Defender y guarda una marca en `defender-state.json`.
+   está marcada, pausa la **protección en tiempo real** de Windows Defender y
+   guarda una marca en `defender-state.json`. **Desde la versión actual está
+   desactivada por defecto** (también se desactiva una vez al actualizar):
+   Defender bloquea los archivos antes de que se ejecuten y ClamGuard no, así
+   que pausarlo reduce la protección.
 3. Al **detener o desinstalar** el residente, o al salir de ClamGuard desde la
    bandeja, reactiva Windows Defender automáticamente. Si la aplicación se cerró
    de forma inesperada, la interfaz detecta la marca pendiente al arrancar y
@@ -128,10 +134,32 @@ después de instalar el servicio salvo que quieras una instalación aislada.
   la red.
 - La cuarentena usa AES-256-CBC con autenticación HMAC-SHA256. La clave se
   protege con DPAPI (`LocalMachine`) y los metadatos se guardan en JSON.
-- Si un archivo no se puede mover, ClamGuard intenta programar su eliminación
-  para el siguiente reinicio mediante `MoveFileEx`.
 - El servicio residente se ejecuta como `LocalSystem` para poder analizar
-  archivos de todos los usuarios.
+  archivos de todos los usuarios. Por eso:
+  - La carpeta de datos (`%ProgramData%\ClamGuard`) recibe permisos propios:
+    solo SYSTEM y Administradores pueden escribir; los usuarios no tienen acceso
+    a la cuarentena ni a la carpeta temporal del motor. Así un usuario sin
+    privilegios no puede colocar ejecutables, firmas ni entradas de cuarentena
+    falsas.
+  - Solo se acepta una instalación de ClamAV en una carpeta que únicamente
+    puedan modificar SYSTEM, Administradores o TrustedInstaller (por ejemplo,
+    `Archivos de programa\ClamAV`). Ya no se busca en `C:\ClamAV` ni en el `PATH`.
+  - Antes de enviar archivos a `clamd`, se comprueba que el proceso que escucha
+    en el puerto es el `clamd.exe` de esa instalación. Si otro programa ocupa el
+    puerto, se ignora y se registra un error.
+  - La cuarentena y el borrado abren el archivo una sola vez, comprueban que su
+    ruta real no pasa por uniones (*junctions*) ni enlaces simbólicos y lo
+    cifran y borran a través del mismo identificador. Si el archivo está en uso
+    se conserva la copia cifrada y se avisa (ya no se programa el borrado al
+    reiniciar, que podía aprovecharse para borrar otro archivo).
+  - No se restauran archivos en Windows, Archivos de programa ni en la carpeta
+    de ClamGuard, ni en carpetas que sean enlaces.
+- Las actualizaciones de ClamGuard solo se aceptan del repositorio oficial. Si
+  GitHub publica el SHA-256 del paquete, se descarga y verifica; si no, solo se
+  abre la página de la versión. Los enlaces se abren sin privilegios de
+  administrador.
+- Si `CLAMGUARD_DATA` apunta a una carpeta que no parece de ClamGuard (por
+  ejemplo, Documentos), no se cambian sus permisos ni se borra al desinstalar.
 
 ## Limitaciones
 
@@ -207,11 +235,48 @@ inicio del registro.
 
 Administrador sencillo del firewall de Windows (similar a TinyWall):
 
-- **Modos**: Activo (recomendado), Permitir todo el tráfico, Bloquear todo el tráfico.
+- **Modos**:
+  - *Normal (recomendado)*: bloquea entradas y permite salidas. Solo reactiva las
+    reglas que estaban activas antes de usar «Bloquear todo»; **no** activa las
+    reglas que Windows trae desactivadas (Escritorio remoto, SMB, WinRM…).
+  - *Bloquear todo*: bloquea entradas y salidas y deshabilita temporalmente las
+    reglas activas (se guarda la lista la primera vez para poder restaurarla).
+  - *Permitir todo (no recomendado)*: permite todo el tráfico sin apagar el
+    cortafuegos. Pide confirmación.
 - **Programas**: añadir/quitar ejecutables de la lista de excepciones.
-- **Puertos**: abrir/cerrar puertos TCP o UDP, listar abiertos/cerrados/todos y editar.
+- **Puertos**: abrir/cerrar puertos TCP o UDP (solo regla de entrada), listar
+  abiertos/cerrados/todos y editar.
 
-Requiere permisos de administrador para aplicar cambios.
+Los nombres de regla se limpian de caracteres especiales antes de pasarlos a
+`netsh`. Requiere permisos de administrador para aplicar cambios.
+
+## Protección avanzada
+
+En **Configuración → Protección avanzada**:
+
+- **Detección de PUA**: detecta aplicaciones potencialmente no deseadas
+  (adware, mineros…). Puede dar más falsos positivos.
+- **Análisis programado**: el servicio residente ejecuta un análisis rápido el
+  día y la hora elegidos (o todos los días). Si el equipo estaba apagado, lo hace
+  en las 6 horas siguientes.
+- **Exclusiones**: carpetas y extensiones que no se analizan.
+- **Firmas adicionales**: URL `https` de bases de firmas de terceros que
+  freshclam descarga junto a las oficiales, e importación de archivos de firmas o
+  reglas **YARA** (`.ndb`, `.hdb`, `.ldb`, `.yar`, `.yara`, `.ign2`…).
+- **Menú contextual**: añade «Analizar con ClamGuard» al Explorador para
+  archivos, carpetas y unidades. Si ClamGuard ya está abierto, el análisis se
+  hace en esa ventana.
+
+Además, en la ventana principal:
+
+- **Analizar memoria**: analiza los procesos en ejecución y sus módulos
+  (`clamscan --memory`). No termina procesos; muestra lo encontrado.
+- **Historial de amenazas**: todas las detecciones, cuarentenas y borrados, con
+  exportación a **CSV** o **HTML** y consulta opcional del hash en VirusTotal
+  (solo se envía la huella, y solo si lo pides).
+- **Autodiagnóstico**: comprueba permisos, instalación de ClamAV, firmas,
+  servicio, motor (con prueba EICAR opcional), Defender y cortafuegos.
+- **Avisos en la bandeja** cuando el servicio residente detecta una amenaza.
 
 ClamGuard incluye una desinstalación completa que elimina el programa, el motor
 ClamAV, el servicio residente, las firmas, los registros, la configuración, las

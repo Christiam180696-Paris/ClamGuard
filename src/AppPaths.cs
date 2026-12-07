@@ -43,6 +43,9 @@ namespace ClamGuard
         public static string QuarantineDir { get { return Path.Combine(DataRoot, "quarantine"); } }
         public static string DownloadsDir { get { return Path.Combine(DataRoot, "downloads"); } }
         public static string TempDir { get { return Path.Combine(DataRoot, "temp"); } }
+        public static string HistoryDir { get { return Path.Combine(DataRoot, "history"); } }
+        public static string ThreatHistoryFile { get { return Path.Combine(HistoryDir, "threats.csv"); } }
+        public static string UpdatesDir { get { return Path.Combine(DownloadsDir, "updates"); } }
         public static string ClamdConf { get { return Path.Combine(DataRoot, "clamd.conf"); } }
         public static string FreshclamConf { get { return Path.Combine(DataRoot, "freshclam.conf"); } }
         public static string ClamdLog { get { return Path.Combine(LogsDir, "clamd.log"); } }
@@ -68,6 +71,9 @@ namespace ClamGuard
             Directory.CreateDirectory(QuarantineDir);
             Directory.CreateDirectory(DownloadsDir);
             Directory.CreateDirectory(TempDir);
+            Directory.CreateDirectory(HistoryDir);
+            // Solo SYSTEM y Administradores pueden escribir en la carpeta de datos.
+            SecureFs.HardenDataDirectory();
         }
 
         public static bool IsValidClamAvDir(string dir, bool requireClamd)
@@ -104,38 +110,31 @@ namespace ClamGuard
         }
 
         /// <summary>
-        /// Busca una instalación de ClamAV. Devuelve null si no encuentra una válida.
+        /// Busca una instalación de ClamAV de confianza. Devuelve null si no
+        /// encuentra una válida. Solo se aceptan carpetas que únicamente pueden
+        /// modificar SYSTEM, Administradores o TrustedInstaller: el servicio
+        /// ejecuta clamd.exe y freshclam.exe con privilegios de sistema.
         /// </summary>
         public static string FindClamAvDirectory(string preferred)
         {
             string dir = NormalizeDirectory(preferred);
-            if (IsValidClamAvDir(dir, false)) return dir;
+            if (IsValidClamAvDir(dir, false) && IsTrustedClamAvDir(dir)) return dir;
 
             List<string> candidates = ClamAvCandidates();
             for (int i = 0; i < candidates.Count; i++)
             {
                 string candidate = NormalizeDirectory(candidates[i]);
-                if (IsValidClamAvDir(candidate, false)) return candidate;
+                if (IsValidClamAvDir(candidate, false) && IsTrustedClamAvDir(candidate)) return candidate;
             }
-
-            // Buscar en PATH
-            try
-            {
-                string path = Environment.GetEnvironmentVariable("PATH");
-                if (!string.IsNullOrEmpty(path))
-                {
-                    string[] parts = path.Split(';');
-                    for (int i = 0; i < parts.Length; i++)
-                    {
-                        string candidate = NormalizeDirectory(parts[i]);
-                        if (IsValidClamAvDir(candidate, false)) return candidate;
-                    }
-                }
-            }
-            catch
-            {
-            }
+            // No se busca en PATH ni en C:\ClamAV: son ubicaciones que un usuario
+            // sin privilegios puede controlar.
             return null;
+        }
+
+        public static bool IsTrustedClamAvDir(string dir)
+        {
+            return SecureFs.IsTrustedExecutableDirectory(dir,
+                "clamd.exe", "clamscan.exe", "freshclam.exe", "clamdscan.exe");
         }
 
         public static List<string> ClamAvCandidates()
@@ -144,7 +143,6 @@ namespace ClamGuard
             AddCandidate(list, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ClamAV"));
             AddCandidate(list, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "ClamAV"));
             AddCandidate(list, Path.Combine(DataRoot, "clamav"));
-            AddCandidate(list, @"C:\ClamAV");
             return list;
         }
 
