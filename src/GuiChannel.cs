@@ -23,6 +23,9 @@ namespace ClamGuard
             }
         }
 
+        /// <summary>Orden para que la ventana abierta se muestre (no es una ruta válida).</summary>
+        public const string ShowCommand = "\u0001show";
+
         public static bool Send(string path)
         {
             try
@@ -33,6 +36,9 @@ namespace ClamGuard
                     // Cualquier programa podría crear un canal con este nombre antes
                     // que ClamGuard: se comprueba que el servidor es ClamGuard.
                     if (!IsGenuineServer(client)) return false;
+                    // Quien abre ClamGuard tiene el primer plano: se lo cede a la
+                    // ventana abierta para que pueda ponerse delante.
+                    if (path == ShowCommand) AllowSetForegroundWindow(-1);
                     byte[] data = Encoding.UTF8.GetBytes(path ?? string.Empty);
                     client.Write(data, 0, data.Length);
                     client.Flush();
@@ -44,6 +50,9 @@ namespace ClamGuard
                 return false;
             }
         }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool AllowSetForegroundWindow(int processId);
 
         [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out int processId);
@@ -70,7 +79,7 @@ namespace ClamGuard
         /// Inicia el servidor en segundo plano. Solo Administradores y SYSTEM
         /// pueden conectarse (ClamGuard siempre se ejecuta elevado).
         /// </summary>
-        public static void StartServer(Action<string> onPath, CancellationToken token)
+        public static void StartServer(Action<string> onPath, Action onShow, CancellationToken token)
         {
             Thread thread = new Thread(delegate()
             {
@@ -97,7 +106,13 @@ namespace ClamGuard
                             int read;
                             while ((read = server.Read(buffer, 0, buffer.Length)) > 0 && ms.Length < 65536)
                                 ms.Write(buffer, 0, read);
-                            string path = Encoding.UTF8.GetString(ms.ToArray()).Trim();
+                            string text = Encoding.UTF8.GetString(ms.ToArray());
+                            if (text == ShowCommand)
+                            {
+                                if (onShow != null) onShow();
+                                continue;
+                            }
+                            string path = text.Trim();
                             if (path.Length > 0 && (File.Exists(path) || Directory.Exists(path)) && onPath != null)
                                 onPath(path);
                         }

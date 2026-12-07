@@ -814,6 +814,7 @@
   "Windows Defender: exclusiones de ClamGuard retiradas.": "Windows Defender: ClamGuard exclusions removed.",
   "Ya existe un archivo en la ruta original.": "A file already exists at the original path.",
   "Ya existe un archivo en la ruta original. ¿Sobrescribirlo?": "A file already exists at the original path. Overwrite it?",
+  "Ya hay otro ClamGuard abierto, quizá oculto en el área de notificación (los iconos junto al reloj).\n\nPara abrir esta versión, haz clic derecho en el icono de ClamGuard, elige «Salir de ClamGuard» y vuelve a abrirla.": "Another ClamGuard is already open, perhaps hidden in the notification area (the icons next to the clock).\n\nTo open this version, right-click the ClamGuard icon, choose “Exit ClamGuard” and open it again.",
   "Ya hay una actualización de firmas en curso.": "A signature update is already in progress.",
   "a las": "at",
   "accedió (lectura) a": "read",

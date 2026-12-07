@@ -115,11 +115,16 @@ namespace ClamGuard
                     if (AnotherInstanceRunning())
                     {
                         if (trayMode) return;
+                        // Lo normal es que la otra ventana esté oculta en la bandeja:
+                        // se le pide que se muestre en lugar de no hacer nada.
+                        if (!uninstallMode && GuiChannel.Send(GuiChannel.ShowCommand)) return;
                         Msg.Show(
                             uninstallMode
                                 ? "ClamGuard ya está abierto.\n\nUsa el enlace «Desinstalar» de la ventana abierta " +
                                   "o el menú del icono de la bandeja para desinstalarlo por completo."
-                                : "ClamGuard ya está abierto.",
+                                : "Ya hay otro ClamGuard abierto, quizá oculto en el área de notificación " +
+                                  "(los iconos junto al reloj).\n\nPara abrir esta versión, haz clic derecho en el " +
+                                  "icono de ClamGuard, elige «Salir de ClamGuard» y vuelve a abrirla.",
                             "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
                         return;
                     }

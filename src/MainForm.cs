@@ -132,6 +132,12 @@ namespace ClamGuard
                 {
                     if (IsDisposed) return;
                     try { BeginInvoke(new Action(delegate { ScanFromShell(path); })); } catch { }
+                }, delegate
+                {
+                    // Se ha vuelto a abrir ClamGuard con esta ventana ya abierta
+                    // (por ejemplo, oculta en la bandeja): se muestra.
+                    if (IsDisposed) return;
+                    try { BeginInvoke(new Action(ShowFromTray)); } catch { }
                 }, _channelCts.Token);
 
                 if (_startUninstall)
