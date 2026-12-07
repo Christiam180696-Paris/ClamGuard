@@ -109,13 +109,13 @@ namespace ClamGuard
             resetDefaults.Location = new Point(420, 28);
             resetDefaults.Click += delegate
             {
-                if (MessageBox.Show(this, "Se restaurara la configuracion por defecto del cortafuegos. Continuar?",
+                if (Msg.Show(this, "Se restaurara la configuracion por defecto del cortafuegos. Continuar?",
                     "Cortafuegos", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
                 string error;
                 if (FirewallState.ResetToDefaults(out error))
-                    MessageBox.Show(this, "Configuracion restaurada.", "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    Msg.Show(this, "Configuracion restaurada.", "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 else
-                    MessageBox.Show(this, error, "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    Msg.Show(this, error, "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 RefreshStatus();
             };
             modeTab.Controls.Add(resetDefaults);
@@ -462,7 +462,7 @@ namespace ClamGuard
             int port;
             if (!int.TryParse(_txtPort.Text, out port))
             {
-                MessageBox.Show(this, L10n.T("Puerto invalido."), "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Show(this, L10n.T("Puerto invalido."), "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             string proto = "TCP";
@@ -483,7 +483,7 @@ namespace ClamGuard
                 _editingRuleName = string.Empty;
             }
             else
-                MessageBox.Show(this, error, "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Error);
             RefreshStatus();
         }
 
@@ -491,7 +491,7 @@ namespace ClamGuard
         {
             if (!Firewall.IsElevated)
             {
-                MessageBox.Show(this, "Se necesitan permisos de administrador para cambiar el cortafuegos. Ejecuta ClamGuard como administrador.",
+                Msg.Show(this, "Se necesitan permisos de administrador para cambiar el cortafuegos. Ejecuta ClamGuard como administrador.",
                     "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -500,7 +500,7 @@ namespace ClamGuard
             if (_cboMode.SelectedIndex == 3) mode = "allowall";
             if (mode == "allowall")
             {
-                DialogResult confirm = MessageBox.Show(this,
+                DialogResult confirm = Msg.Show(this,
                     "El modo «Permitir todo» deja pasar TODAS las conexiones entrantes: cualquier programa " +
                     "del equipo quedará accesible desde la red (incluidas redes Wi-Fi públicas).\n\n" +
                     "Úsalo solo para diagnosticar un problema y vuelve al modo Activo al terminar.\n\n¿Continuar?",
@@ -511,13 +511,13 @@ namespace ClamGuard
             if (Firewall.SetMode(mode, out error))
             {
                 if (mode == "blockall")
-                    MessageBox.Show(this, "Modo bloquear todo aplicado. Se deshabilitaron las reglas existentes. Agrega programas/puertos para permitir trafico.",
+                    Msg.Show(this, "Modo bloquear todo aplicado. Se deshabilitaron las reglas existentes. Agrega programas/puertos para permitir trafico.",
                         "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 else
-                    MessageBox.Show(this, "Modo aplicado correctamente.", "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    Msg.Show(this, "Modo aplicado correctamente.", "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             else
-                MessageBox.Show(this, error, "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Error);
             RefreshStatus();
         }
 
@@ -534,7 +534,7 @@ namespace ClamGuard
                     _lstPrograms.Items.Add(name + " -> " + dlg.FileName);
                 }
                 else
-                    MessageBox.Show(this, error, "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    Msg.Show(this, error, "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -564,7 +564,7 @@ namespace ClamGuard
             int port;
             if (!int.TryParse(_txtPort.Text, out port))
             {
-                MessageBox.Show(this, L10n.T("Puerto invalido."), "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Show(this, L10n.T("Puerto invalido."), "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             string name = "CG-Port-" + port + "-" + proto.SelectedItem;
@@ -574,7 +574,7 @@ namespace ClamGuard
                 _lstPorts.Items.Add(name + " (" + proto.SelectedItem + "/" + port + ")");
             }
             else
-                MessageBox.Show(this, error, "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Error);
             RefreshStatus();
         }
 

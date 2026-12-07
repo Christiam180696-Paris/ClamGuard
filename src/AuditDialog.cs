@@ -211,14 +211,14 @@ namespace ClamGuard
         {
             if (!Audit.IsElevated)
             {
-                MessageBox.Show(this, "Se necesitan permisos de administrador.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Show(this, "Se necesitan permisos de administrador.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             string error;
             if (Audit.EnablePolicy(out error))
-                MessageBox.Show(this, "Auditoria activada.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Msg.Show(this, "Auditoria activada.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Information);
             else
-                MessageBox.Show(this, error, "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Error);
             RefreshStatus();
         }
 
@@ -226,14 +226,14 @@ namespace ClamGuard
         {
             if (!Audit.IsElevated)
             {
-                MessageBox.Show(this, "Se necesitan permisos de administrador.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Show(this, "Se necesitan permisos de administrador.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             string error;
             if (Audit.DisablePolicy(out error))
-                MessageBox.Show(this, "Auditoria desactivada.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Msg.Show(this, "Auditoria desactivada.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Information);
             else
-                MessageBox.Show(this, error, "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Error);
             RefreshStatus();
         }
 
@@ -241,7 +241,7 @@ namespace ClamGuard
         {
             if (!Audit.IsElevated)
             {
-                MessageBox.Show(this, "Se necesitan permisos de administrador.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Show(this, "Se necesitan permisos de administrador.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             string path = _txtPath.Text;
@@ -249,9 +249,9 @@ namespace ClamGuard
             string rights = GetRights();
             string error;
             if (Audit.SetSacl(path, account, rights, true, out error))
-                MessageBox.Show(this, "Auditoria aplicada a la carpeta.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Msg.Show(this, "Auditoria aplicada a la carpeta.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Information);
             else
-                MessageBox.Show(this, error, "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
 
         private void ReadEvents_Click(object sender, EventArgs e)

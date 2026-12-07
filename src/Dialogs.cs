@@ -322,7 +322,7 @@ namespace ClamGuard
 
             string message = ok + " archivo(s) en cuarentena.";
             if (failed > 0) message += "\n" + failed + " archivo(s) no se pudieron mover. Revisa el registro.";
-            MessageBox.Show(this, message, "Cuarentena", MessageBoxButtons.OK,
+            Msg.Show(this, message, "Cuarentena", MessageBoxButtons.OK,
                 failed > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
             if (failed == 0) DialogResult = DialogResult.OK;
             Close();
@@ -330,7 +330,7 @@ namespace ClamGuard
 
         private void DeleteAll_Click(object sender, EventArgs e)
         {
-            DialogResult confirm = MessageBox.Show(this,
+            DialogResult confirm = Msg.Show(this,
                 "Se eliminarán definitivamente " + _result.Threats.Count + " archivo(s). Esta acción no se puede deshacer.\n\n¿Continuar?",
                 "Eliminar amenazas", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) return;
@@ -365,7 +365,7 @@ namespace ClamGuard
 
             string message = ok + " archivo(s) eliminados.";
             if (failed > 0) message += "\n" + failed + " archivo(s) no se pudieron eliminar. Revisa el registro.";
-            MessageBox.Show(this, message, "Eliminar amenazas", MessageBoxButtons.OK,
+            Msg.Show(this, message, "Eliminar amenazas", MessageBoxButtons.OK,
                 failed > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
             if (failed == 0) DialogResult = DialogResult.OK;
             Close();
@@ -514,7 +514,7 @@ namespace ClamGuard
                 if (entry == null) return;
                 string url = ThreatHistory.VirusTotalUrl(entry.Sha256);
                 if (url == null) return;
-                if (MessageBox.Show(this,
+                if (Msg.Show(this,
                     "Se abrirá VirusTotal en el navegador para consultar la huella SHA-256 del archivo:\n\n" + entry.Sha256 +
                     "\n\nSolo se envía la huella, no el archivo. ¿Continuar?",
                     "VirusTotal", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
@@ -574,11 +574,11 @@ namespace ClamGuard
             QuarantineEntry entry = SelectedEntry();
             if (entry == null)
             {
-                MessageBox.Show(this, "Selecciona un archivo de la lista.", "Cuarentena",
+                Msg.Show(this, "Selecciona un archivo de la lista.", "Cuarentena",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            DialogResult confirm = MessageBox.Show(this,
+            DialogResult confirm = Msg.Show(this,
                 "Se restaurará el archivo a:\n" + entry.OriginalPath + "\n\n" +
                 "Si se trata de un falso positivo, quizá debas excluirlo del análisis. ¿Continuar?",
                 "Restaurar archivo", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
@@ -588,7 +588,7 @@ namespace ClamGuard
             bool ok = QuarantineStore.Restore(entry, false, out error);
             if (!ok && error.IndexOf("Ya existe", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                DialogResult overwrite = MessageBox.Show(this,
+                DialogResult overwrite = Msg.Show(this,
                     "Ya existe un archivo en la ruta original. ¿Sobrescribirlo?",
                     "Restaurar archivo", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
                 if (overwrite == DialogResult.Yes)
@@ -597,13 +597,13 @@ namespace ClamGuard
 
             if (ok)
             {
-                MessageBox.Show(this, "Archivo restaurado correctamente.", "Cuarentena",
+                Msg.Show(this, "Archivo restaurado correctamente.", "Cuarentena",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 LoadEntries();
             }
             else
             {
-                MessageBox.Show(this, error, "Restaurar archivo", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Restaurar archivo", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -612,11 +612,11 @@ namespace ClamGuard
             QuarantineEntry entry = SelectedEntry();
             if (entry == null)
             {
-                MessageBox.Show(this, "Selecciona un archivo de la lista.", "Cuarentena",
+                Msg.Show(this, "Selecciona un archivo de la lista.", "Cuarentena",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            DialogResult confirm = MessageBox.Show(this,
+            DialogResult confirm = Msg.Show(this,
                 "Se eliminará permanentemente la copia en cuarentena de:\n" + entry.OriginalPath + "\n\n¿Continuar?",
                 "Eliminar de la cuarentena", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) return;
@@ -628,7 +628,7 @@ namespace ClamGuard
             }
             else
             {
-                MessageBox.Show(this, error, "Cuarentena", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Cuarentena", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
     }
@@ -902,7 +902,7 @@ namespace ClamGuard
                 message += "Si ClamAV ya estaba instalado antes de ClamGuard, también se desinstalará.\n\n";
             message += "¿Deseas continuar?";
 
-            DialogResult confirm = MessageBox.Show(this, message, "Confirmar desinstalación",
+            DialogResult confirm = Msg.Show(this, message, "Confirmar desinstalación",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) return;
 
@@ -931,7 +931,7 @@ namespace ClamGuard
             string text = report == null
                 ? "No se pudo completar la desinstalación."
                 : report.ToMessage();
-            MessageBox.Show(this, text,
+            Msg.Show(this, text,
                 report != null && report.Success ? "Desinstalación completada" : "Desinstalación con avisos",
                 MessageBoxButtons.OK,
                 report != null && report.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
@@ -1156,7 +1156,7 @@ namespace ClamGuard
                 string found = AppPaths.FindClamAvDirectory(null);
                 if (found == null)
                 {
-                    MessageBox.Show(this, "No se encontró ClamAV en las ubicaciones habituales.",
+                    Msg.Show(this, "No se encontró ClamAV en las ubicaciones habituales.",
                         "Detectar ClamAV", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
                 else
@@ -1425,6 +1425,7 @@ namespace ClamGuard
         private TextBox _txtExtensions;
         private TextBox _txtSignatureUrls;
         private CheckBox _chkContextMenu;
+        private ComboBox _cboLanguage;
         private ListBox _lstCustomSignatures;
 
         private CheckBox MakeOption(string text, bool value, int top)
@@ -1571,7 +1572,7 @@ namespace ClamGuard
                     if (dialog.ShowDialog(this) != DialogResult.OK) return;
                     string error;
                     if (!CustomSignatures.Import(dialog.FileName, out error))
-                        MessageBox.Show(this, error, "Importar firmas", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        Msg.Show(this, error, "Importar firmas", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     else
                     {
                         ReloadCustomSignatures();
@@ -1592,7 +1593,7 @@ namespace ClamGuard
                 if (_lstCustomSignatures.SelectedIndex < 0) return;
                 string error;
                 if (!CustomSignatures.Remove(_lstCustomSignatures.SelectedItem.ToString(), out error))
-                    MessageBox.Show(this, error, "Quitar firmas", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    Msg.Show(this, error, "Quitar firmas", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 ReloadCustomSignatures();
                 ReloadEngineSignatures();
             };
@@ -1605,8 +1606,27 @@ namespace ClamGuard
             page.Controls.Add(_chkContextMenu);
             page.Controls.Add(Hint("Como ClamGuard necesita permisos de administrador, Windows pedirá confirmación (UAC) si la ventana no está abierta.", 676, 20));
 
+            // El nombre de cada idioma se escribe en ese idioma y no se traduce.
+            Label languageLabel = new Label();
+            languageLabel.Text = "Idioma / Language:";
+            languageLabel.Font = Theme.Ui(9f, FontStyle.Regular);
+            languageLabel.BackColor = Theme.Surface;
+            languageLabel.AutoSize = true;
+            languageLabel.Location = new Point(0, 714);
+            page.Controls.Add(languageLabel);
+
+            _cboLanguage = new ComboBox();
+            _cboLanguage.DropDownStyle = ComboBoxStyle.DropDown;
+            _cboLanguage.Font = Theme.Ui(9f, FontStyle.Regular);
+            _cboLanguage.Items.AddRange(new object[] { "Español", "English" });
+            _cboLanguage.SelectedIndex = string.Equals(_settings.Language, L10n.English, StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            _cboLanguage.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cboLanguage.Location = new Point(140, 710);
+            _cboLanguage.Width = 140;
+            page.Controls.Add(_cboLanguage);
+
             Panel spacer = new Panel();
-            spacer.Location = new Point(0, 700);
+            spacer.Location = new Point(0, 750);
             spacer.Size = new Size(10, 10);
             spacer.BackColor = Theme.Surface;
             page.Controls.Add(spacer);
@@ -1811,7 +1831,7 @@ namespace ClamGuard
             bool ok = start ? ResidentService.Start(out error) : ResidentService.Stop(out error);
             Cursor = Cursors.Default;
             if (!ok && !string.IsNullOrEmpty(error))
-                MessageBox.Show(this, error, "Servicio residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Servicio residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
             UpdateServiceState();
         }
 
@@ -1819,11 +1839,11 @@ namespace ClamGuard
         {
             if (ResidentService.GetState() == ResidentState.NotInstalled)
             {
-                MessageBox.Show(this, "El servicio residente no está instalado.", "Desinstalar",
+                Msg.Show(this, "El servicio residente no está instalado.", "Desinstalar",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            DialogResult confirm = MessageBox.Show(this,
+            DialogResult confirm = Msg.Show(this,
                 "Se detendrá y eliminará el servicio residente de ClamGuard.\n\n¿Continuar?",
                 "Desinstalar protección residente", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2);
@@ -1834,7 +1854,7 @@ namespace ClamGuard
             bool ok = ResidentService.Uninstall(out error);
             Cursor = Cursors.Default;
             if (!ok)
-                MessageBox.Show(this, error, "Desinstalar", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Desinstalar", MessageBoxButtons.OK, MessageBoxIcon.Error);
             UpdateServiceState();
         }
 
@@ -1847,7 +1867,7 @@ namespace ClamGuard
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "Abrir carpeta", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, ex.Message, "Abrir carpeta", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -1856,14 +1876,14 @@ namespace ClamGuard
             string dir = AppPaths.NormalizeDirectory(_txtClamDir.Text);
             if (!string.IsNullOrEmpty(_txtClamDir.Text) && !AppPaths.IsValidClamAvDir(dir, false))
             {
-                DialogResult answer = MessageBox.Show(this,
+                DialogResult answer = Msg.Show(this,
                     "La carpeta indicada no contiene clamscan.exe ni freshclam.exe.\n\n¿Guardar de todos modos?",
                     "Ruta de ClamAV", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
                 if (answer != DialogResult.Yes) return;
             }
             else if (dir != null && !AppPaths.IsTrustedClamAvDir(dir))
             {
-                MessageBox.Show(this,
+                Msg.Show(this,
                     "La carpeta de ClamAV indicada no es segura: " +
                     SecureFs.DescribeTrust(dir, "clamd.exe", "clamscan.exe", "freshclam.exe") + ".\n\n" +
                     "El servicio ejecuta esos programas con privilegios de sistema, así que solo se aceptan carpetas " +
@@ -1905,7 +1925,7 @@ namespace ClamGuard
             }
             if (rejected.Count > 0)
             {
-                MessageBox.Show(this, "Se ignoran estas URL porque no son https o no terminan en una extensión de firmas:\n\n" +
+                Msg.Show(this, "Se ignoran estas URL porque no son https o no terminan en una extensión de firmas:\n\n" +
                     string.Join("\n", rejected.ToArray()), "Firmas adicionales", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             _settings.ExtraSignatureUrls = urls;
@@ -1916,13 +1936,25 @@ namespace ClamGuard
             {
                 string menuError;
                 if (!ExplorerMenu.Apply(_settings.ContextMenuEnabled, out menuError))
-                    MessageBox.Show(this, "No se pudo cambiar el menú contextual: " + menuError, "Configuración",
+                    Msg.Show(this, "No se pudo cambiar el menú contextual: " + menuError, "Configuración",
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+
+            string newLanguage = _cboLanguage.SelectedIndex == 1 ? L10n.English : L10n.Spanish;
+            bool languageChanged = !string.Equals(_settings.Language, newLanguage, StringComparison.OrdinalIgnoreCase);
+            _settings.Language = newLanguage;
 
             _settings.Normalize();
             _settings.Save();
             ClamAv.WriteConfigs(_settings);
+
+            if (languageChanged)
+            {
+                // Se muestra en los dos idiomas porque aún no se ha aplicado el nuevo.
+                MessageBox.Show(this,
+                    "Reinicia ClamGuard para aplicar el nuevo idioma.\n\nRestart ClamGuard to apply the new language.",
+                    "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
 
             DialogResult = DialogResult.OK;
             Close();
@@ -2092,7 +2124,7 @@ namespace ClamGuard
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "Actualizar IOCs", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, ex.Message, "Actualizar IOCs", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             SetRunning(false);
             _running = false;
@@ -2104,7 +2136,7 @@ namespace ClamGuard
             if (_running) return;
             if (IocStore.LocalIndicatorCount() == 0)
             {
-                MessageBox.Show(this, "No hay IOCs descargados. Pulsa «Actualizar IOCs» primero.",
+                Msg.Show(this, "No hay IOCs descargados. Pulsa «Actualizar IOCs» primero.",
                     "Buscar IOCs", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -2126,7 +2158,7 @@ namespace ClamGuard
             catch (Exception ex)
             {
                 if (!(_cts != null && _cts.IsCancellationRequested))
-                    MessageBox.Show(this, ex.Message, "Buscar IOCs", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    Msg.Show(this, ex.Message, "Buscar IOCs", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             SetRunning(false);
             _running = false;

@@ -211,7 +211,7 @@ namespace ClamGuard
         {
             if (_records.Count == 0)
             {
-                MessageBox.Show(this, "No hay registros que exportar.", "Historial", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Msg.Show(this, "No hay registros que exportar.", "Historial", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             using (SaveFileDialog dialog = new SaveFileDialog())
@@ -227,7 +227,7 @@ namespace ClamGuard
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show(this, "No se pudo exportar: " + ex.Message, "Historial", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    Msg.Show(this, "No se pudo exportar: " + ex.Message, "Historial", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             }
         }
@@ -239,11 +239,11 @@ namespace ClamGuard
             string url = r == null ? null : ThreatHistory.VirusTotalUrl(r.Sha256);
             if (url == null)
             {
-                MessageBox.Show(this, "Este registro no tiene huella SHA-256 (solo se guarda al poner el archivo en cuarentena).",
+                Msg.Show(this, "Este registro no tiene huella SHA-256 (solo se guarda al poner el archivo en cuarentena).",
                     "VirusTotal", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            if (MessageBox.Show(this, "Se abrirá VirusTotal en el navegador para consultar la huella:\n\n" + r.Sha256 +
+            if (Msg.Show(this, "Se abrirá VirusTotal en el navegador para consultar la huella:\n\n" + r.Sha256 +
                 "\n\nSolo se envía la huella, no el archivo. ¿Continuar?", "VirusTotal",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
             {

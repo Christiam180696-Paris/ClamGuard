@@ -295,6 +295,20 @@ Administrador sencillo del firewall de Windows (similar a TinyWall):
 Los nombres de regla se limpian de caracteres especiales antes de pasarlos a
 `netsh`. Requiere permisos de administrador para aplicar cambios.
 
+## Idioma
+
+ClamGuard está en español y en inglés. El idioma se elige en **Configuración →
+Protección avanzada → Idioma / Language** y se aplica al reiniciar la aplicación.
+
+Las traducciones están en `lang\en.json` (se incrustan en el ejecutable al
+compilar) como pares `"texto original en español": "traducción"`. La interfaz
+se traduce automáticamente: ventanas, menús, mensajes y el registro de actividad
+en pantalla. Las frases compuestas se traducen por partes (solo fragmentos de
+varias palabras, para no alterar rutas) y los textos cuyo orden cambia entre
+idiomas usan plantillas como `L10n.T("hace {0} min", n)`. Los registros en disco
+se mantienen en español. Para añadir un idioma, crea `lang\<código>.json` con el
+mismo formato.
+
 ## Protección avanzada
 
 En **Configuración → Protección avanzada**:

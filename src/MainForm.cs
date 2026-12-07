@@ -84,7 +84,7 @@ namespace ClamGuard
             CreateTray();
             Shown += delegate
             {
-                AppendLog(LogLevel.Info, "ClamGuard " + AppPaths.ProductVersion + " iniciado.");
+                AppendLog(LogLevel.Info, L10n.T("ClamGuard {0} iniciado.", AppPaths.ProductVersion));
                 RefreshStatusAsync();
                 LogDefenderStatusAsync();
                 Task.Run(delegate
@@ -191,6 +191,7 @@ namespace ClamGuard
             _tray.Text = L10n.T("ClamGuard");
             _tray.Icon = _trayIdleIcon != null ? _trayIdleIcon : SystemIcons.Application;
             _tray.ContextMenuStrip = menu;
+            L10n.Apply(menu);
             _tray.Visible = true;
             _tray.DoubleClick += delegate { ShowFromTray(); };
             _tray.BalloonTipClicked += delegate { ShowFromTray(); };
@@ -269,9 +270,9 @@ namespace ClamGuard
             try
             {
                 _tray.Icon = active ? _trayActiveIcon : _trayIdleIcon;
-                _tray.Text = active
+                _tray.Text = L10n.Tr(active
                     ? "ClamGuard · Protección residente activa"
-                    : "ClamGuard · Protección residente inactiva";
+                    : "ClamGuard · Protección residente inactiva");
 
                 if (_trayStateItem != null)
                 {
@@ -308,8 +309,8 @@ namespace ClamGuard
             try
             {
                 if (_tray == null) return;
-                _tray.BalloonTipTitle = title;
-                _tray.BalloonTipText = text;
+                _tray.BalloonTipTitle = L10n.Tr(title);
+                _tray.BalloonTipText = L10n.Tr(text);
                 _tray.BalloonTipIcon = ToolTipIcon.Info;
                 _tray.ShowBalloonTip(5000);
             }
@@ -368,7 +369,7 @@ namespace ClamGuard
         {
             if (_busy)
             {
-                DialogResult busyAnswer = MessageBox.Show(
+                DialogResult busyAnswer = Msg.Show(
                     "Hay una tarea en curso. Si sales ahora, la tarea se cancelará.\n\n¿Salir de todos modos?",
                     "Salir de ClamGuard", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (busyAnswer != DialogResult.Yes) return;
@@ -380,7 +381,7 @@ namespace ClamGuard
 
             if (ResidentService.IsRunning())
             {
-                DialogResult answer = MessageBox.Show(
+                DialogResult answer = Msg.Show(
                     "La protección residente está activa.\n\n" +
                     "Si sales de ClamGuard, se detendrá el residente y Windows Defender volverá a activarse.\n\n" +
                     "¿Detener la protección residente y salir?",
@@ -403,7 +404,7 @@ namespace ClamGuard
                 if (!ok)
                 {
                     AppendLog(LogLevel.Error, error);
-                    MessageBox.Show(error, "Protección residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    Msg.Show(error, "Protección residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
                 AppendLog(LogLevel.Ok, "Protección residente detenida.");
@@ -460,7 +461,7 @@ namespace ClamGuard
             _root.RowCount = 4;
             _root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             _root.RowStyles.Add(new RowStyle(SizeType.Absolute, 0f));
-            _root.RowStyles.Add(new RowStyle(SizeType.Absolute, 226f));
+            _root.RowStyles.Add(new RowStyle(SizeType.Absolute, 246f));
             _root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             _root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28f));
 
@@ -692,7 +693,7 @@ namespace ClamGuard
 
             LinkLabel memory = Links.Create("Analizar memoria", delegate { MemoryScan(); });
             memory.BackColor = Theme.Surface;
-            memory.Location = new Point(150, 201);
+            memory.Location = new Point(20, 222);
             card.Controls.Add(memory);
 
             card.Resize += delegate { _btnQuick.Width = Math.Max(100, card.ClientSize.Width - 40); };
@@ -936,7 +937,7 @@ namespace ClamGuard
             note.Location = new Point(2, 7);
             footer.Controls.Add(note);
 
-            Label version = MakeLabel("Versión " + AppPaths.ProductVersion, 8.25f, FontStyle.Regular, Theme.TextMuted);
+            Label version = MakeLabel(L10n.T("Versión {0}", AppPaths.ProductVersion), 8.25f, FontStyle.Regular, Theme.TextMuted);
             version.BackColor = Theme.Background;
             version.AutoSize = false;
             version.TextAlign = ContentAlignment.MiddleRight;
@@ -986,6 +987,7 @@ namespace ClamGuard
         private void AppendLog(LogLevel level, string message)
         {
             if (message == null) return;
+            message = L10n.Tr(message);
             if (IsDisposed || _logBox == null || _logBox.IsDisposed) return;
 
             Color color;
@@ -1181,9 +1183,10 @@ namespace ClamGuard
             if (!utc.HasValue) return "nunca";
             TimeSpan span = DateTime.UtcNow - utc.Value;
             if (span.TotalSeconds < 60) return "hace un momento";
-            if (span.TotalMinutes < 60) return "hace " + (int)span.TotalMinutes + " min";
-            if (span.TotalHours < 24) return "hace " + (int)span.TotalHours + " h";
-            if (span.TotalDays < 7) return "hace " + (int)span.TotalDays + " días";
+            // Plantillas completas: el orden de las palabras cambia según el idioma.
+            if (span.TotalMinutes < 60) return L10n.T("hace {0} min", (int)span.TotalMinutes);
+            if (span.TotalHours < 24) return L10n.T("hace {0} h", (int)span.TotalHours);
+            if (span.TotalDays < 7) return L10n.T("hace {0} días", (int)span.TotalDays);
             return utc.Value.ToLocalTime().ToString("dd/MM/yyyy");
         }
 
@@ -1192,7 +1195,7 @@ namespace ClamGuard
             string dir = AppPaths.FindClamAvDirectory(_settings.ClamAvDirectory);
             if (dir == null)
             {
-                MessageBox.Show(this,
+                Msg.Show(this,
                     "ClamAV todavía no está instalado.\n\nPulsa «Instalar ClamAV» en el aviso superior para descargarlo e instalarlo automáticamente.",
                     "ClamAV no instalado", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 SetBanner(true, false);
@@ -1200,7 +1203,7 @@ namespace ClamGuard
             }
             if (!ClamAv.HasDatabase(AppPaths.DatabaseDir))
             {
-                DialogResult answer = MessageBox.Show(this,
+                DialogResult answer = Msg.Show(this,
                     "Todavía no hay firmas de virus descargadas.\n\n¿Quieres descargarlas ahora?",
                     "Firmas ausentes", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (answer == DialogResult.Yes) Signatures_Click(null, EventArgs.Empty);
@@ -1264,7 +1267,7 @@ namespace ClamGuard
             List<string> targets = Scanner.ExistingQuickTargets(_settings);
             if (targets.Count == 0)
             {
-                MessageBox.Show(this, "No hay carpetas válidas configuradas para el análisis rápido.",
+                Msg.Show(this, "No hay carpetas válidas configuradas para el análisis rápido.",
                     "Análisis rápido", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -1297,7 +1300,7 @@ namespace ClamGuard
             Activate();
             if (_busy)
             {
-                MessageBox.Show(this, "ClamGuard está ocupado con otra operación. Inténtalo cuando termine.",
+                Msg.Show(this, "ClamGuard está ocupado con otra operación. Inténtalo cuando termine.",
                     "Analizar con ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -1336,14 +1339,14 @@ namespace ClamGuard
             if (result.Failed)
             {
                 EndOperation("El análisis de memoria falló.");
-                MessageBox.Show(this, result.Error, "Análisis de memoria", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, result.Error, "Análisis de memoria", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
             EndOperation(string.Format("Memoria analizada · {0} amenaza(s) · {1:0.0} s",
                 result.Threats.Count, result.Duration.TotalSeconds));
             if (result.Threats.Count > 0)
             {
-                MessageBox.Show(this,
+                Msg.Show(this,
                     "Se encontraron amenazas en programas que están en ejecución. Si no puedes ponerlas en " +
                     "cuarentena porque el archivo está en uso, cierra el programa o reinicia y vuelve a intentarlo.",
                     "Análisis de memoria", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -1360,7 +1363,7 @@ namespace ClamGuard
         private async void ShowSelfTest()
         {
             if (_busy) return;
-            bool eicar = MessageBox.Show(this,
+            bool eicar = Msg.Show(this,
                 "¿Incluir la prueba EICAR? Se envía al motor un archivo de prueba inofensivo para comprobar " +
                 "que detecta amenazas (solo si la protección residente está en marcha).",
                 "Autodiagnóstico", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
@@ -1399,7 +1402,7 @@ namespace ClamGuard
                     string.Equals(state.LastThreatUtc, _lastThreatSeen, StringComparison.Ordinal)) return;
                 _lastThreatSeen = state.LastThreatUtc;
                 if (_tray == null) return;
-                _tray.BalloonTipTitle = "ClamGuard: amenaza detectada";
+                _tray.BalloonTipTitle = L10n.Tr("ClamGuard: amenaza detectada");
                 _tray.BalloonTipText = (state.LastThreatName ?? "Amenaza") + "\n" + (state.LastThreatPath ?? string.Empty);
                 _tray.BalloonTipIcon = ToolTipIcon.Warning;
                 _tray.ShowBalloonTip(8000);
@@ -1455,7 +1458,7 @@ namespace ClamGuard
             if (result.Failed)
             {
                 EndOperation("El análisis falló.");
-                MessageBox.Show(this, result.Error, "Análisis", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, result.Error, "Análisis", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
@@ -1575,7 +1578,7 @@ namespace ClamGuard
             {
                 AppendLog(LogLevel.Error, result.Message);
                 if (showResult)
-                    MessageBox.Show(this, result.Message, "Actualización de firmas",
+                    Msg.Show(this, result.Message, "Actualización de firmas",
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             RefreshStatusAsync();
@@ -1591,7 +1594,7 @@ namespace ClamGuard
             if (state == ResidentState.NotInstalled)
             {
                 if (!EnsureEngine()) return;
-                DialogResult answer = MessageBox.Show(this,
+                DialogResult answer = Msg.Show(this,
                     "Se instalará el servicio «" + AppPaths.ServiceDisplayName + "» y se iniciará automáticamente con Windows.\n\n" +
                     "La protección residente analiza los archivos nuevos o modificados de las carpetas configuradas.",
                     "Instalar protección residente", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
@@ -1627,7 +1630,7 @@ namespace ClamGuard
                 else
                 {
                     AppendLog(LogLevel.Error, "No se pudo activar el residente: " + error);
-                    MessageBox.Show(this, error, "Protección residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    Msg.Show(this, error, "Protección residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 RefreshStatusAsync();
                 return;
@@ -1635,7 +1638,7 @@ namespace ClamGuard
 
             if (state == ResidentState.Running)
             {
-                DialogResult answer = MessageBox.Show(this,
+                DialogResult answer = Msg.Show(this,
                     "Si detienes la protección residente, los archivos nuevos dejarán de analizarse en segundo plano.\n\n¿Detenerla?",
                     "Detener protección", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (answer != DialogResult.Yes) return;
@@ -1659,7 +1662,7 @@ namespace ClamGuard
                 else
                 {
                     AppendLog(LogLevel.Error, error);
-                    MessageBox.Show(this, error, "Protección residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    Msg.Show(this, error, "Protección residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 RefreshStatusAsync();
                 return;
@@ -1691,7 +1694,7 @@ namespace ClamGuard
             else
             {
                 AppendLog(LogLevel.Error, startError);
-                MessageBox.Show(this, startError, "Protección residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, startError, "Protección residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             RefreshStatusAsync();
         }
@@ -1699,7 +1702,7 @@ namespace ClamGuard
         private bool RequireElevation()
         {
             if (Elevation.IsElevated) return true;
-            MessageBox.Show(this,
+            Msg.Show(this,
                 "Esta acción necesita permisos de administrador para instalar ClamAV, " +
                 "actualizar las firmas o controlar el servicio residente.\n\n" +
                 "Cierra ClamGuard y vuelve a abrirlo aceptando el aviso de " +
@@ -1722,7 +1725,7 @@ namespace ClamGuard
 
             if (!RequireElevation()) return;
 
-            DialogResult answer = MessageBox.Show(this,
+            DialogResult answer = Msg.Show(this,
                 "ClamGuard descargará el instalador oficial de ClamAV desde GitHub (unos 220 MB) y lo instalará en modo silencioso.\n\n" +
                 "Después se descargarán las firmas de virus (unos 300 MB adicionales).\n\n¿Continuar?",
                 "Instalar ClamAV", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
@@ -1782,7 +1785,7 @@ namespace ClamGuard
                 RefreshStatusAsync();
                 if (result.SignaturesReady && ResidentService.GetState() == ResidentState.NotInstalled)
                 {
-                    DialogResult activate = MessageBox.Show(this,
+                    DialogResult activate = Msg.Show(this,
                         "ClamAV está listo.\n\n¿Quieres activar ahora la protección residente?",
                         "Protección residente", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                     if (activate == DialogResult.Yes) Resident_Click(null, EventArgs.Empty);
@@ -1791,7 +1794,7 @@ namespace ClamGuard
             else
             {
                 AppendLog(LogLevel.Error, result.Message);
-                MessageBox.Show(this, result.Message, "Instalar ClamAV", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Show(this, result.Message, "Instalar ClamAV", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -1811,7 +1814,6 @@ namespace ClamGuard
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {
                     _settings = AppSettings.Load();
-                    L10n.Load(_settings.Language);
                     AppendLog(LogLevel.Ok, "Configuración guardada. El residente la aplicará automáticamente.");
                     RefreshStatusAsync();
                 }
@@ -1901,7 +1903,7 @@ namespace ClamGuard
             if (info == null)
             {
                 AppendLog(LogLevel.Info, "No hay actualizaciones disponibles.");
-                MessageBox.Show(this, "No hay actualizaciones disponibles o no se pudo consultar GitHub.",
+                Msg.Show(this, "No hay actualizaciones disponibles o no se pudo consultar GitHub.",
                     "Actualizaciones", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -1920,7 +1922,7 @@ namespace ClamGuard
             string notes = string.IsNullOrEmpty(info.Notes) ? string.Empty : info.Notes + "\n\n";
             if (!info.CanVerify)
             {
-                DialogResult open = MessageBox.Show(this,
+                DialogResult open = Msg.Show(this,
                     "Hay una nueva versión disponible: " + info.Version + "\n\n" + notes +
                     "GitHub no publica un hash verificable para el paquete, así que ClamGuard no lo descargará " +
                     "automáticamente. ¿Abrir la página oficial de la versión?",
@@ -1929,7 +1931,7 @@ namespace ClamGuard
                 return;
             }
 
-            DialogResult answer = MessageBox.Show(this,
+            DialogResult answer = Msg.Show(this,
                 "Hay una nueva versión disponible: " + info.Version + "\n\n" + notes +
                 "¿Descargarla ahora? Se comprobará su huella SHA-256 antes de mostrártela.",
                 "Actualización disponible", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
@@ -1943,11 +1945,11 @@ namespace ClamGuard
             if (path == null)
             {
                 AppendLog(LogLevel.Error, error);
-                MessageBox.Show(this, error, "Actualizaciones", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Actualizaciones", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
             AppendLog(LogLevel.Ok, "Actualización verificada: " + path);
-            MessageBox.Show(this,
+            Msg.Show(this,
                 "La actualización se descargó y su SHA-256 coincide con el publicado en GitHub.\n\n" +
                 "Se abrirá la carpeta que la contiene. Cierra ClamGuard (Salir desde la bandeja), " +
                 "descomprime el paquete y sustituye ClamGuard.exe.",
@@ -1960,7 +1962,7 @@ namespace ClamGuard
             string dir = AppPaths.FindClamAvDirectory(_settings.ClamAvDirectory);
             if (dir == null)
             {
-                MessageBox.Show(this, "ClamAV no está instalado.", "Firmas de virus",
+                Msg.Show(this, "ClamAV no está instalado.", "Firmas de virus",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -1977,7 +1979,7 @@ namespace ClamGuard
                 "Carpeta de ClamAV: " + dir + Environment.NewLine +
                 "Base de datos: " + AppPaths.DatabaseDir;
 
-            MessageBox.Show(this, text, "Detalles de las firmas", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            Msg.Show(this, text, "Detalles de las firmas", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private void ShowAbout()
@@ -2076,7 +2078,7 @@ namespace ClamGuard
 
             if (_busy)
             {
-                DialogResult answer = MessageBox.Show(this,
+                DialogResult answer = Msg.Show(this,
                     "Hay una tarea en curso. Si sales ahora, la tarea se cancelará.\n\n¿Salir de todos modos?",
                     "Salir de ClamGuard", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (answer != DialogResult.Yes)

@@ -288,6 +288,40 @@ Check 'La busqueda encuentra el archivo por su SHA-256' (@($found | Where-Object
 [ClamGuard.IocStore]::InvalidateCache()
 Check 'Un archivo de IOCs malformado no rompe la carga' ([ClamGuard.IocStore]::LoadAll().Count -eq 2)
 
+# --- Traduccion --------------------------------------------------------------------
+Section 'Traduccion al ingles'
+[ClamGuard.L10n]::Load('es-ES')
+$sample = 'Detener el an' + [char]0x00E1 + 'lisis'
+Check 'En espanol los textos no cambian' ([ClamGuard.L10n]::Tr($sample) -eq $sample)
+Check 'En espanol las claves de menu funcionan' ([ClamGuard.L10n]::T('menu.about') -eq 'Acerca de')
+
+[ClamGuard.L10n]::Load('en')
+Check 'Idioma ingles cargado' ([ClamGuard.L10n]::Language -eq 'en')
+Check 'Clave de menu traducida' ([ClamGuard.L10n]::T('menu.about') -eq 'About')
+$enPath = Join-Path $root 'lang\en.json'
+$enJson = [IO.File]::ReadAllText($enPath, [Text.Encoding]::UTF8)
+Add-Type -AssemblyName System.Web.Extensions
+$serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+$serializer.MaxJsonLength = 16MB
+$dict = $serializer.Deserialize($enJson, [System.Collections.Generic.Dictionary[string,string]])
+Check 'lang\en.json es JSON valido y tiene entradas' ($dict.Count -gt 700) ("entradas: " + $dict.Count)
+$wrong = @()
+$badPlaceholders = @()
+foreach ($pair in $dict.GetEnumerator()) {
+    if ([ClamGuard.L10n]::Tr($pair.Key) -cne $pair.Value) { $wrong += $pair.Key }
+    $a = @([regex]::Matches($pair.Key, '\{\d+[^}]*\}') | ForEach-Object { $_.Value } | Sort-Object)
+    $b = @([regex]::Matches($pair.Value, '\{\d+[^}]*\}') | ForEach-Object { $_.Value } | Sort-Object)
+    if (($a -join '|') -ne ($b -join '|')) { $badPlaceholders += $pair.Key }
+}
+Check 'Todas las entradas se traducen exactamente' ($wrong.Count -eq 0) ("fallan: " + ($wrong | Select-Object -First 3) -join ' / ')
+Check 'Los marcadores {0} se conservan en todas las traducciones' ($badPlaceholders.Count -eq 0) (($badPlaceholders | Select-Object -First 3) -join ' / ')
+$prefix = $dict['No se pudo eliminar ']
+Check 'Frase compuesta: se traduce la parte conocida' ([ClamGuard.L10n]::Tr('No se pudo eliminar C:\x\malo.exe') -eq ($prefix + 'C:\x\malo.exe'))
+Check 'No se traducen trozos dentro de una palabra' ([ClamGuard.L10n]::Tr('Detenerlo') -eq 'Detenerlo')
+Check 'Las rutas y datos no se alteran' ([ClamGuard.L10n]::Tr('C:\Users\ana\Cuarentena\x.exe') -eq 'C:\Users\ana\Cuarentena\x.exe')
+Check 'Plantilla con orden distinto en ingles' ([ClamGuard.L10n]::T('hace {0} min', 5) -eq '5 min ago')
+[ClamGuard.L10n]::Load('es-ES')
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }
