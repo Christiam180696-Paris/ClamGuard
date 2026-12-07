@@ -595,6 +595,12 @@ try {
     $cts.Cancel()
 }
 
+Section 'Anti-ransomware: interfaz'
+# (ASCII: el script se lee sin BOM; la o con tilde se compone aparte)
+[ClamGuard.L10n]::Load('en')
+Check 'Casilla anti-ransomware traducida' ([ClamGuard.L10n]::Tr(('Protecci' + [char]0xF3 + 'n anti-ransomware (archivos trampa): corta el programa que intente cifrarlos.')) -eq 'Anti-ransomware protection (decoy files): stops the program that tries to encrypt them.')
+[ClamGuard.L10n]::Load('es-ES')
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

@@ -418,6 +418,44 @@ exclusiones que ClamGuard añadió.
 El servicio residente arranca automáticamente con Windows cuando está instalado,
 así que la protección se mantiene tras reiniciar el equipo.
 
+## Protección anti-ransomware
+
+El servicio residente coloca **archivos trampa** ocultos en cada carpeta vigilada
+(excepto la carpeta temporal): `!!!ClamGuard-no-tocar-<NOMBRE-EQUIPO>.docx` y
+`~~~ClamGuard-no-tocar-<NOMBRE-EQUIPO>.xlsx`. Llevan el nombre del equipo para
+que se distingan de cualquier otro archivo. Un ransomware que recorre las
+carpetas cifrando todo lo que encuentra los toca casi seguro, y eso lo delata.
+Funciona con vigilantes de carpetas propios, así que sigue activo aunque el motor
+(clamd) esté caído.
+
+Qué ocurre cuando una trampa se modifica o se renombra (o se borra en medio de
+mucha otra actividad en disco):
+
+- ClamGuard busca el programa responsable (primero con el Administrador de
+  reinicio de Windows y, si no basta, el proceso que más escribe en disco).
+- Si el programa **no es de confianza** lo corta y manda su ejecutable a
+  cuarentena. No es de confianza si no está en `C:\Windows` (salvo subcarpetas
+  donde un usuario puede escribir, como `Windows\Temp`), ni en Program Files, no
+  tiene firma digital válida, no es ClamGuard, ClamAV, el Explorador ni OneDrive y
+  no está en la lista de archivos marcados como seguros.
+- Si el responsable es de confianza, solo se muestra un **aviso**.
+- Aviso adicional por ráfaga: 20 archivos que cambian de extensión en 10 segundos
+  dentro de una misma carpeta.
+- Si una trampa se borra sin más actividad alrededor, se vuelve a crear en
+  silencio.
+
+Las detecciones aparecen con los nombres `Heuristics.ClamGuard.Ransomware.Canary`,
+`.Suspected` y `.Burst`. El desinstalador elimina las trampas.
+
+Lo que **no** hace: no impide que se cifren los primeros archivos antes de que se
+toque una trampa, y no restaura nada de lo cifrado. Como recuperación, usa el
+historial de versiones de OneDrive o copias de seguridad que estén fuera del
+equipo.
+
+Se desactiva en **Configuración → Protección avanzada** (casilla «Protección
+anti-ransomware»). Al desactivarla se borran las trampas y el vigilante se
+detiene.
+
 ## Solución de problemas
 
 - Revisa `%ProgramData%\ClamGuard\logs\clamguard.log` y `resident.log`.
