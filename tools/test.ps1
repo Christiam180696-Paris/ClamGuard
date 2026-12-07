@@ -436,6 +436,36 @@ $loaded = [ClamGuard.AppSettings]::Load()
 Check 'Una configuracion antigua sin el campo queda activada' ($loaded.AntiRansomwareEnabled -eq $true)
 Remove-Item $path
 
+Section 'Anti-ransomware: trampas'
+$tag = [ClamGuard.CanaryStore]::MachineTag()
+Check 'Etiqueta de equipo saneada' ($tag -match '^[A-Za-z0-9-]+$')
+$names = [ClamGuard.CanaryStore]::CanaryNames('PC-1')
+Check 'Nombres de trampa' ($names[0] -eq '!!!ClamGuard-no-tocar-PC-1.docx' -and $names[1] -eq '~~~ClamGuard-no-tocar-PC-1.xlsx')
+Check 'Patron de trampa de cualquier equipo' ([ClamGuard.CanaryStore]::IsCanaryName('~~~ClamGuard-no-tocar-OTRO.xlsx'))
+Check 'Un archivo normal no es trampa' (-not [ClamGuard.CanaryStore]::IsCanaryName('informe.docx'))
+$roots = New-Object 'System.Collections.Generic.List[string]'
+$r1 = Join-Path $work 'canary\Docs'; $r2 = Join-Path $work 'canary\AppData\Local\Temp'
+New-Item -ItemType Directory $r1, $r2 -Force | Out-Null
+$roots.Add($r1); $roots.Add($r2); $roots.Add((Join-Path $work 'canary\NoExiste'))
+$cr = [ClamGuard.CanaryStore]::CanaryRoots($roots)
+Check 'Temp no lleva trampas' (-not ($cr -contains $r2) -and ($cr -contains $r1))
+$store = New-Object ClamGuard.CanaryStore((Join-Path $work 'canaries.txt'), 'PC-1')
+$made = $store.Ensure($cr)
+Check 'Se crean 2 trampas y la raiz inexistente no rompe' ($made.Count -eq 2)
+$c0 = Join-Path $r1 $names[0]
+Check 'Trampa oculta y no de sistema' (((Get-Item $c0 -Force).Attributes -band [IO.FileAttributes]::Hidden) -and -not ((Get-Item $c0 -Force).Attributes -band [IO.FileAttributes]::System))
+Check 'Trampa intacta' ($store.Check($c0) -eq [ClamGuard.CanaryState]::Intact)
+$fs = New-Object IO.FileStream($c0, [IO.FileMode]::Open, [IO.FileAccess]::Write); $fs.Write([byte[]](1..200), 0, 200); $fs.SetLength(200); $fs.Close()
+Check 'Trampa modificada' ($store.Check($c0) -eq [ClamGuard.CanaryState]::Modified)
+Remove-Item $c0 -Force
+Check 'Trampa ausente' ($store.Check($c0) -eq [ClamGuard.CanaryState]::Missing)
+$store.Recreate($c0)
+Check 'Trampa recreada intacta' ($store.Check($c0) -eq [ClamGuard.CanaryState]::Intact)
+$foreign = Join-Path $r1 '!!!ClamGuard-no-tocar-OTRO.docx'; Set-Content $foreign 'x'
+Check 'Trampa de otro equipo detectada como ajena' ($store.IsForeignCanary($foreign) -and -not $store.IsOwnCanary($foreign))
+$store.RemoveAll()
+Check 'RemoveAll borra las trampas propias' (-not (Test-Path $c0) -and (Test-Path $foreign))
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

@@ -265,6 +265,7 @@ namespace ClamGuard
         private static bool IsIgnoredPath(string path)
         {
             if (AppPaths.IsUnder(path, AppPaths.DataDir)) return true;
+            if (CanaryStore.IsCanaryName(Path.GetFileName(path))) return true;
             if (path.IndexOf(@"\System Volume Information", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             if (path.IndexOf(@"\$Recycle.Bin", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             return false;
