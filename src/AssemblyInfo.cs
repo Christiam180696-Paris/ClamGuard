@@ -12,5 +12,6 @@ using System.Runtime.InteropServices;
 [assembly: ComVisible(false)]
 // Las DLL nativas (P/Invoke) solo se buscan en System32.
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+// La versión sale de AppPaths.ProductVersion: así no hay que cambiarla en varios sitios.
+[assembly: AssemblyVersion(ClamGuard.AppPaths.ProductVersion + ".0")]
+[assembly: AssemblyFileVersion(ClamGuard.AppPaths.ProductVersion + ".0")]

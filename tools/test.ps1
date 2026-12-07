@@ -323,6 +323,109 @@ Check 'Las rutas y datos no se alteran' ([ClamGuard.L10n]::Tr('C:\Users\ana\Cuar
 Check 'Plantilla con orden distinto en ingles' ([ClamGuard.L10n]::T('hace {0} min', 5) -eq '5 min ago')
 [ClamGuard.L10n]::Load('es-ES')
 
+# --- Valores por defecto y politica ante amenazas ---------------------------------
+Section 'Valores por defecto y politica ante amenazas'
+$def = New-Object ClamGuard.AppSettings
+Check 'Proteccion en tiempo real activada por defecto' $def.OnAccessEnabled
+Check 'Analisis de USB activado por defecto' $def.ScanRemovableDrives
+Check 'Motor con pocos privilegios por defecto' $def.ClamdLowPrivilege
+Check 'Vigilar todos los usuarios por defecto' $def.MonitorAllProfiles
+Check 'Dos hilos de analisis por defecto' ($def.ScanThreads -eq 2)
+Check 'Deteccion heuristica reconocida' ([ClamGuard.ThreatActions]::IsHeuristic('Heuristics.Encrypted.PDF'))
+Check 'Deteccion PUA reconocida' ([ClamGuard.ThreatActions]::IsHeuristic('PUA.Win.Tool.Agent'))
+Check 'Firma normal no es heuristica' (-not [ClamGuard.ThreatActions]::IsHeuristic('Win.Trojan.Agent-123'))
+Check 'Limite superado reconocido' ([ClamGuard.FileMonitor]::IsLimitsExceeded('Heuristics.Limits.Exceeded.MaxFileSize'))
+$profiles = [ClamGuard.AppPaths]::UserProfileDirectories()
+Check 'Se encuentran los perfiles de usuario del equipo' ($profiles.Count -ge 1) ("perfiles: " + $profiles.Count)
+$def.MonitorPaths = New-Object 'System.Collections.Generic.List[string]'
+$eff = [ClamGuard.AppPaths]::EffectiveMonitorPaths($def)
+Check 'Con todos los usuarios se vigilan sus carpetas' (@($eff | Where-Object { $_ -like '*\Desktop' -or $_ -like '*\Downloads' }).Count -ge 1) ($eff -join ' | ')
+
+# --- Resultados del analizador -----------------------------------------------------------
+Section 'Resultados del analizador'
+$scannerType = $asm.GetType('ClamGuard.Scanner')
+$stateType = $scannerType.GetNestedType('ScanState', [Reflection.BindingFlags]'NonPublic')
+$sr = New-Object ClamGuard.ScanResult
+$state = $stateType.GetConstructors()[0].Invoke([object[]]@($sr.psobject.BaseObject, $null, $null, 'clamd', [long]10))
+$stateType.GetMethod('HandleLine').Invoke($state, [object[]]@('C:\dir con: dos puntos\malo.exe: Win.Test.EICAR_HDB-1 FOUND', $false)) | Out-Null
+$stateType.GetMethod('HandleLine').Invoke($state, [object[]]@('C:\limpio.txt: OK', $false)) | Out-Null
+Check 'Se interpreta la linea FOUND (ruta con dos puntos)' ($sr.Threats.Count -eq 1 -and $sr.Threats[0].Path -eq 'C:\dir con: dos puntos\malo.exe') ($sr.Threats[0].Path)
+Check 'Se interpreta el nombre de la firma' ($sr.Threats[0].Signature -eq 'Win.Test.EICAR_HDB-1') ($sr.Threats[0].Signature)
+
+$allowFile = Join-Path $work 'permitido.bin'
+Set-Content $allowFile 'falso positivo'
+$allowHash = (Get-FileHash $allowFile -Algorithm SHA256).Hash.ToLowerInvariant()
+$h0 = ''
+Check 'Un archivo no permitido no se ignora' (-not [ClamGuard.AllowList]::IsAllowed($allowFile, [ref]$h0))
+[ClamGuard.AllowList]::Add($allowHash, 'prueba')
+Check 'Un archivo marcado como seguro se reconoce' ([ClamGuard.AllowList]::IsAllowed($allowFile, [ref]$h0))
+$fr = New-Object ClamGuard.ScanResult
+foreach ($pair in @(@($allowFile, 'Win.Test.A'), @('C:\x\grande.zip', 'Heuristics.Limits.Exceeded.MaxScanSize'), @('C:\x\malo.exe', 'Win.Test.B'))) {
+    $t = New-Object ClamGuard.ScanThreat; $t.Path = $pair[0]; $t.Signature = $pair[1]; $fr.Threats.Add($t)
+}
+[ClamGuard.Scanner]::FilterThreats($fr, $null)
+Check 'Se descartan los permitidos y los limites superados' ($fr.Threats.Count -eq 1 -and $fr.Threats[0].Path -eq 'C:\x\malo.exe')
+[ClamGuard.AllowList]::Remove($allowHash)
+Check 'Quitar de la lista de seguros funciona' (-not [ClamGuard.AllowList]::IsAllowed($allowFile, [ref]$h0))
+
+# --- Candados, auditoria y canal ---------------------------------------------------------
+Section 'Candados, auditoria y argumentos'
+$lockA = [ClamGuard.DataLock]::Acquire('prueba', [TimeSpan]::FromSeconds(1))
+$lockB = [ClamGuard.DataLock]::Acquire('prueba', [TimeSpan]::FromMilliseconds(300))
+Check 'El candado en archivo es exclusivo' ($lockA -ne $null -and $lockB -eq $null)
+$lockA.Dispose()
+$lockC = [ClamGuard.DataLock]::Acquire('prueba', [TimeSpan]::FromSeconds(1))
+Check 'El candado se libera al cerrarlo' ($lockC -ne $null)
+$lockC.Dispose()
+$evt = "2026-12-07T10:00:00.0000000Z`tana`tEQUIPO`tC:\datos\informe.docx`t0x10000`tC:\Windows\explorer.exe"
+$readable = [ClamGuard.Audit]::ToReadable($evt)
+Check 'Evento de auditoria legible (usuario, accion y objeto)' ($readable -like '*EQUIPO\ana elimin* C:\datos\informe.docx (proceso: C:\Windows\explorer.exe)') $readable
+Check 'Mascara de escritura reconocida' ([ClamGuard.Audit]::DescribeMask([ClamGuard.Audit]::ParseMask('0x2')) -like 'cre*')
+Check 'Mascara de lectura reconocida' ([ClamGuard.Audit]::DescribeMask(1) -like '*lectura*')
+$programType = $asm.GetType('ClamGuard.Program')
+$normalize = $programType.GetMethod('NormalizeScanArgument', [Reflection.BindingFlags]'NonPublic,Static')
+Check 'Analizar una unidad completa desde el Explorador' ($normalize.Invoke($null, [object[]]@('C:"')) -eq 'C:\')
+Check 'Una ruta normal no cambia' ($normalize.Invoke($null, [object[]]@('C:\x\y.exe')) -eq 'C:\x\y.exe')
+Check 'Sin instalar, no hay ejecutable preferido para registrar' ([ClamGuard.Deployment]::PreferredExe -eq $null -or (Test-Path ([ClamGuard.Deployment]::InstalledExe)))
+
+# --- Firma digital ----------------------------------------------------------------------
+Section 'Firma digital (Authenticode)'
+$signed = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+if (Test-Path $signed) {
+    $m = ''
+    Check 'Un archivo firmado por el editor esperado se acepta' ([ClamGuard.Authenticode]::CheckOptionalPublisher($signed, 'Microsoft', [ref]$m)) $m
+    Check 'Un archivo firmado por otro editor se rechaza' (-not [ClamGuard.Authenticode]::CheckOptionalPublisher($signed, 'Cisco', [ref]$m)) $m
+}
+$m = ''
+Check 'Un archivo sin firma se acepta (vale el SHA-256)' ([ClamGuard.Authenticode]::CheckOptionalPublisher($Exe, 'Cisco', [ref]$m)) $m
+
+# --- Cuarentena v2 y restauracion bloqueada ---------------------------------------------
+Section 'Cuarentena v2'
+$qdir = Join-Path $work 'qv2'
+New-Item -ItemType Directory $qdir | Out-Null
+$qfile = Join-Path $qdir 'repetido.exe'
+Set-Content $qfile 'contenido repetido'
+$q1 = [ClamGuard.QuarantineStore]::QuarantineFile($qfile, 'Test.Dup')
+$payload = Join-Path $env:CLAMGUARD_DATA ('quarantine\' + $q1.Entry.Id + '.qtn')
+$magic = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($payload), 0, 4)
+Check 'Formato de cuarentena v2' ($magic -eq 'CGQ2') $magic
+Set-Content $qfile 'contenido repetido'
+$q2 = [ClamGuard.QuarantineStore]::QuarantineFile($qfile, 'Test.Dup')
+Check 'El mismo archivo no se duplica en la cuarentena' ($q2.Entry.Id -eq $q1.Entry.Id)
+$rerr = ''
+Check 'Restaurar con la cadena de carpetas bloqueada' ([ClamGuard.QuarantineStore]::Restore($q1.Entry, $false, [ref]$rerr)) $rerr
+$chainErr = ''
+$chain = [ClamGuard.SecureFs]::LockDirectoryChain($qdir, [ref]$chainErr)
+Check 'Se bloquea la cadena de una carpeta normal' ($null -ne $chain) $chainErr
+[ClamGuard.SecureFs]::ReleaseAll($chain)
+$chain2 = [ClamGuard.SecureFs]::LockDirectoryChain($link, [ref]$chainErr)
+Check 'No se bloquea (ni se usa) una cadena con una union' ($null -eq $chain2)
+$st2 = New-Object ClamGuard.AppState
+$st2.EngineStatus = 'puerto-ocupado'; $st2.EngineDetail = 'PID 1'
+Check 'Estado del motor descrito para la interfaz' ([ClamGuard.EngineHealth]::Describe($st2) -like '*puerto*')
+$st2.EngineStatus = 'ok'
+Check 'Motor correcto sin aviso' ([ClamGuard.EngineHealth]::Describe($st2) -eq $null)
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

@@ -81,13 +81,24 @@ if (-not $Test) {
     if (-not (Test-Path $langDest)) { New-Item -ItemType Directory -Path $langDest | Out-Null }
     Copy-Item (Join-Path $root 'lang\*.json') $langDest -Force -ErrorAction SilentlyContinue
     Copy-Item (Join-Path $root 'README.md') $dist -Force -ErrorAction SilentlyContinue
-    $zip = Join-Path $dist 'ClamGuard-1.2.0-win.zip'
+    # La version se lee de AppPaths.ProductVersion (unico sitio donde se define).
+    $versionMatch = Select-String -Path (Join-Path $root 'src\AppPaths.cs') -Pattern 'ProductVersion = "([^"]+)"'
+    if (-not $versionMatch) { throw "No se encontro ProductVersion en src\AppPaths.cs." }
+    $version = $versionMatch.Matches[0].Groups[1].Value
+    $zip = Join-Path $dist ("ClamGuard-" + $version + "-win.zip")
     if (Test-Path $zip) { Remove-Item $zip -Force }
     $items = @($out)
     $readme = Join-Path $dist 'README.md'
     if (Test-Path $readme) { $items += $readme }
     Compress-Archive -Path $items -DestinationPath $zip -CompressionLevel Optimal
     Write-Host "Paquete creado: $zip"
+
+    # Huellas SHA-256 para publicarlas junto a la version.
+    $sums = foreach ($f in @($out, $zip)) {
+        (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + (Split-Path $f -Leaf)
+    }
+    Set-Content -Path (Join-Path $dist 'SHA256SUMS.txt') -Value $sums -Encoding ASCII
+    Write-Host "Huellas SHA-256: $(Join-Path $dist 'SHA256SUMS.txt')"
 }
 
 $size = [Math]::Round((Get-Item $out).Length / 1KB, 1)

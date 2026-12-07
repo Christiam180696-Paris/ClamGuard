@@ -3,6 +3,7 @@ name: Compilar y probar
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -13,7 +14,9 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      # Las acciones se fijan por su commit exacto (no por etiqueta), para que
+      # un cambio en la etiqueta no pueda alterar la compilación.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Compilación de prueba (sin manifiesto UAC)
         shell: powershell
@@ -28,10 +31,36 @@ jobs:
         run: .\build.ps1
 
       - name: Publicar el paquete como artefacto
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ClamGuard
           path: |
             dist/ClamGuard.exe
             dist/ClamGuard-*-win.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error
+
+  release:
+    # Al publicar una etiqueta v1.2.3 se crea la versión en GitHub con el
+    # paquete compilado aquí y sus huellas SHA-256. ClamGuard comprueba esas
+    # huellas (campo «digest» de GitHub) antes de ofrecer la actualización.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compilación final
+        shell: powershell
+        run: .\build.ps1
+
+      - name: Crear la versión en GitHub
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $zip = Get-ChildItem dist\ClamGuard-*-win.zip | Select-Object -First 1
+          gh release create $env:TAG $zip.FullName dist\SHA256SUMS.txt --title "ClamGuard $env:TAG" --generate-notes --verify-tag

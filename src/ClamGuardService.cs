@@ -1,0 +1,264 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.ServiceProcess;
+using System.Text;
+using System.Threading;
+
+namespace ClamGuard
+{
+    /// <summary>
+    /// Servicio residente de ClamGuard. Mantiene clamd en ejecución, vigila las
+    /// carpetas configuradas, analiza archivos nuevos o modificados, revisa
+    /// unidades extraíbles y actualiza las firmas periódicamente.
+    /// </summary>
+    public sealed class ClamGuardService : ServiceBase
+    {
+        private CancellationTokenSource _stop;
+        private AppSettings _settings;
+        private ClamdHost _clamd;
+        private FileMonitor _monitor;
+        private RemovableDriveWatcher _usb;
+        private UpdaterLoop _updater;
+        private ScheduledScanLoop _scheduled;
+        private Thread _supervisor;
+        private readonly object _settingsSync = new object();
+        private DateTime _settingsWriteUtc = DateTime.MinValue;
+
+        public ClamGuardService()
+        {
+            ServiceName = AppPaths.ServiceName;
+            CanStop = true;
+            CanShutdown = true;
+            CanHandlePowerEvent = true;
+            AutoLog = false;
+        }
+
+        public AppSettings CurrentSettings
+        {
+            get { lock (_settingsSync) { return _settings; } }
+        }
+
+        protected override void OnStart(string[] args)
+        {
+            AppLog.Init("resident");
+            AppLog.Info("Servicio residente iniciando (versión " + AppPaths.ProductVersion + ").");
+
+            _stop = new CancellationTokenSource();
+            _settings = AppSettings.Load();
+            try
+            {
+                AppPaths.EnsureLayout();
+                ClamAv.WriteConfigs(_settings);
+                if (File.Exists(AppPaths.SettingsFile))
+                    _settingsWriteUtc = File.GetLastWriteTimeUtc(AppPaths.SettingsFile);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Preparación inicial: " + ex.Message);
+            }
+
+            _clamd = new ClamdHost(delegate { return CurrentSettings; }, _stop.Token);
+            _monitor = new FileMonitor(delegate { return CurrentSettings; }, _clamd, _stop.Token);
+            _usb = new RemovableDriveWatcher(delegate { return CurrentSettings; }, _stop.Token);
+            _updater = new UpdaterLoop(delegate { return CurrentSettings; }, _stop.Token);
+            _scheduled = new ScheduledScanLoop(delegate { return CurrentSettings; }, _stop.Token);
+
+            // La preparación de Windows Defender (PowerShell, varios segundos) se
+            // hace en el hilo supervisor: en OnStart podía superar el tiempo que
+            // Windows concede al servicio para arrancar (error 1053).
+            _supervisor = new Thread(Supervise);
+            _supervisor.IsBackground = true;
+            _supervisor.Name = "ClamGuard supervisor";
+            _supervisor.Start();
+
+            _updater.Start();
+            _usb.Start();
+            _scheduled.Start();
+
+            AppLog.Ok("Servicio residente en marcha.");
+        }
+
+        private void Supervise()
+        {
+            CancellationToken token = _stop.Token;
+            bool started = false;
+            int defenderTicks = 0;
+            int quarantineTicks = 0;
+
+            // Convivencia con Windows Defender: exclusiones y, si se eligió,
+            // pausa de la protección en tiempo real mientras el residente esté activo.
+            try
+            {
+                Defender.Prepare(CurrentSettings, null);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Preparación de Windows Defender: " + ex.Message);
+            }
+            try
+            {
+                QuarantineStore.EnforceLimits(CurrentSettings);
+            }
+            catch
+            {
+            }
+
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    // Límites de la cuarentena (caducidad y espacio) cada ~6 horas.
+                    if (++quarantineTicks >= 1080)
+                    {
+                        quarantineTicks = 0;
+                        QuarantineStore.EnforceLimits(CurrentSettings);
+                    }
+
+                    bool running = _clamd.EnsureRunning();
+                    if (running && !started)
+                    {
+                        started = true;
+                        if (CurrentSettings.OnAccessEnabled)
+                            _monitor.Start();
+                        else
+                            AppLog.Info("La protección al acceder está desactivada en la configuración.");
+                    }
+                    else if (!running && started)
+                    {
+                        started = false;
+                        AppLog.Warn("clamd no está disponible; se reintentará automáticamente.");
+                    }
+
+                    ReloadSettingsIfChanged();
+
+                    // Cada ~10 minutos se comprueba que Defender siga en pausa.
+                    defenderTicks++;
+                    if (defenderTicks >= 30)
+                    {
+                        defenderTicks = 0;
+                        try
+                        {
+                            Defender.Enforce(CurrentSettings, null);
+                        }
+                        catch (Exception ex)
+                        {
+                            AppLog.Warn("Comprobación de Windows Defender: " + ex.Message);
+                        }
+                    }
+
+                    AppSettings settings = CurrentSettings;
+                    if (settings.OnAccessEnabled)
+                    {
+                        if (!_monitor.IsRunning && running) _monitor.Start();
+                        _monitor.UpdatePaths(AppPaths.EffectiveMonitorPaths(settings));
+                    }
+                    else if (_monitor.IsRunning)
+                    {
+                        _monitor.Stop();
+                        AppLog.Info("Protección al acceder detenida por configuración.");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error("Supervisor: " + ex.Message);
+                }
+
+                if (token.WaitHandle.WaitOne(TimeSpan.FromSeconds(20))) break;
+            }
+
+            AppLog.Info("Supervisor detenido.");
+        }
+
+        private void ReloadSettingsIfChanged()
+        {
+            try
+            {
+                if (!File.Exists(AppPaths.SettingsFile)) return;
+                DateTime write = File.GetLastWriteTimeUtc(AppPaths.SettingsFile);
+                if (write == _settingsWriteUtc) return;
+
+                AppSettings fresh = AppSettings.Load();
+                AppSettings previous = _settings;
+                bool portChanged = previous == null || fresh.ClamdPort != previous.ClamdPort;
+                bool defenderChanged = previous == null || fresh.PauseDefender != previous.PauseDefender;
+                lock (_settingsSync) { _settings = fresh; }
+                _settingsWriteUtc = write;
+                ClamAv.WriteConfigs(fresh);
+
+                if (portChanged && _clamd != null)
+                {
+                    AppLog.Info("El puerto de clamd cambió; se reinicia el motor.");
+                    _clamd.Restart();
+                }
+                if (defenderChanged && _stop != null && !_stop.IsCancellationRequested)
+                {
+                    AppLog.Info("La configuración de Windows Defender cambió; se aplica.");
+                    Defender.Prepare(fresh, null);
+                }
+                AppLog.Info("Configuración recargada.");
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("No se pudo recargar la configuración: " + ex.Message);
+            }
+        }
+
+        protected override void OnStop()
+        {
+            AppLog.Info("Servicio residente deteniéndose...");
+            try
+            {
+                if (_stop != null) _stop.Cancel();
+                if (_monitor != null) _monitor.Stop();
+                if (_usb != null) _usb.Stop();
+                if (_updater != null) _updater.Stop();
+                if (_scheduled != null) _scheduled.Stop();
+                if (_clamd != null) _clamd.Stop();
+                if (_supervisor != null) _supervisor.Join(TimeSpan.FromSeconds(15));
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Al detener: " + ex.Message);
+            }
+            finally
+            {
+                // Al dejar de estar residente se reactiva Windows Defender.
+                try
+                {
+                    Defender.Restore(null);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("Restauración de Windows Defender: " + ex.Message);
+                }
+                try { if (_stop != null) _stop.Dispose(); } catch { }
+                _stop = null;
+            }
+            AppLog.Ok("Servicio residente detenido.");
+        }
+
+        protected override void OnShutdown()
+        {
+            OnStop();
+            base.OnShutdown();
+        }
+
+        protected override bool OnPowerEvent(PowerBroadcastStatus powerStatus)
+        {
+            if (powerStatus == PowerBroadcastStatus.ResumeSuspend)
+            {
+                AppLog.Info("Equipo reanudado; comprobando el motor residente.");
+                try
+                {
+                    if (_clamd != null) _clamd.EnsureRunning();
+                }
+                catch
+                {
+                }
+            }
+            return base.OnPowerEvent(powerStatus);
+        }
+    }
+}

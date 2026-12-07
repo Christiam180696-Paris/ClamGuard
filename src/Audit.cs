@@ -237,10 +237,10 @@ namespace ClamGuard
             string process = f[5];
             string action = DescribeMask(ParseMask(f[4]));
 
-            StringBuilder sb = new StringBuilder();
-            sb.Append(time).Append(" - ").Append("El usuario ").Append(user).Append(' ').Append(action).Append(' ').Append(obj);
-            if (!string.IsNullOrEmpty(process)) sb.Append(" (proceso: ").Append(process).Append(")");
-            return sb.ToString();
+            // Plantillas completas para que la frase se pueda traducir entera.
+            string text = L10n.T("{0} - El usuario {1} {2} {3}", time, user, L10n.T(action), obj);
+            if (!string.IsNullOrEmpty(process)) text += L10n.T(" (proceso: {0})", process);
+            return text;
         }
 
         public static uint ParseMask(string value)

@@ -57,8 +57,12 @@ Mientras el residente está activo, ClamGuard muestra un icono en el **área de
 notificación** (bandeja del sistema) con un punto verde. El menú del icono
 permite abrir la ventana, iniciar un análisis rápido, activar o detener el
 residente y salir. Si cierras la ventana con la protección residente activa,
-ClamGuard se oculta en la bandeja y sigue protegiendo el equipo; para salir de
-verdad usa **Salir de ClamGuard** en ese menú.
+ClamGuard se oculta en la bandeja. **Salir de ClamGuard** cierra la interfaz pero
+mantiene la protección (el residente es un servicio de Windows); también puedes
+elegir detenerla al salir. El punto verde solo aparece si la protección funciona
+de verdad: análisis en tiempo real activado y motor respondiendo. La ventana no
+impide apagar ni cerrar sesión. Puedes hacer que el icono aparezca al iniciar
+sesión en Configuración → Protección avanzada.
 
 Si se detecta una amenaza, ClamGuard muestra un diálogo para poner el archivo en
 cuarentena o eliminarlo. La cuarentena guarda una copia cifrada y permite
@@ -102,70 +106,81 @@ su estado habitual.
 
 ## Datos y configuración
 
-De forma predeterminada, ClamGuard guarda todo en `%ProgramData%\ClamGuard`:
+De forma predeterminada, ClamGuard guarda todo en `%ProgramData%\ClamGuard`. Solo
+SYSTEM y Administradores tienen acceso a esta carpeta.
 
 | Ruta | Contenido |
 | --- | --- |
 | `settings.json` | Configuración de la interfaz y del residente. |
-| `state.json` | Último análisis, última actualización y última amenaza. |
+| `state.json` | Último análisis, última actualización, última amenaza y estado del motor. |
 | `defender-state.json` | Marca temporal de pausa de Windows Defender (se elimina al restaurarlo). |
+| `allowlist.txt` | Archivos marcados como seguros (SHA-256). |
+| `firewall-state.txt` | Reglas activas guardadas al usar «Bloquear todo». |
 | `logs\clamguard.log` | Registro de la interfaz. |
 | `logs\resident.log` | Registro del servicio residente. |
-| `logs\clamd.log` | Registro del motor `clamd`. |
 | `logs\msi-install.log` | Registro de la instalación del MSI de ClamAV. |
-| `db\` | Base de firmas de ClamAV. |
+| `engine\clamd.log` | Registro del motor `clamd`. |
+| `engine\tmp\` | Archivos temporales del motor. |
+| `db\` | Base de firmas de ClamAV y firmas o reglas YARA importadas. |
 | `quarantine\` | Archivos cifrados en cuarentena y sus metadatos. |
-| `downloads\` | Instalador MSI descargado. |
-| `temp\` | Archivos temporales del motor. |
+| `history\threats.csv` | Historial de amenazas. |
+| `iocs\` | Indicadores de compromiso descargados. |
+| `downloads\` | Instalador MSI y actualizaciones descargadas. |
+| `temp\` | Listas de archivos de los análisis. |
+| `locks\` | Candados entre la interfaz y el servicio. |
 
-Para pruebas o uso portable se puede cambiar la carpeta de datos con la variable
-de entorno `CLAMGUARD_DATA`, por ejemplo:
+El programa se instala en `Archivos de programa\ClamGuard` en el primer arranque.
+
+Para pruebas se puede cambiar la carpeta de datos con la variable de entorno
+`CLAMGUARD_DATA`, **solo con la compilación de prueba** (`ClamGuard.Test.exe`) o
+sin privilegios. La versión normal la ignora: cualquier programa del usuario puede
+definir variables de entorno y así desviar ClamGuard a una carpeta suya.
 
 ```powershell
 $env:CLAMGUARD_DATA = 'D:\ClamGuardData'
-.\ClamGuard.exe
+.\dist\ClamGuard.Test.exe --no-elevate
 ```
-
-El servicio residente usa la misma carpeta de datos. No cambies esta variable
-después de instalar el servicio salvo que quieras una instalación aislada.
 
 ## Seguridad
 
-- El MSI se descarga únicamente desde las versiones oficiales de
-  `Cisco-Talos/clamav` en GitHub. Si la API no está disponible se usa una versión
-  de referencia fijada con su hash SHA-256.
-- El hash del instalador se verifica antes de ejecutarlo. Si no coincide, el
-  archivo se descarta.
+- El MSI de ClamAV se descarga únicamente desde las versiones oficiales de
+  `Cisco-Talos/clamav` en GitHub, con tamaño máximo. Si la API no está disponible
+  se usa una versión de referencia fijada con su hash SHA-256.
+- El hash del instalador se verifica antes de ejecutarlo. Si el MSI tiene firma
+  digital Authenticode, debe ser válida y de Cisco; si no la tiene, se confía en
+  el SHA-256 y se registra.
 - `clamd` escucha solo en `127.0.0.1` (puerto 3310 por defecto) y no se expone a
-  la red.
-- La cuarentena usa AES-256-CBC con autenticación HMAC-SHA256. La clave se
-  protege con DPAPI (`LocalMachine`) y los metadatos se guardan en JSON.
-- El servicio residente se ejecuta como `LocalSystem` para poder analizar
-  archivos de todos los usuarios. Por eso:
-  - La carpeta de datos (`%ProgramData%\ClamGuard`) recibe permisos propios:
-    solo SYSTEM y Administradores pueden escribir; los usuarios no tienen acceso
-    a la cuarentena ni a la carpeta temporal del motor. Así un usuario sin
-    privilegios no puede colocar ejecutables, firmas ni entradas de cuarentena
-    falsas.
-  - Solo se acepta una instalación de ClamAV en una carpeta que únicamente
-    puedan modificar SYSTEM, Administradores o TrustedInstaller (por ejemplo,
-    `Archivos de programa\ClamAV`). Ya no se busca en `C:\ClamAV` ni en el `PATH`.
-  - Antes de enviar archivos a `clamd`, se comprueba que el proceso que escucha
-    en el puerto es el `clamd.exe` de esa instalación. Si otro programa ocupa el
-    puerto, se ignora y se registra un error.
+  la red. Se ejecuta con la cuenta **LocalService** (pocos privilegios) y solo
+  puede leer las firmas y escribir en `engine\`; recibe el contenido de los
+  archivos por la red local, así que no lee archivos de usuarios. Si no puede
+  arrancar así, se usa SYSTEM y se avisa. La orden `SHUTDOWN` se desactiva
+  (ClamAV 1.5 o posterior) para que otros programas no puedan apagarlo.
+- Antes de enviar archivos a `clamd`, se comprueba que el proceso que escucha en
+  el puerto es el `clamd.exe` de la instalación de confianza.
+- La cuarentena usa AES-256-CBC + HMAC-SHA256 con claves distintas para cifrar y
+  autenticar (derivadas de una clave protegida con DPAPI de equipo), sin copias
+  duplicadas, con caducidad y espacio máximo configurables.
+- El servicio residente se ejecuta como `LocalSystem`, siempre desde
+  `Archivos de programa\ClamGuard`. Por eso:
+  - Si la carpeta de datos (o algo dentro) la creó un usuario sin privilegios
+    antes que ClamGuard, se aparta a `ClamGuard.untrusted-…`; se eliminan los
+    enlaces y uniones y se restablecen los permisos.
+  - Solo se acepta ClamAV en una carpeta que únicamente puedan modificar SYSTEM,
+    Administradores o TrustedInstaller (también sus DLL y carpetas superiores).
   - La cuarentena y el borrado abren el archivo una sola vez, comprueban que su
-    ruta real no pasa por uniones (*junctions*) ni enlaces simbólicos y lo
-    cifran y borran a través del mismo identificador. Si el archivo está en uso
-    se conserva la copia cifrada y se avisa (ya no se programa el borrado al
-    reiniciar, que podía aprovecharse para borrar otro archivo).
-  - No se restauran archivos en Windows, Archivos de programa ni en la carpeta
-    de ClamGuard, ni en carpetas que sean enlaces.
-- Las actualizaciones de ClamGuard solo se aceptan del repositorio oficial. Si
-  GitHub publica el SHA-256 del paquete, se descarga y verifica; si no, solo se
-  abre la página de la versión. Los enlaces se abren sin privilegios de
-  administrador.
-- Si `CLAMGUARD_DATA` apunta a una carpeta que no parece de ClamGuard (por
-  ejemplo, Documentos), no se cambian sus permisos ni se borra al desinstalar.
+    ruta real no pasa por uniones ni enlaces simbólicos y lo cifran y borran a
+    través del mismo identificador. No se programa el borrado al reiniciar.
+  - Al restaurar, toda la cadena de carpetas de destino queda bloqueada mientras
+    se escribe, y no se restaura en Windows, Archivos de programa, ProgramData,
+    carpetas de inicio ni en la carpeta de ClamGuard.
+  - Los candados entre la interfaz y el servicio son archivos dentro de la
+    carpeta protegida (antes, mutex globales que cualquier programa podía tomar).
+  - Las herramientas del sistema se lanzan con su ruta completa de `System32`, los
+    scripts de PowerShell no se escriben en disco y las DLL solo se cargan desde
+    `System32`.
+- Las actualizaciones de ClamGuard solo se aceptan del repositorio oficial y se
+  verifican con el SHA-256 publicado por GitHub. Los enlaces se abren sin
+  privilegios de administrador.
 
 ## Limitaciones
 
@@ -234,9 +249,15 @@ carpeta de datos temporal, y comprueban sin permisos de administrador ni ClamAV
 instalado: carpetas de confianza, ataques con uniones (*junctions*) contra la
 cuarentena y el borrado, detección de un programa que suplanta a `clamd`,
 validación de URL, migración de la configuración, exclusiones, análisis
-programados, historial CSV/HTML e instalación. El workflow
-`.github/workflows/build.yml` compila, ejecuta las pruebas y publica el paquete
-en cada cambio y en cada *pull request*.
+programados, historial CSV/HTML, instalación, cuarentena v2, lista de seguros,
+candados, auditoría, firmas digitales y traducción. El workflow
+`.github/workflows/build.yml` (con las acciones fijadas por su commit) compila,
+ejecuta las pruebas y publica el paquete en cada cambio y en cada *pull
+request*. Al publicar una etiqueta `vX.Y.Z` crea la versión en GitHub con el
+paquete y `SHA256SUMS.txt`; ClamGuard verifica esa huella antes de ofrecer la
+actualización.
+
+La versión se define en un único sitio: `AppPaths.ProductVersion`.
 
 ## Firma de código y SmartScreen
 
@@ -325,6 +346,20 @@ En **Configuración → Protección avanzada**:
 - **Menú contextual**: añade «Analizar con ClamGuard» al Explorador para
   archivos, carpetas y unidades. Si ClamGuard ya está abierto, el análisis se
   hace en esa ventana.
+- **Residente y cuarentena**: vigilar las carpetas de todos los usuarios del
+  equipo (activado por defecto), motor con pocos privilegios (recomendado), hilos
+  de análisis, días y espacio máximo de la cuarentena, icono en la bandeja al
+  iniciar sesión y la lista de **archivos marcados como seguros**.
+
+El residente analiza con varios hilos, recuerda los archivos limpios hasta que
+cambian las firmas, reintenta los archivos bloqueados y, si pierde eventos (por
+ejemplo, al copiar miles de archivos de golpe), analiza la carpeta completa en
+lugar de descartarlos. Las detecciones heurísticas y PUA nunca se borran
+automáticamente, solo se ponen en cuarentena, y los archivos que superan los
+límites de análisis no se tratan como amenaza.
+
+Al restaurar un archivo de la cuarentena puedes **marcarlo como seguro** para
+que no vuelva a detectarse.
 
 Además, en la ventana principal:
 
