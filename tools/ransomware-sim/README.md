@@ -29,9 +29,14 @@ Sale con codigo 2 sin tocar nada si:
 - la ruta completa no contiene un segmento llamado exactamente `ClamGuard-sim` (sin distincion de
   mayusculas; `NotClamGuard-sim-x` se rechaza);
 - la carpeta no existe, es la raiz de una unidad, o esta bajo `%WINDIR%` o Program Files;
-- la carpeta es un punto de reanalisis.
+- el argumento es una ruta UNC o empieza por `\\?\` o `\\.\` (solo se admiten rutas locales normales);
+- la carpeta o cualquiera de sus ancestros hasta la raiz es un punto de reanalisis (enlace o union);
+- la ruta real, resuelta con `GetFinalPathNameByHandle` (sin enlaces ni nombres 8.3), no supera de nuevo
+  todas las comprobaciones anteriores (segmento, raiz de unidad, `%WINDIR%`, Program Files), o no se
+  puede resolver.
 
-Ademas: nunca entra en subcarpetas, omite los archivos que son puntos de reanalisis, y se detiene a
+Ademas: nunca entra en subcarpetas, omite los archivos que son puntos de reanalisis o tienen mas de un
+enlace duro, y se detiene a
 los 60 s o a los 200 archivos. Imprime cada archivo procesado y un resumen final.
 
 ## Procedimiento de prueba manual
