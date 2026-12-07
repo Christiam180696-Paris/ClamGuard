@@ -263,8 +263,11 @@ namespace ClamGuard
                 string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
                 string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
                 string pf64 = Environment.GetEnvironmentVariable("ProgramW6432");
-                if (AppPaths.IsUnder(imagePath, windows)
-                    || AppPaths.IsUnder(imagePath, pf)
+                // Windows es de confianza salvo sus subcarpetas donde un usuario sin
+                // privilegios puede escribir y ejecutar (Temp, Tasks, spool...).
+                if (AppPaths.IsUnder(imagePath, windows) && !IsUserWritableUnderWindows(imagePath, windows))
+                    return true;
+                if (AppPaths.IsUnder(imagePath, pf)
                     || AppPaths.IsUnder(imagePath, pf86)
                     || AppPaths.IsUnder(imagePath, pf64))
                     return true;
@@ -281,6 +284,41 @@ namespace ClamGuard
                 // Ante un fallo inesperado, sin datos fiables no se corta.
                 return true;
             }
+        }
+
+        // Subcarpetas de %WINDIR% escribibles por usuarios estandar.
+        private static readonly string[][] WritableUnderWindows = new string[][]
+        {
+            new string[] { "Temp" },
+            new string[] { "Tasks" },
+            new string[] { "Tracing" },
+            new string[] { "Registration", "CRMLog" },
+            new string[] { "System32", "Tasks" },
+            new string[] { "System32", "Tasks_Migrated" },
+            new string[] { "SysWOW64", "Tasks" },
+            new string[] { "System32", "spool", "drivers", "color" },
+            new string[] { "System32", "spool", "PRINTERS" },
+            new string[] { "System32", "spool", "SERVERS" },
+            new string[] { "System32", "Microsoft", "Crypto", "RSA", "MachineKeys" },
+            new string[] { "System32", "com", "dmp" },
+            new string[] { "System32", "FxsTmp" },
+            new string[] { "SysWOW64", "com", "dmp" },
+            new string[] { "SysWOW64", "FxsTmp" },
+            new string[] { "debug" },
+            new string[] { "PLA", "Reports" },
+            new string[] { "PLA", "Rules" },
+            new string[] { "PLA", "Templates" }
+        };
+
+        private static bool IsUserWritableUnderWindows(string imagePath, string windows)
+        {
+            foreach (string[] parts in WritableUnderWindows)
+            {
+                string dir = windows;
+                foreach (string part in parts) dir = Path.Combine(dir, part);
+                if (AppPaths.IsUnder(imagePath, dir)) return true;
+            }
+            return false;
         }
 
         /// <summary>
@@ -301,9 +339,18 @@ namespace ClamGuard
                     string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                     string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
                     string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-                    return AppPaths.IsUnder(imagePath, Path.Combine(Path.Combine(local, "Microsoft"), "OneDrive"))
+                    if (AppPaths.IsUnder(imagePath, Path.Combine(Path.Combine(local, "Microsoft"), "OneDrive"))
                         || AppPaths.IsUnder(imagePath, Path.Combine(pf, "Microsoft OneDrive"))
-                        || AppPaths.IsUnder(imagePath, Path.Combine(pf86, "Microsoft OneDrive"));
+                        || AppPaths.IsUnder(imagePath, Path.Combine(pf86, "Microsoft OneDrive")))
+                        return true;
+                    // Desde el servicio (LocalSystem) LocalApplicationData no es el del usuario:
+                    // se miran los perfiles de todas las cuentas.
+                    foreach (string profile in AppPaths.UserProfileDirectories())
+                    {
+                        string od = Path.Combine(Path.Combine(Path.Combine(Path.Combine(profile, "AppData"), "Local"), "Microsoft"), "OneDrive");
+                        if (AppPaths.IsUnder(imagePath, od)) return true;
+                    }
+                    return false;
                 }
                 return false;
             }

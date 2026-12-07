@@ -530,6 +530,13 @@ $signedCopy = Join-Path $work 'firmado.exe'; Copy-Item (Join-Path $env:ProgramFi
 Check 'Un exe con firma valida fuera de Windows es de confianza' ($CF::IsTrustedImage($signedCopy, $null))
 Check 'Ruta vacia cuenta como de confianza' ($CF::IsTrustedImage($null, $null))
 Check 'Explorer es de confianza silenciosa' ($CF::IsQuietTrusted((Join-Path $env:WINDIR 'explorer.exe')))
+$prof = [ClamGuard.AppPaths]::UserProfileDirectories()[0]
+Check 'OneDrive por usuario es de confianza silenciosa' ($CF::IsQuietTrusted((Join-Path $prof 'AppData\Local\Microsoft\OneDrive\OneDrive.exe')))
+Check 'OneDrive.exe en otra carpeta no es de confianza silenciosa' (-not $CF::IsQuietTrusted((Join-Path $work 'OneDrive.exe')))
+$wtemp = Join-Path $env:WINDIR 'Temp\malo.exe'
+Check 'Un exe sin firma en C:\Windows\Temp no es de confianza' (-not $CF::IsTrustedImage($wtemp, $null))
+Check 'Un exe en spool\drivers\color no es de confianza' (-not $CF::IsTrustedImage((Join-Path $env:WINDIR 'System32\spool\drivers\color\x.exe'), $null))
+Check 'System32 sigue siendo de confianza' ($CF::IsTrustedImage((Join-Path $env:WINDIR 'System32\notepad.exe'), $null))
 
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
