@@ -499,6 +499,38 @@ $again = $false; for ($i = 0; $i -lt 20; $i++) { if ($bd2.AddRename('C:\d', $t0.
 Check 'Rafaga: vuelve a avisar tras el cooldown' $again
 
 
+Section 'Anti-ransomware: culpable'
+$CF = [ClamGuard.CulpritFinder]
+$held = Join-Path $work 'held.docx'; Set-Content $held 'x'
+$fs = [IO.File]::Open($held, 'Open', 'ReadWrite', 'None')
+$pids = $CF::ProcessesUsing($held)
+$fs.Dispose()
+Check 'Restart Manager encuentra al proceso que tiene el archivo abierto' ($pids -contains $PID)
+Check 'Restart Manager con archivo libre no devuelve nada' ($CF::ProcessesUsing($held).Length -eq 0)
+Check 'Restart Manager con ruta inexistente no lanza' ($CF::ProcessesUsing((Join-Path $work 'nada.docx')).Length -eq 0)
+Check 'ImagePath del propio proceso' ($CF::ImagePath($PID) -like '*powershell.exe')
+$s = $CF::SampleWrites()
+Check 'Muestreo de E/S incluye el propio proceso' ($s.ContainsKey($PID))
+$b = New-Object 'System.Collections.Generic.Dictionary[int,uint64]'; $a = New-Object 'System.Collections.Generic.Dictionary[int,uint64]'
+$b[10] = 0; $a[10] = 10MB; $b[20] = 0; $a[20] = 1MB; $b[30] = 0; $a[30] = 0
+$all = [Func[int,bool]]{ param($p) $true }
+Check 'Mayor escritor claro' ($CF::PickTopWriter($b, $a, 1.0, $all) -eq 10)
+$a[20] = 4MB
+Check 'Sin diferencia de 3x no hay culpable' ($CF::PickTopWriter($b, $a, 1.0, $all) -eq 0)
+$a[20] = 1MB; $a[10] = 1MB
+Check 'Por debajo de 2 MB/s no hay culpable' ($CF::PickTopWriter($b, $a, 1.0, $all) -eq 0)
+$a[10] = 10MB
+$not10 = [Func[int,bool]]{ param($p) $p -ne 10 }
+Check 'Un mayor escritor no elegible no se sustituye por el segundo' ($CF::PickTopWriter($b, $a, 1.0, $not10) -eq 0)
+Check 'System32 es de confianza' ($CF::IsTrustedImage((Join-Path $env:WINDIR 'System32\notepad.exe'), $null))
+Check 'Program Files es de confianza' ($CF::IsTrustedImage((Join-Path $env:ProgramFiles 'X\y.exe'), $null))
+$unsigned = Join-Path $work 'malo.exe'; [IO.File]::WriteAllBytes($unsigned, [byte[]](77,90,0,0))
+Check 'Un exe sin firma en carpeta de usuario no es de confianza' (-not $CF::IsTrustedImage($unsigned, $null))
+$signedCopy = Join-Path $work 'firmado.exe'; Copy-Item (Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe') $signedCopy
+Check 'Un exe con firma valida fuera de Windows es de confianza' ($CF::IsTrustedImage($signedCopy, $null))
+Check 'Ruta vacia cuenta como de confianza' ($CF::IsTrustedImage($null, $null))
+Check 'Explorer es de confianza silenciosa' ($CF::IsQuietTrusted((Join-Path $env:WINDIR 'explorer.exe')))
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }
