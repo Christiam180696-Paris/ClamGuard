@@ -105,17 +105,26 @@ namespace ClamGuard
                 }
                 if (IsInstalled())
                 {
+                    Deployment.SecureExistingService(null);
                     return Start(out error);
                 }
 
-                string exe = AppPaths.ExePath;
+                // El servicio se ejecuta como LocalSystem: su ejecutable debe estar
+                // en una carpeta que solo puedan modificar los administradores.
+                string exe;
+                string deployError;
+                if (!Deployment.Deploy(out exe, out deployError))
+                {
+                    error = deployError;
+                    return false;
+                }
                 if (!File.Exists(exe))
                 {
                     error = "No se encontró el ejecutable de ClamGuard.";
                     return false;
                 }
 
-                string binPath = "\"\\\"" + exe + "\\\" --service\"";
+                string binPath = Deployment.ServiceBinPathArgument(exe);
                 string arguments = "create " + AppPaths.ServiceName +
                     " binPath= " + binPath +
                     " start= auto DisplayName= \"" + AppPaths.ServiceDisplayName + "\" obj= LocalSystem";

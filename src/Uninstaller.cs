@@ -176,12 +176,11 @@ namespace ClamGuard
             if (IsTestMode || !ResidentService.IsAdministrator()) return;
             try
             {
-                string exe = AppPaths.ExePath;
+                if (Deployment.IsTestBuild) return;
+                string exe = Deployment.PreferredExe;
                 if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) return;
-                if (Path.GetFileName(exe).IndexOf(".Test", StringComparison.OrdinalIgnoreCase) >= 0)
-                    return;
 
-                string appDir = AppPaths.AppDir;
+                string appDir = Path.GetDirectoryName(exe);
                 using (RegistryKey key = Registry.LocalMachine.CreateSubKey(AddRemoveKey))
                 {
                     if (key == null) return;
@@ -547,6 +546,8 @@ namespace ClamGuard
                     {
                         Unregister();
                         report.AddDone("ClamGuard retirado de Aplicaciones y características.");
+                        Deployment.RemoveInstalledCopy(log);
+                        try { if (File.Exists(Deployment.StartMenuShortcut)) File.Delete(Deployment.StartMenuShortcut); } catch { }
                     }
 
                     Report(progress, "Preparando la eliminación de los archivos del programa…", 90, true);
@@ -1020,6 +1021,7 @@ namespace ClamGuard
                 sb.AppendLine("foreach ($n in $names) { Remove-Item -LiteralPath (Join-Path $app $n) -Force -ErrorAction SilentlyContinue }");
                 sb.AppendLine("Get-ChildItem -LiteralPath $app -Filter 'ClamGuard-*-win.zip' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue");
                 sb.AppendLine("Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue");
+                sb.AppendLine("Get-ChildItem -LiteralPath $app -Filter 'ClamGuard.exe.*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue");
 
                 if ((options.RemoveData || options.RemoveQuarantine) && SecureFs.IsOwnDataDirectory(AppPaths.DataDir))
                 {

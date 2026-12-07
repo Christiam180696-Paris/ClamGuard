@@ -78,8 +78,6 @@ namespace ClamGuard
             AppPaths.EnsureLayout();
             AppLog.Init("clamguard");
             L10n.Load(_settings.Language);
-            Uninstaller.Register();
-            ExplorerMenu.Refresh(_settings);
             _lastThreatSeen = StateStore.Load().LastThreatUtc;
             BuildUi();
             TrySetIcon();
@@ -92,6 +90,13 @@ namespace ClamGuard
                 Task.Run(delegate
                 {
                     Defender.RecoverIfNeeded(new Action<LogLevel, string>(LogFromAnyThread));
+                });
+                AppSettings startupSettings = _settings;
+                Task.Run(delegate
+                {
+                    // Mueve el servicio de versiones anteriores a Archivos de programa
+                    // y actualiza el registro de desinstalación y el menú contextual.
+                    Deployment.OnGuiStartup(startupSettings, new Action<LogLevel, string>(LogFromAnyThread));
                 });
                 Task.Run(delegate
                 {

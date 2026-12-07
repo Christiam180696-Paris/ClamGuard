@@ -42,8 +42,14 @@ equipo real.
    (varios cientos de MB). Puede tardar varios minutos.
 3. **Análisis rápido**: analiza las carpetas habituales (Escritorio, Descargas,
    Documentos, temporal y carpeta de inicio). También puedes elegir otra carpeta.
-4. **Instalar residente**: registra el servicio `ClamGuardResident`, que arranca
-   con Windows y vigila las carpetas configuradas.
+4. **Instalar residente**: copia ClamGuard a `Archivos de programa\ClamGuard`,
+   crea un acceso directo en el menú Inicio y registra el servicio
+   `ClamGuardResident`, que arranca con Windows y vigila las carpetas
+   configuradas. El servicio se ejecuta como `LocalSystem`, así que siempre usa
+   la copia de Archivos de programa (que solo pueden modificar los
+   administradores) y nunca el `.exe` que hayas abierto desde Descargas o el
+   Escritorio. Si tenías el residente instalado con una versión anterior,
+   ClamGuard lo traslada automáticamente al abrirse.
 5. **Comprobar y actualizar**: ejecuta `freshclam`, recarga las firmas en `clamd`
    y muestra la fecha y el tamaño de la base de datos.
 
@@ -210,7 +216,27 @@ cd ClamGuard
 
 La compilación final verifica que el ejecutable contenga la cadena
 `requireAdministrator`; si falta, el script falla. El paquete resultante es
-`dist\ClamGuard-1.0.0-win.zip`.
+`dist\ClamGuard-<versión>-win.zip`.
+
+`AssemblyFileVersion` (en `src\AssemblyInfo.cs`) debe coincidir con
+`AppPaths.ProductVersion`: se usa para no sustituir una copia instalada más
+reciente por una más antigua.
+
+### Pruebas automáticas
+
+```powershell
+.\build.ps1 -Test
+.\tools\test.ps1     # devuelve código 0 si todo pasa
+```
+
+Las pruebas cargan `dist\ClamGuard.Test.exe` en un proceso aparte, con una
+carpeta de datos temporal, y comprueban sin permisos de administrador ni ClamAV
+instalado: carpetas de confianza, ataques con uniones (*junctions*) contra la
+cuarentena y el borrado, detección de un programa que suplanta a `clamd`,
+validación de URL, migración de la configuración, exclusiones, análisis
+programados, historial CSV/HTML e instalación. El workflow
+`.github/workflows/build.yml` compila, ejecuta las pruebas y publica el paquete
+en cada cambio y en cada *pull request*.
 
 ## Firma de código y SmartScreen
 

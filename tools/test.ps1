@@ -1,0 +1,233 @@
+<#
+  Pruebas automaticas de ClamGuard.
+
+  Carga el ejecutable compilado (por defecto dist\ClamGuard.Test.exe) y
+  comprueba las protecciones de seguridad y las funciones que no necesitan
+  ClamAV instalado ni permisos de administrador.
+
+  Uso:
+    .\build.ps1 -Test
+    .\tools\test.ps1
+
+  Devuelve codigo 0 si todo pasa y 1 si alguna prueba falla.
+  El script se relanza en un proceso nuevo para que la carpeta de datos de
+  prueba (CLAMGUARD_DATA) se aplique antes de cargar el ensamblado.
+#>
+param(
+    [string]$Exe,
+    [switch]$Inner
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+if (-not $Exe) { $Exe = Join-Path $root 'dist\ClamGuard.Test.exe' }
+if (-not (Test-Path $Exe)) { throw "No existe $Exe. Ejecuta antes .\build.ps1 -Test" }
+
+if (-not $Inner) {
+    $work = Join-Path ([IO.Path]::GetTempPath()) ('cgtest-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $work | Out-Null
+    $env:CLAMGUARD_DATA = Join-Path $work 'ClamGuardData'
+    $env:CLAMGUARD_NO_ELEVATE = '1'
+    $env:CLAMGUARD_TEST_WORK = $work
+    $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    & $ps -NoProfile -ExecutionPolicy Bypass -File $MyInvocation.MyCommand.Path -Exe $Exe -Inner
+    $code = $LASTEXITCODE
+    Get-ChildItem $work -Recurse -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } |
+        ForEach-Object { cmd /c rmdir "$($_.FullName)" | Out-Null }
+    Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+    exit $code
+}
+
+# ---------------------------------------------------------------------------
+# Proceso interno
+# ---------------------------------------------------------------------------
+$work = $env:CLAMGUARD_TEST_WORK
+$asm = [Reflection.Assembly]::LoadFrom($Exe)
+$script:failures = 0
+$script:passed = 0
+
+function Check([string]$name, [bool]$condition, [string]$detail = '') {
+    if ($condition) {
+        $script:passed++
+        Write-Host "  [OK]   $name"
+    } else {
+        $script:failures++
+        Write-Host "  [FAIL] $name $detail" -ForegroundColor Red
+    }
+}
+
+function New-Junction([string]$link, [string]$target) {
+    cmd /c mklink /J "$link" "$target" | Out-Null
+    if (-not (Test-Path $link)) { throw "No se pudo crear la union $link" }
+}
+
+function Section([string]$title) { Write-Host ''; Write-Host "== $title" }
+
+# --- Carpetas de confianza ---------------------------------------------------
+Section 'Carpetas de ejecutables de confianza'
+$sys32 = Join-Path $env:WINDIR 'System32'
+Check 'System32 es de confianza' ([ClamGuard.SecureFs]::IsTrustedExecutableDirectory($sys32, [string[]]@('cmd.exe')))
+$userDir = Join-Path $work 'userdir'
+New-Item -ItemType Directory $userDir | Out-Null
+Check 'Una carpeta del usuario no es de confianza' (-not [ClamGuard.SecureFs]::IsTrustedExecutableDirectory($userDir, [string[]]@()))
+$fakeClam = Join-Path $work 'ClamAV'
+New-Item -ItemType Directory $fakeClam | Out-Null
+foreach ($n in 'clamscan.exe', 'freshclam.exe', 'clamd.exe') { Set-Content (Join-Path $fakeClam $n) 'x' }
+Check 'Un ClamAV falso en carpeta del usuario se rechaza' (-not [ClamGuard.AppPaths]::IsTrustedClamAvDir($fakeClam))
+Check 'FindClamAvDirectory ignora la ruta preferida no segura' ([ClamGuard.AppPaths]::FindClamAvDirectory($fakeClam) -ne $fakeClam)
+
+# --- Operaciones por handle ---------------------------------------------------
+Section 'Operaciones resistentes a uniones y enlaces'
+$real = Join-Path $work 'real'; $secret = Join-Path $work 'secret'
+New-Item -ItemType Directory $real, $secret | Out-Null
+Set-Content (Join-Path $real 'a.txt') 'normal'
+Set-Content (Join-Path $secret 'a.txt') 'PROTEGIDO'
+$link = Join-Path $work 'link'
+New-Junction $link $secret
+
+$hasDelete = $false; $err = ''
+$h = [ClamGuard.SecureFs]::OpenVerified((Join-Path $real 'a.txt'), $true, [ref]$hasDelete, [ref]$err)
+Check 'OpenVerified abre una ruta normal' ($h -ne $null) $err
+Check 'OpenVerified obtiene permiso de borrado' $hasDelete
+if ($h) { $h.Dispose() }
+
+$h = [ClamGuard.SecureFs]::OpenVerified((Join-Path $link 'a.txt'), $true, [ref]$hasDelete, [ref]$err)
+Check 'OpenVerified rechaza una ruta que pasa por una union' ($h -eq $null)
+if ($h) { $h.Dispose() }
+
+$e = ''
+Check 'IsDirectoryPathGenuine rechaza una union' (-not [ClamGuard.SecureFs]::IsDirectoryPathGenuine($link, [ref]$e))
+Check 'IsDirectoryPathGenuine acepta una carpeta normal' ([ClamGuard.SecureFs]::IsDirectoryPathGenuine($real, [ref]$e))
+
+$h = [ClamGuard.SecureFs]::OpenVerified((Join-Path $real 'a.txt'), $true, [ref]$hasDelete, [ref]$err)
+$de = ''
+$ok = [ClamGuard.SecureFs]::DeleteByHandle($h, [ref]$de); $h.Dispose()
+Check 'DeleteByHandle borra el archivo verificado' ($ok -and -not (Test-Path (Join-Path $real 'a.txt'))) $de
+
+# --- Cuarentena ----------------------------------------------------------------
+Section 'Cuarentena'
+$docs = Join-Path $work 'docs'
+New-Item -ItemType Directory $docs | Out-Null
+$sample = Join-Path $docs 'muestra.exe'
+Set-Content $sample 'contenido de prueba'
+$q = [ClamGuard.QuarantineStore]::QuarantineFile($sample, 'Test.Signature')
+Check 'Cuarentena correcta' $q.Success $q.Error
+Check 'El original se elimina' (-not (Test-Path $sample))
+$payloads = Get-ChildItem (Join-Path $env:CLAMGUARD_DATA 'quarantine') -Filter *.qtn
+Check 'La copia en cuarentena esta cifrada' (-not ((Get-Content $payloads[0].FullName -Raw) -match 'contenido de prueba'))
+$rerr = ''
+Check 'Restaurar desde la cuarentena' ([ClamGuard.QuarantineStore]::Restore($q.Entry, $false, [ref]$rerr)) $rerr
+Check 'El contenido restaurado es identico' ((Get-Content $sample) -eq 'contenido de prueba')
+
+Remove-Item -Recurse -Force $docs
+New-Junction $docs $secret
+$q2 = [ClamGuard.QuarantineStore]::QuarantineFile((Join-Path $docs 'a.txt'), 'Test.Signature')
+Check 'Cuarentena a traves de una union se rechaza' (-not $q2.Success)
+$sched = $false; $derr = ''
+$d = [ClamGuard.QuarantineStore]::DeleteFilePermanently((Join-Path $docs 'a.txt'), [ref]$sched, [ref]$derr)
+Check 'Borrado a traves de una union se rechaza' (-not $d)
+Check 'El archivo protegido sigue intacto' ((Get-Content (Join-Path $secret 'a.txt')) -eq 'PROTEGIDO')
+Check 'No se restaura en System32' ([ClamGuard.SecureFs]::IsProtectedSystemLocation((Join-Path $sys32 'x.dll')))
+Check 'No se restaura en la carpeta de datos' ([ClamGuard.SecureFs]::IsProtectedSystemLocation((Join-Path $env:CLAMGUARD_DATA 'x.exe')))
+
+# --- Motor clamd suplantado ---------------------------------------------------------
+Section 'Puerto de clamd'
+$trustType = $asm.GetType('ClamGuard.ClamdTrust')
+$flags = [Reflection.BindingFlags]'NonPublic,Static'
+$listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$port = $listener.LocalEndpoint.Port
+try {
+    $pids = $trustType.GetMethod('ListenerPids', $flags).Invoke($null, @([int]$port))
+    Check 'Se identifica el proceso que escucha en el puerto' ($pids -contains $PID) ("PIDs: " + ($pids -join ','))
+    $image = $trustType.GetMethod('ProcessImage', $flags).Invoke($null, @([int]$PID))
+    Check 'Se obtiene la ruta del ejecutable del proceso' ($image -like '*powershell.exe')
+    [ClamGuard.ClamdTrust]::Invalidate()
+    Check 'Un programa que no es clamd no es de confianza' (-not [ClamGuard.ClamdTrust]::IsTrusted($port))
+    $scan = [ClamGuard.ClamAv]::ScanBytes([byte[]](1, 2, 3), $port, 2000)
+    Check 'No se envian datos a un clamd no fiable' ($scan.Error -like '*no es de confianza*')
+} finally {
+    $listener.Stop()
+}
+
+# --- Validaciones -------------------------------------------------------------------
+Section 'Validaciones'
+Check 'URL de firmas https valida' ([ClamGuard.AppSettings]::IsValidSignatureUrl('https://example.org/x/sigs.ndb'))
+Check 'URL de firmas http rechazada' (-not [ClamGuard.AppSettings]::IsValidSignatureUrl('http://example.org/sigs.ndb'))
+Check 'URL de firmas .exe rechazada' (-not [ClamGuard.AppSettings]::IsValidSignatureUrl('https://example.org/x.exe'))
+Check 'URL de firmas con comillas rechazada' (-not [ClamGuard.AppSettings]::IsValidSignatureUrl('https://example.org/a".ndb'))
+Check 'Actualizacion: dominio ajeno rechazado' (-not [ClamGuard.UpdateChecker]::IsAllowedUrl('https://evil.example/ClamGuard.zip'))
+Check 'Actualizacion: repositorio parecido rechazado' (-not [ClamGuard.UpdateChecker]::IsAllowedUrl('https://github.com/davidcasascompetenciadigital-prog/ClamGuardX/x.zip'))
+Check 'Actualizacion: repositorio oficial aceptado' ([ClamGuard.UpdateChecker]::IsAllowedUrl('https://github.com/davidcasascompetenciadigital-prog/ClamGuard/releases/download/v9.9.9/x.zip'))
+$safe = [ClamGuard.Firewall]::SafeRuleName('CG-"x" & calc %PATH% | y > z')
+Check 'Nombre de regla sin caracteres peligrosos' ($safe -notmatch '["&%|<>^]') $safe
+Check 'Carpeta de datos propia reconocida' ([ClamGuard.SecureFs]::IsOwnDataDirectory($env:CLAMGUARD_DATA))
+Check 'Documentos no es una carpeta de datos propia' (-not [ClamGuard.SecureFs]::IsOwnDataDirectory([Environment]::GetFolderPath('MyDocuments')))
+Check 'La raiz de una unidad no es carpeta de datos propia' (-not [ClamGuard.SecureFs]::IsOwnDataDirectory('C:\'))
+
+# --- Configuracion ------------------------------------------------------------------
+Section 'Configuracion'
+$legacy = '{"ClamAvDirectory":"","PauseDefender":true,"MonitorPaths":[],"QuickScanPaths":[]}'
+[IO.File]::WriteAllText((Join-Path $env:CLAMGUARD_DATA 'settings.json'), $legacy)
+$st = [ClamGuard.AppSettings]::Load()
+Check 'Migracion: se desactiva la pausa de Defender' (-not $st.PauseDefender)
+Check 'Migracion: version de configuracion actualizada' ($st.SettingsVersion -eq 2)
+$st.PauseDefender = $true; $st.Save()
+Check 'La pausa elegida despues de migrar se respeta' ([ClamGuard.AppSettings]::Load().PauseDefender)
+$s = New-Object ClamGuard.AppSettings
+Check 'Pausa de Defender desactivada por defecto' (-not $s.PauseDefender)
+$s.ExcludedExtensions = [System.Collections.Generic.List[string]]@('iso', '*.VHDX', 'a/b')
+$s.ExcludedPaths = [System.Collections.Generic.List[string]]@('C:\Temp\vm')
+$s.Normalize()
+Check 'Exclusion por extension' ($s.IsUserExcluded('D:\x\disco.vhdx'))
+Check 'Exclusion por carpeta' ($s.IsUserExcluded('C:\Temp\vm\a.exe'))
+Check 'Una carpeta con nombre parecido no queda excluida' (-not $s.IsUserExcluded('C:\Temp\vmx\a.exe'))
+Check 'Extension no valida descartada' ($s.ExcludedExtensions.Count -eq 2)
+
+# --- Analisis programado --------------------------------------------------------
+Section 'Analisis programado'
+$s = New-Object ClamGuard.AppSettings
+$s.ScheduledScanEnabled = $true; $s.ScheduledScanDay = 0; $s.ScheduledScanHour = 10
+$none = [Nullable[datetime]]$null
+Check 'Toca a la hora programada' ([ClamGuard.ScheduledScanLoop]::IsDue($s, [datetime]'2026-12-07 10:30', $none))
+Check 'No toca antes de la hora' (-not [ClamGuard.ScheduledScanLoop]::IsDue($s, [datetime]'2026-12-07 09:59', $none))
+Check 'No toca pasadas 6 horas' (-not [ClamGuard.ScheduledScanLoop]::IsDue($s, [datetime]'2026-12-07 16:30', $none))
+$done = [Nullable[datetime]]([datetime]'2026-12-07 10:05').ToUniversalTime()
+Check 'No se repite el mismo dia' (-not [ClamGuard.ScheduledScanLoop]::IsDue($s, [datetime]'2026-12-07 11:00', $done))
+$s.ScheduledScanDay = 1
+Check 'Lunes: toca un lunes' ([ClamGuard.ScheduledScanLoop]::IsDue($s, [datetime]'2026-12-07 10:30', $none))
+Check 'Lunes: no toca un martes' (-not [ClamGuard.ScheduledScanLoop]::IsDue($s, [datetime]'2026-12-08 10:30', $none))
+$s.ScheduledScanEnabled = $false
+Check 'Desactivado: nunca toca' (-not [ClamGuard.ScheduledScanLoop]::IsDue($s, [datetime]'2026-12-07 10:30', $none))
+
+# --- Historial ----------------------------------------------------------------------
+Section 'Historial de amenazas'
+[ClamGuard.ThreatHistory]::Add('C:\a;b\"x".exe', '=cmd|calc', 'cuarentena', ('ab' * 32))
+$hist = [ClamGuard.ThreatHistory]::Load()
+Check 'La ruta con ; y comillas se conserva' ($hist[0].Path -eq 'C:\a;b\"x".exe') $hist[0].Path
+Check 'La firma se conserva' ($hist[0].Threat -eq '=cmd|calc')
+$line = Get-Content (Join-Path $env:CLAMGUARD_DATA 'history\threats.csv') | Select-Object -Last 1
+Check 'El CSV neutraliza formulas' ($line -match ";'=cmd") $line
+$htmlOut = Join-Path $work 'informe.html'
+[ClamGuard.ThreatHistory]::ExportHtml($hist, $htmlOut)
+Check 'El HTML escapa el contenido' (-not ((Get-Content $htmlOut -Raw) -match '"x"\.exe<'))
+Check 'Enlace de VirusTotal valido' ([ClamGuard.ThreatHistory]::VirusTotalUrl(('ab' * 32)) -like 'https://www.virustotal.com/gui/file/*')
+Check 'Hash no valido sin enlace' ([ClamGuard.ThreatHistory]::VirusTotalUrl('zz') -eq $null)
+
+# --- Instalacion en Archivos de programa ------------------------------------------
+Section 'Instalacion en Archivos de programa'
+Check 'Ruta de servicio con comillas' ([ClamGuard.Deployment]::ExeFromImagePath('"C:\Program Files\ClamGuard\ClamGuard.exe" --service') -eq 'C:\Program Files\ClamGuard\ClamGuard.exe')
+Check 'Ruta de servicio sin comillas' ([ClamGuard.Deployment]::ExeFromImagePath('C:\Tools\ClamGuard.exe --service') -eq 'C:\Tools\ClamGuard.exe')
+Check 'Comparacion de rutas sin distinguir mayusculas' ([ClamGuard.Deployment]::SamePath('C:\PROGRAM FILES\ClamGuard\', 'c:\program files\clamguard'))
+Check 'La carpeta de instalacion esta en Archivos de programa' ([ClamGuard.Deployment]::InstallDir -like ($env:ProgramFiles + '*'))
+Check 'La compilacion de prueba se reconoce' ([ClamGuard.Deployment]::IsTestBuild)
+$dexe = $null; $derr2 = ''
+Check 'La compilacion de prueba no se instala' (-not [ClamGuard.Deployment]::Deploy([ref]$dexe, [ref]$derr2))
+Check 'Version actual coherente con el producto' ([ClamGuard.Deployment]::CurrentVersion().ToString() -eq ([ClamGuard.AppPaths]::ProductVersion + '.0'))
+$fileVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe).FileVersion
+Check 'AssemblyFileVersion coincide con ProductVersion' ($fileVersion -eq ([ClamGuard.AppPaths]::ProductVersion + '.0')) $fileVersion
+
+Write-Host ''
+Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
+if ($script:failures -gt 0) { exit 1 } else { exit 0 }

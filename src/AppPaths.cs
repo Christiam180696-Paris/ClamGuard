@@ -53,7 +53,17 @@ namespace ClamGuard
         public static string GuiLog { get { return Path.Combine(LogsDir, "clamguard.log"); } }
         public static string ServiceLog { get { return Path.Combine(LogsDir, "resident.log"); } }
         public static string MsiLog { get { return Path.Combine(LogsDir, "msi-install.log"); } }
-        public static string ExePath { get { return System.Reflection.Assembly.GetEntryAssembly().Location; } }
+        public static string ExePath
+        {
+            get
+            {
+                // GetEntryAssembly es null si el ensamblado lo carga otro proceso
+                // (por ejemplo, las pruebas automáticas): se usa el propio ClamGuard.
+                System.Reflection.Assembly assembly = System.Reflection.Assembly.GetEntryAssembly() ??
+                    typeof(AppPaths).Assembly;
+                return assembly.Location;
+            }
+        }
         public static string AppDir
         {
             get

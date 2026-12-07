@@ -364,7 +364,7 @@ namespace ClamGuard
                         Registry.LocalMachine.DeleteSubKeyTree(Roots[i], false);
                     return true;
                 }
-                string exe = AppPaths.ExePath;
+                string exe = Deployment.PreferredExe;
                 if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) { error = "No se encontró ClamGuard.exe."; return false; }
                 for (int i = 0; i < Roots.Length; i++)
                 {

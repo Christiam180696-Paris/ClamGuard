@@ -1,0 +1,37 @@
+name: Compilar y probar
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compilación de prueba (sin manifiesto UAC)
+        shell: powershell
+        run: .\build.ps1 -Test
+
+      - name: Pruebas automáticas
+        shell: powershell
+        run: .\tools\test.ps1
+
+      - name: Compilación final (con manifiesto UAC)
+        shell: powershell
+        run: .\build.ps1
+
+      - name: Publicar el paquete como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClamGuard
+          path: |
+            dist/ClamGuard.exe
+            dist/ClamGuard-*-win.zip
+          if-no-files-found: error
