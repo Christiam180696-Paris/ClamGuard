@@ -268,6 +268,16 @@ namespace ClamGuard
         /// </summary>
         public static int PickTopWriterTimed(Dictionary<int, IoSample> before, Dictionary<int, IoSample> after, double seconds, Func<int, bool> eligible)
         {
+            return PickTopWriterTimed(before, after, seconds, eligible, null);
+        }
+
+        /// <summary>
+        /// Como el anterior, pero los PIDs para los que <paramref name="excluded"/> devuelve
+        /// true (procesos de ClamGuard y ClamAV, p. ej. clamd copiando lo que analiza) no
+        /// cuentan ni como mayor escritor ni como "segundo".
+        /// </summary>
+        public static int PickTopWriterTimed(Dictionary<int, IoSample> before, Dictionary<int, IoSample> after, double seconds, Func<int, bool> eligible, Func<int, bool> excluded)
+        {
             try
             {
                 if (before == null || after == null) return 0;
@@ -281,7 +291,7 @@ namespace ClamGuard
                     b[kv.Key] = prev.Bytes;
                     a[kv.Key] = kv.Value.Bytes;
                 }
-                return PickTopWriter(b, a, seconds, eligible);
+                return PickTopWriter(b, a, seconds, eligible, excluded);
             }
             catch
             {
@@ -296,6 +306,14 @@ namespace ClamGuard
         /// </summary>
         public static int PickTopWriter(Dictionary<int, ulong> before, Dictionary<int, ulong> after, double seconds, Func<int, bool> eligible)
         {
+            return PickTopWriter(before, after, seconds, eligible, null);
+        }
+
+        /// <summary>
+        /// Como el anterior; los PIDs excluidos no entran en la clasificación.
+        /// </summary>
+        public static int PickTopWriter(Dictionary<int, ulong> before, Dictionary<int, ulong> after, double seconds, Func<int, bool> eligible, Func<int, bool> excluded)
+        {
             try
             {
                 if (before == null || after == null || seconds <= 0) return 0;
@@ -307,6 +325,7 @@ namespace ClamGuard
                     ulong prev;
                     if (!before.TryGetValue(kv.Key, out prev)) continue;
                     if (kv.Value <= prev) continue;
+                    if (excluded != null && excluded(kv.Key)) continue;
                     double rate = (double)(kv.Value - prev) / seconds;
                     if (rate > top)
                     {

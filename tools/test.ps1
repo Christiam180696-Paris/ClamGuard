@@ -631,6 +631,17 @@ $tb[20] = [ClamGuard.IoSample]::Create(0, 222); $ta[20] = [ClamGuard.IoSample]::
 Check 'Muestreo por (PID, inicio): mayor escritor claro' ($CF::PickTopWriterTimed($tb, $ta, 1.0, $all) -eq 10)
 $ta[10] = [ClamGuard.IoSample]::Create(10MB, 999)
 Check 'PID reutilizado entre las dos muestras: no es culpable' ($CF::PickTopWriterTimed($tb, $ta, 1.0, $all) -eq 0)
+# Procesos propios (clamd copia lo que analiza) fuera de la clasificacion.
+$eb = [Activator]::CreateInstance($sdt); $ea = [Activator]::CreateInstance($sdt)
+$eb[50] = [ClamGuard.IoSample]::Create(0, 5); $ea[50] = [ClamGuard.IoSample]::Create(20MB, 5)
+$eb[60] = [ClamGuard.IoSample]::Create(0, 6); $ea[60] = [ClamGuard.IoSample]::Create(4MB, 6)
+$ex50 = [Func[int,bool]]{ param($p) $p -eq 50 }
+$not50 = [Func[int,bool]]{ param($p) $p -ne 50 }
+Check 'Escritor propio excluido (20 MB/s): gana el candidato (4 MB/s)' ($CF::PickTopWriterTimed($eb, $ea, 1.0, $not50, $ex50) -eq 60)
+Check 'Sin la exclusion, el escritor propio impide deducir: 0' ($CF::PickTopWriterTimed($eb, $ea, 1.0, $not50) -eq 0)
+$ob = [Activator]::CreateInstance($sdt); $oa = [Activator]::CreateInstance($sdt)
+$ob[50] = [ClamGuard.IoSample]::Create(0, 5); $oa[50] = [ClamGuard.IoSample]::Create(20MB, 5)
+Check 'Solo escribe un proceso excluido: 0' ($CF::PickTopWriterTimed($ob, $oa, 1.0, $all, $ex50) -eq 0)
 # Corte verificado sobre el propio proceso: todas las comprobaciones lo rechazan, nunca se corta.
 $kd = $null
 Check 'Corte: ejecutable distinto, no se corta' ($CF::TerminateVerified($PID, 'C:\otro\malo.exe', $me.StartTime, $null, [ref]$kd) -eq [ClamGuard.KillOutcome]::NotVerified) $kd

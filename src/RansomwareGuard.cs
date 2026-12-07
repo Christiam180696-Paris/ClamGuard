@@ -752,19 +752,50 @@ namespace ClamGuard
             catch { }
             Dictionary<int, IoSample> after = CulpritFinder.SampleWritesTimed();
             double seconds = Math.Max(0.1, sw.Elapsed.TotalSeconds);
+            // Cada PID que escribió algo se identifica una vez (con la hora de creación de la
+            // muestra). Los procesos de ClamGuard y ClamAV (clamd escribe una copia temporal
+            // de cada archivo que analiza, así que repite lo que escribe el ransomware) quedan
+            // fuera de la clasificación. Si no se puede identificar, no se excluye.
             Dictionary<int, ProcessIdentity> ids = new Dictionary<int, ProcessIdentity>();
+            HashSet<int> excluded = new HashSet<int>();
+            string clamAvDir = ClamAvDir();
+            foreach (KeyValuePair<int, IoSample> kv in after)
+            {
+                IoSample prev;
+                if (kv.Value == null || !before.TryGetValue(kv.Key, out prev) || prev == null) continue;
+                if (kv.Value.StartTime == 0 || prev.StartTime != kv.Value.StartTime || kv.Value.Bytes <= prev.Bytes) continue;
+                ProcessIdentity id = CulpritFinder.Identify(kv.Key);
+                if (id == null || id.StartTime != kv.Value.StartTime) continue;
+                ids[kv.Key] = id;
+                if (IsOwnProcessImage(id.Image, clamAvDir)) excluded.Add(kv.Key);
+            }
             int top = CulpritFinder.PickTopWriterTimed(before, after, seconds,
                 delegate(int pid)
                 {
-                    ProcessIdentity id = CulpritFinder.Identify(pid);
-                    IoSample sample;
-                    if (id == null || !after.TryGetValue(pid, out sample) || sample.StartTime != id.StartTime) return false;
-                    ids[pid] = id;
+                    ProcessIdentity id;
+                    if (!ids.TryGetValue(pid, out id)) return false;
                     return !IsTrusted(id.Image);
-                });
+                },
+                delegate(int pid) { return excluded.Contains(pid); });
             ProcessIdentity result;
             if (top == 0 || !ids.TryGetValue(top, out result)) return null;
             return result;
+        }
+
+        // Ejecutables de ClamGuard (carpeta de instalación o la del ejecutable en marcha) y de ClamAV.
+        private static bool IsOwnProcessImage(string image, string clamAvDir)
+        {
+            if (string.IsNullOrEmpty(image)) return false;
+            try
+            {
+                if (AppPaths.IsUnder(image, Deployment.InstallDir)) return true;
+                if (AppPaths.IsUnder(image, AppPaths.AppDir)) return true;
+                if (!string.IsNullOrEmpty(clamAvDir) && AppPaths.IsUnder(image, clamAvDir)) return true;
+            }
+            catch
+            {
+            }
+            return false;
         }
 
         private bool IsTrusted(string image)
