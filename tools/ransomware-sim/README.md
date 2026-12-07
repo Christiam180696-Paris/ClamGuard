@@ -52,8 +52,9 @@ los 60 s o a los 200 archivos. Imprime cada archivo procesado y un resumen final
    - la amenaza aparece en el historial y en el globo de la bandeja;
    - quedan archivos sin cifrar.
 3. **Pruebas negativas.**
-   - Borrar una trampa desde el Explorador: sin alarma y se recrea.
+   - Borrar una trampa desde el Explorador (a la Papelera): sin alarma y se recrea (unos 10 s despues).
    - Borrar una trampa con Mayus+Supr: igual.
+   - Borrar una trampa y, en los 10 s siguientes, modificar 5 archivos distintos de esa carpeta: aviso.
    - Cambiar "Detectar PUA" en Ajustes: `resident.log` muestra "La configuración del motor cambió; se reinicia clamd.".
    - Una hora de uso normal con OneDrive sincronizando: sin alarmas.
 4. **Limpieza.** Quitar `ClamGuard-sim` de las carpetas vigiladas y borrarla. Restaurar el
