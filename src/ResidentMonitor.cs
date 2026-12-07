@@ -24,6 +24,16 @@ namespace ClamGuard
         private const int MaxAttempts = 5;
         private const int MaxDirectoryExpansion = 5000;
         private const int MaxCacheEntries = 50000;
+        // Archivos que se siguen escribiendo (descargas, copias grandes): se espera
+        // a que el programa que escribe los suelte, sin pasar de BusyMaxSeconds.
+        private const int BusyFirstDelaySeconds = 5;
+        private const int BusyMaxDelaySeconds = 60;
+        private const int BusyMaxSeconds = 300;
+        // Si un archivo se vuelve a modificar poco después de analizarlo, la calma
+        // exigida se duplica cada vez (1,5 s, 3 s, 6 s… hasta 60 s).
+        private const int MaxQuietMilliseconds = 60000;
+        private const int RecentScanWindowSeconds = 120;
+        private const int MaxRecentScans = 5000;
 
         private readonly Func<AppSettings> _settings;
         private readonly ClamdHost _clamd;
@@ -36,6 +46,10 @@ namespace ClamGuard
         private readonly HashSet<string> _rescanRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, CacheEntry> _cache =
             new Dictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, RecentScan> _recentScans =
+            new Dictionary<string, RecentScan>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, long> _sizeWarned =
+            new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
         private readonly List<string> _roots = new List<string>();
         private readonly AutoResetEvent _wake = new AutoResetEvent(false);
@@ -92,6 +106,8 @@ namespace ClamGuard
                 // Sin esto, lo que estaba listo al parar no se volvía a analizar
                 // tras reactivar el análisis al acceder.
                 _inFlight.Clear();
+                _recentScans.Clear();
+                _sizeWarned.Clear();
             }
             DisposeWatchers(old);
             for (int i = 0; i < _workers.Count; i++) _readySignal.Release();
@@ -287,13 +303,25 @@ namespace ClamGuard
                             entry = new PendingFile();
                             entry.Path = path;
                             entry.FirstUtc = now;
+                            entry.QuietMs = QuietFor(path, now);
                             _pending[path] = entry;
                         }
                     }
                     if (entry != null)
                     {
                         entry.LastUtc = now;
-                        entry.NotBeforeUtc = DateTime.MinValue;
+                        if (entry.BusySinceUtc == DateTime.MinValue)
+                        {
+                            entry.NotBeforeUtc = DateTime.MinValue;
+                        }
+                        else
+                        {
+                            // Archivo que se estaba escribiendo: cada evento nuevo (por
+                            // ejemplo, al cerrarlo) adelanta la comprobación, para no
+                            // analizar con retraso una descarga recién terminada.
+                            DateTime soon = now.AddSeconds(2);
+                            if (entry.NotBeforeUtc > soon) entry.NotBeforeUtc = soon;
+                        }
                     }
                 }
                 if (overflow)
@@ -362,7 +390,10 @@ namespace ClamGuard
                             if (now < p.NotBeforeUtc) continue;
                             double quiet = (now - p.LastUtc).TotalMilliseconds;
                             double age = (now - p.FirstUtc).TotalMilliseconds;
-                            if (quiet >= QuietMilliseconds || age >= MaxPendingMilliseconds) ready.Add(p);
+                            // Con la calma ampliada (archivo que se reescribe a menudo) no se
+                            // fuerza el análisis a los 30 s: se espera esa calma.
+                            double maxAge = p.QuietMs > QuietMilliseconds ? p.QuietMs : MaxPendingMilliseconds;
+                            if (quiet >= p.QuietMs || age >= maxAge) ready.Add(p);
                         }
                         for (int i = 0; i < ready.Count; i++)
                         {
@@ -399,9 +430,14 @@ namespace ClamGuard
                 if (item == null) continue;
 
                 bool retry = false;
+                bool busy = false;
                 try
                 {
-                    retry = !ScanFile(item.Path);
+                    // Si otro programa sigue escribiendo el archivo (una descarga en
+                    // curso), se pospone: analizarlo ahora obligaría a repetirlo entero
+                    // en cada pausa de escritura.
+                    busy = IsBeingWritten(item);
+                    if (!busy) retry = !ScanFile(item.Path);
                 }
                 catch (Exception ex)
                 {
@@ -412,7 +448,28 @@ namespace ClamGuard
                 lock (_sync)
                 {
                     _inFlight.Remove(item.Path);
-                    if (retry && item.Attempts + 1 < MaxAttempts && _running)
+                    if (busy && _running)
+                    {
+                        DateTime now = DateTime.UtcNow;
+                        if (item.BusySinceUtc == DateTime.MinValue) item.BusySinceUtc = now;
+                        item.BusyDelaySeconds = item.BusyDelaySeconds <= 0
+                            ? BusyFirstDelaySeconds
+                            : Math.Min(BusyMaxDelaySeconds, item.BusyDelaySeconds * 2);
+                        item.NotBeforeUtc = now.AddSeconds(item.BusyDelaySeconds);
+                        item.FirstUtc = item.LastUtc = now;
+                        PendingFile existing;
+                        if (_pending.TryGetValue(item.Path, out existing))
+                        {
+                            existing.BusySinceUtc = item.BusySinceUtc;
+                            existing.BusyDelaySeconds = item.BusyDelaySeconds;
+                            existing.NotBeforeUtc = item.NotBeforeUtc;
+                        }
+                        else
+                        {
+                            _pending[item.Path] = item;
+                        }
+                    }
+                    else if (retry && item.Attempts + 1 < MaxAttempts && _running)
                     {
                         // Reintento con espera creciente: 2, 4, 8, 16 segundos.
                         item.Attempts++;
@@ -429,6 +486,82 @@ namespace ClamGuard
         }
 
         /// <summary>
+        /// Devuelve true si otro programa tiene el archivo abierto para escribir y
+        /// todavía no se ha agotado la espera máxima. Un análisis de ClamGuard abre
+        /// el archivo compartiendo escritura, así que no se detecta a sí mismo.
+        /// </summary>
+        private static bool IsBeingWritten(PendingFile item)
+        {
+            if (item.BusySinceUtc != DateTime.MinValue &&
+                (DateTime.UtcNow - item.BusySinceUtc).TotalSeconds >= BusyMaxSeconds)
+            {
+                // Se acabó la espera: se analiza tal como esté.
+                return false;
+            }
+            try
+            {
+                using (new FileStream(item.Path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                {
+                    return false;
+                }
+            }
+            catch (IOException ex)
+            {
+                // ERROR_SHARING_VIOLATION (32) o ERROR_LOCK_VIOLATION (33).
+                int code = System.Runtime.InteropServices.Marshal.GetHRForException(ex) & 0xFFFF;
+                return code == 32 || code == 33;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Calma exigida antes de analizar: se duplica por cada análisis reciente
+        /// del mismo archivo. Se llama con _sync tomado.
+        /// </summary>
+        private int QuietFor(string path, DateTime now)
+        {
+            RecentScan recent;
+            if (!_recentScans.TryGetValue(path, out recent)) return QuietMilliseconds;
+            if ((now - recent.LastUtc).TotalSeconds > RecentScanWindowSeconds)
+            {
+                _recentScans.Remove(path);
+                return QuietMilliseconds;
+            }
+            long quiet = (long)QuietMilliseconds << Math.Min(recent.Count, 10);
+            return (int)Math.Min(MaxQuietMilliseconds, quiet);
+        }
+
+        private void NoteScanned(string path)
+        {
+            DateTime now = DateTime.UtcNow;
+            lock (_sync)
+            {
+                RecentScan recent;
+                if (_recentScans.TryGetValue(path, out recent) &&
+                    (now - recent.LastUtc).TotalSeconds <= RecentScanWindowSeconds)
+                {
+                    recent.Count++;
+                    recent.LastUtc = now;
+                    return;
+                }
+                if (_recentScans.Count >= MaxRecentScans)
+                {
+                    List<string> old = new List<string>();
+                    foreach (KeyValuePair<string, RecentScan> pair in _recentScans)
+                        if ((now - pair.Value.LastUtc).TotalSeconds > RecentScanWindowSeconds) old.Add(pair.Key);
+                    for (int i = 0; i < old.Count; i++) _recentScans.Remove(old[i]);
+                    if (_recentScans.Count >= MaxRecentScans) _recentScans.Clear();
+                }
+                recent = new RecentScan();
+                recent.LastUtc = now;
+                _recentScans[path] = recent;
+            }
+        }
+
+        /// <summary>
         /// Analiza un archivo. Devuelve false si hay que reintentarlo.
         /// </summary>
         private bool ScanFile(string path)
@@ -441,7 +574,18 @@ namespace ClamGuard
             long maxBytes = (long)Math.Max(1, settings.MaxScanFileSizeMB) * 1024 * 1024;
             if (info.Length > maxBytes)
             {
-                AppLog.Warn("Omitido por tamaño (> " + settings.MaxScanFileSizeMB + " MB): " + path);
+                // El aviso se escribe una vez por archivo, no en cada modificación.
+                bool warn;
+                lock (_sync)
+                {
+                    warn = !_sizeWarned.ContainsKey(path);
+                    if (warn)
+                    {
+                        if (_sizeWarned.Count >= 1000) _sizeWarned.Clear();
+                        _sizeWarned[path] = info.Length;
+                    }
+                }
+                if (warn) AppLog.Warn("Omitido por tamaño (> " + settings.MaxScanFileSizeMB + " MB): " + path);
                 return true;
             }
 
@@ -449,6 +593,7 @@ namespace ClamGuard
             if (IsCachedClean(path, info, stamp)) return true;
 
             ClamdScanResult scan = ClamAv.ScanStream(path, settings.ClamdPort, 180000);
+            if (scan.Infected || scan.Clean) NoteScanned(path);
             if (scan.Infected)
             {
                 if (IsLimitsExceeded(scan.Signature))
@@ -588,6 +733,15 @@ namespace ClamGuard
             public DateTime LastUtc;
             public DateTime NotBeforeUtc;
             public int Attempts;
+            public int QuietMs = QuietMilliseconds;
+            public DateTime BusySinceUtc = DateTime.MinValue;
+            public int BusyDelaySeconds;
+        }
+
+        private sealed class RecentScan
+        {
+            public int Count;
+            public DateTime LastUtc;
         }
 
         private sealed class CacheEntry

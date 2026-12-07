@@ -78,13 +78,13 @@ namespace ClamGuard
         {
             switch (state)
             {
-                case ResidentState.Running: return "activa";
-                case ResidentState.Stopped: return "detenida";
-                case ResidentState.StartPending: return "iniciando";
-                case ResidentState.StopPending: return "deteniendo";
-                case ResidentState.Paused: return "en pausa";
-                case ResidentState.NotInstalled: return "no instalada";
-                default: return "estado desconocido";
+                case ResidentState.Running: return L10n.T("activa");
+                case ResidentState.Stopped: return L10n.T("detenida");
+                case ResidentState.StartPending: return L10n.T("iniciando");
+                case ResidentState.StopPending: return L10n.T("deteniendo");
+                case ResidentState.Paused: return L10n.T("en pausa");
+                case ResidentState.NotInstalled: return L10n.T("no instalada");
+                default: return L10n.T("estado desconocido");
             }
         }
 
