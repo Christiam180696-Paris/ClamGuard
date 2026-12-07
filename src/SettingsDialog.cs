@@ -454,6 +454,7 @@ namespace ClamGuard
         }
 
         private CheckBox _chkPua;
+        private CheckBox _chkAntiRansomware;
         private CheckBox _chkSchedule;
         private ComboBox _cboScheduleDay;
         private NumericUpDown _numScheduleHour;
@@ -505,6 +506,12 @@ namespace ClamGuard
                 _settings.DetectPua, 28);
             page.Controls.Add(_chkPua);
             page.Controls.Add(Hint("Puede producir más falsos positivos. Las firmas y reglas YARA importadas se cargan junto a las oficiales.", 52, 20));
+
+            // Todo lo que sigue se desplaza hacia abajo para dejar sitio a la casilla.
+            _chkAntiRansomware = MakeOption("Protección anti-ransomware (archivos trampa): corta el programa que intente cifrarlos.",
+                _settings.AntiRansomwareEnabled, 80);
+            page.Controls.Add(_chkAntiRansomware);
+            int shiftFrom = page.Controls.Count;
 
             // --- Análisis programado
             page.Controls.Add(SectionLabel("Análisis programado", 86));
@@ -704,6 +711,10 @@ namespace ClamGuard
             spacer.Size = new Size(10, 10);
             spacer.BackColor = Theme.Surface;
             page.Controls.Add(spacer);
+
+            const int antiRansomwareRowHeight = 30;
+            for (int i = shiftFrom; i < page.Controls.Count; i++)
+                page.Controls[i].Top += antiRansomwareRowHeight;
         }
 
         private static NumericUpDown AddNumber(TabPage page, string label, int min, int max, int value, int top, string unit)
@@ -1024,6 +1035,7 @@ namespace ClamGuard
             _settings.ClamdPort = (int)_numPort.Value;
 
             _settings.DetectPua = _chkPua.Checked;
+            _settings.AntiRansomwareEnabled = _chkAntiRansomware.Checked;
             _settings.ScheduledScanEnabled = _chkSchedule.Checked;
             _settings.ScheduledScanDay = _cboScheduleDay.SelectedIndex;
             _settings.ScheduledScanHour = (int)_numScheduleHour.Value;

@@ -43,6 +43,8 @@ namespace ClamGuard
         [DataMember(Order = 24)] public int ScanThreads;
         /// <summary>Vigilar también Escritorio, Descargas, Documentos y temporal de todos los usuarios.</summary>
         [DataMember(Order = 25)] public bool MonitorAllProfiles;
+        /// <summary>Protección anti-ransomware por archivos trampa.</summary>
+        [DataMember(Order = 26)] public bool AntiRansomwareEnabled;
 
         public const int CurrentSettingsVersion = 3;
 
@@ -71,6 +73,7 @@ namespace ClamGuard
             ClamdLowPrivilege = true;
             ScanThreads = 2;
             MonitorAllProfiles = true;
+            AntiRansomwareEnabled = true;
         }
 
         [OnDeserializing]

@@ -418,6 +418,59 @@ exclusiones que ClamGuard añadió.
 El servicio residente arranca automáticamente con Windows cuando está instalado,
 así que la protección se mantiene tras reiniciar el equipo.
 
+## Protección anti-ransomware
+
+El servicio residente coloca **archivos trampa** ocultos en cada carpeta vigilada
+(excepto la carpeta temporal): `!!!ClamGuard-no-tocar-<NOMBRE-EQUIPO>-<xxxx>.docx` y
+`~~~ClamGuard-no-tocar-<NOMBRE-EQUIPO>-<xxxx>.xlsx`, donde `<xxxx>` son cuatro
+caracteres propios de cada equipo. Llevan el nombre del equipo para que se
+distingan de cualquier otro archivo, y el sufijo para que dos equipos con el mismo
+nombre que comparten una carpeta sincronizada no se pisen las trampas. Su
+contenido depende solo del equipo y de la ruta: si una copia de seguridad o la
+sincronización devuelven una trampa antigua, sigue contando como intacta.
+Un ransomware que recorre las carpetas cifrando todo lo que encuentra los toca
+casi seguro, y eso lo delata.
+Funciona con vigilantes de carpetas propios, así que sigue activo aunque el motor
+(clamd) esté caído.
+
+Qué ocurre cuando una trampa se modifica o se renombra (o se borra en medio de
+mucha otra actividad en disco):
+
+- ClamGuard busca el programa responsable (primero con el Administrador de
+  reinicio de Windows y, si no basta, el proceso que más escribe en disco).
+- Si el programa **no es de confianza** lo corta y manda su ejecutable a
+  cuarentena. No es de confianza si no está en `C:\Windows` (salvo subcarpetas
+  donde un usuario puede escribir, como `Windows\Temp`), ni en Program Files, no
+  tiene firma digital válida, no es ClamGuard, ClamAV, el Explorador ni OneDrive y
+  no está en la lista de archivos marcados como seguros.
+- Si el responsable es de confianza, solo se muestra un **aviso**.
+- Aviso adicional por ráfaga: 20 archivos que cambian de extensión en 10 segundos
+  dentro de una misma carpeta.
+- Si una trampa se borra, ClamGuard espera unos 10 segundos: si en los 10 s
+  anteriores y posteriores al borrado cambian o se renombran al menos 5 archivos
+  distintos de esa carpeta, da la alarma; si no, o si la trampa se envió a la
+  Papelera, la vuelve a crear en silencio.
+
+Las detecciones aparecen con los nombres `Heuristics.ClamGuard.Ransomware.Canary`,
+`.Suspected` y `.Burst`. El desinstalador elimina las trampas.
+
+**Acceso controlado a carpetas de Windows:** si está activado, Windows impide que
+ClamGuard cree las trampas en las carpetas protegidas (Documentos, Escritorio...).
+Añade `ClamGuard.exe` a las aplicaciones permitidas en *Seguridad de Windows →
+Protección antivirus y contra amenazas → Protección contra ransomware → Permitir
+una aplicación a través del acceso controlado a carpetas*. Mientras no se pueda,
+ClamGuard lo vuelve a intentar al cabo de 1 h, luego de 6 h y después cada 24 h, con
+un solo aviso en el registro por intento.
+
+Lo que **no** hace: no impide que se cifren los primeros archivos antes de que se
+toque una trampa, y no restaura nada de lo cifrado. Como recuperación, usa el
+historial de versiones de OneDrive o copias de seguridad que estén fuera del
+equipo.
+
+Se desactiva en **Configuración → Protección avanzada** (casilla «Protección
+anti-ransomware»). Al desactivarla se borran las trampas y el vigilante se
+detiene.
+
 ## Solución de problemas
 
 - Revisa `%ProgramData%\ClamGuard\logs\clamguard.log` y `resident.log`.

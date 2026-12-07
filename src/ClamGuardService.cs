@@ -20,9 +20,16 @@ namespace ClamGuard
         private ClamdHost _clamd;
         private FileMonitor _monitor;
         private RemovableDriveWatcher _usb;
+        private RansomwareGuard _ransomware;
         private UpdaterLoop _updater;
         private ScheduledScanLoop _scheduled;
         private Thread _supervisor;
+        private Thread _ransomwareRoots;
+        // Copia de la configuración propia del anti-ransomware: se recarga en su hilo, sin
+        // esperar al supervisor (que puede quedarse minutos arrancando o reiniciando clamd).
+        private readonly object _guardSettingsSync = new object();
+        private AppSettings _guardSettings;
+        private DateTime _guardSettingsWriteUtc = DateTime.MinValue;
         private readonly object _settingsSync = new object();
         private DateTime _settingsWriteUtc = DateTime.MinValue;
 
@@ -62,6 +69,13 @@ namespace ClamGuard
             _clamd = new ClamdHost(delegate { return CurrentSettings; }, _stop.Token);
             _monitor = new FileMonitor(delegate { return CurrentSettings; }, _clamd, _stop.Token);
             _usb = new RemovableDriveWatcher(delegate { return CurrentSettings; }, _stop.Token);
+            lock (_guardSettingsSync)
+            {
+                _guardSettings = _settings;
+                _guardSettingsWriteUtc = _settingsWriteUtc;
+            }
+            _ransomware = new RansomwareGuard(delegate { return GuardSettings; }, _stop.Token,
+                Path.Combine(AppPaths.DataDir, "canaries.txt"), null);
             _updater = new UpdaterLoop(delegate { return CurrentSettings; }, _stop.Token);
             _scheduled = new ScheduledScanLoop(delegate { return CurrentSettings; }, _stop.Token);
 
@@ -75,6 +89,11 @@ namespace ClamGuard
 
             _updater.Start();
             _usb.Start();
+            _ransomware.Start();
+            _ransomwareRoots = new Thread(SuperviseRansomware);
+            _ransomwareRoots.IsBackground = true;
+            _ransomwareRoots.Name = "ClamGuard anti-ransomware (carpetas)";
+            _ransomwareRoots.Start();
             _scheduled.Start();
 
             AppLog.Ok("Servicio residente en marcha.");
@@ -171,6 +190,67 @@ namespace ClamGuard
             AppLog.Info("Supervisor detenido.");
         }
 
+        private AppSettings GuardSettings
+        {
+            get
+            {
+                lock (_guardSettingsSync) { return _guardSettings ?? CurrentSettings; }
+            }
+        }
+
+        /// <summary>
+        /// Hilo propio del anti-ransomware: aplica las carpetas vigiladas y la activación
+        /// cada 10 s. Es independiente de clamd y de la protección al acceder: activar,
+        /// desactivar o cambiar carpetas no espera a que clamd arranque.
+        /// </summary>
+        private void SuperviseRansomware()
+        {
+            CancellationToken token = _stop.Token;
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    RefreshGuardSettings();
+                    _ransomware.UpdateRoots(AppPaths.EffectiveMonitorPaths(GuardSettings));
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("Anti-ransomware: " + ex.Message);
+                }
+                if (token.WaitHandle.WaitOne(TimeSpan.FromSeconds(10))) break;
+            }
+        }
+
+        // Relee settings.json para el anti-ransomware si cambió (solo lectura: no toca clamd.conf).
+        private void RefreshGuardSettings()
+        {
+            try
+            {
+                if (!File.Exists(AppPaths.SettingsFile)) return;
+                DateTime write = File.GetLastWriteTimeUtc(AppPaths.SettingsFile);
+                lock (_guardSettingsSync)
+                {
+                    if (write == _guardSettingsWriteUtc && _guardSettings != null) return;
+                }
+                AppSettings fresh = AppSettings.Load();
+                lock (_guardSettingsSync)
+                {
+                    _guardSettings = fresh;
+                    _guardSettingsWriteUtc = write;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Anti-ransomware: no se pudo recargar la configuración: " + ex.Message);
+            }
+        }
+
+        private static string ReadTextOrEmpty(string path)
+        {
+            try { return File.Exists(path) ? File.ReadAllText(path) : ""; }
+            catch { return ""; }
+        }
+
         private void ReloadSettingsIfChanged()
         {
             try
@@ -185,11 +265,14 @@ namespace ClamGuard
                 bool defenderChanged = previous == null || fresh.PauseDefender != previous.PauseDefender;
                 lock (_settingsSync) { _settings = fresh; }
                 _settingsWriteUtc = write;
+                string confBefore = ReadTextOrEmpty(AppPaths.ClamdConf);
                 ClamAv.WriteConfigs(fresh);
+                bool confChanged = ReadTextOrEmpty(AppPaths.ClamdConf) != confBefore;
 
-                if (portChanged && _clamd != null)
+                if (_clamd != null && (portChanged || confChanged))
                 {
-                    AppLog.Info("El puerto de clamd cambió; se reinicia el motor.");
+                    if (portChanged) AppLog.Info("El puerto de clamd cambió; se reinicia el motor.");
+                    else AppLog.Info("La configuración del motor cambió; se reinicia clamd.");
                     _clamd.Restart();
                 }
                 if (defenderChanged && _stop != null && !_stop.IsCancellationRequested)
@@ -213,6 +296,8 @@ namespace ClamGuard
                 if (_stop != null) _stop.Cancel();
                 if (_monitor != null) _monitor.Stop();
                 if (_usb != null) _usb.Stop();
+                if (_ransomware != null) _ransomware.Stop();
+                if (_ransomwareRoots != null) _ransomwareRoots.Join(TimeSpan.FromSeconds(5));
                 if (_updater != null) _updater.Stop();
                 if (_scheduled != null) _scheduled.Stop();
                 if (_clamd != null) _clamd.Stop();

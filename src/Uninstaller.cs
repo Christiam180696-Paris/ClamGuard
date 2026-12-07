@@ -455,6 +455,21 @@ namespace ClamGuard
                     {
                         report.AddDone("El servicio residente no estaba instalado.");
                     }
+
+                    // Con el servicio ya detenido, se retiran los archivos trampa.
+                    try
+                    {
+                        string canaryManifest = Path.Combine(AppPaths.DataDir, "canaries.txt");
+                        if (File.Exists(canaryManifest))
+                        {
+                            new CanaryStore(canaryManifest, CanaryStore.MachineTag()).RemoveAll();
+                            report.AddDone("Archivos trampa del anti-ransomware eliminados.");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        report.AddWarning("No se pudieron eliminar los archivos trampa: " + ex.Message);
+                    }
                 }
                 else
                 {

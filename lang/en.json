@@ -318,6 +318,7 @@
   "Detectar": "Detect",
   "Detectar ClamAV": "Detect ClamAV",
   "Detectar aplicaciones potencialmente no deseadas (PUA: adware, toolbars, mineros…).": "Detect potentially unwanted applications (PUA: adware, toolbars, miners…).",
+  "Protección anti-ransomware (archivos trampa): corta el programa que intente cifrarlos.": "Anti-ransomware protection (decoy files): stops the program that tries to encrypt them.",
   "Detener": "Stop",
   "Detener búsqueda": "Stop search",
   "Detener protección": "Stop protection",
