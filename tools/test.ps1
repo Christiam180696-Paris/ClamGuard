@@ -538,6 +538,44 @@ Check 'Un exe sin firma en C:\Windows\Temp no es de confianza' (-not $CF::IsTrus
 Check 'Un exe en spool\drivers\color no es de confianza' (-not $CF::IsTrustedImage((Join-Path $env:WINDIR 'System32\spool\drivers\color\x.exe'), $null))
 Check 'System32 sigue siendo de confianza' ($CF::IsTrustedImage((Join-Path $env:WINDIR 'System32\notepad.exe'), $null))
 
+Section 'Anti-ransomware: orquestador'
+$gRoot = Join-Path $work 'guard\Docs'; New-Item -ItemType Directory $gRoot -Force | Out-Null
+$cts = New-Object System.Threading.CancellationTokenSource
+$cfg = New-Object ClamGuard.AppSettings
+$guard = $null
+function Wait-Until([scriptblock]$cond, [int]$ms = 8000) { $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.ElapsedMilliseconds -lt $ms) { if (& $cond) { return $true }; Start-Sleep -Milliseconds 200 }; return $false }
+try {
+    $guard = [ClamGuard.RansomwareGuard]::ForTesting($cfg, $cts.Token, (Join-Path $work 'guard-canaries.txt'))
+    $gl = New-Object 'System.Collections.Generic.List[string]'; $gl.Add($gRoot)
+    $guard.Start(); $guard.UpdateRoots($gl)
+    $tag = [ClamGuard.CanaryStore]::MachineTag(); $gc = Join-Path $gRoot ([ClamGuard.CanaryStore]::CanaryNames($tag)[0])
+    Check 'El orquestador crea las trampas' (Test-Path $gc)
+    Remove-Item $gc -Force
+    Check 'Borrado sin actividad: se recrea sin alarma' ((Wait-Until { Test-Path $gc }) -and @($guard.RecordedAlarms()).Count -eq 0)
+    $fs = [IO.File]::Open($gc, 'Open', 'ReadWrite', 'Read')
+    try {
+        # Flush(true): con Flush() Windows no notifica el cambio hasta cerrar el archivo.
+        $fs.Write([byte[]](1..64), 0, 64); $fs.Flush($true)
+        $got = Wait-Until { @($guard.RecordedAlarms()).Count -gt 0 }
+    } finally { $fs.Dispose() }
+    Check 'Modificar una trampa produce alarma' $got
+    $first = @($guard.RecordedAlarms()) | Select-Object -First 1
+    Check 'El culpable (PowerShell, firmado) no se corta: aviso' ($got -and $first.Action -eq 'aviso' -and $first.Pid -eq $PID) ($(if ($first) { [string]$first.Action + ' ' + $first.Pid }))
+    Start-Sleep 1
+    $n0 = @($guard.RecordedAlarms()).Count
+    Set-Content (Join-Path $gRoot '!!!ClamGuard-no-tocar-OTRO.docx') 'y'; Start-Sleep 2
+    Check 'Trampa de otro equipo: ignorada' (@($guard.RecordedAlarms()).Count -eq $n0)
+    1..25 | ForEach-Object { $f = Join-Path $gRoot "f$_.jpg"; Set-Content $f 'z'; Rename-Item $f "f$_.jpg.locked" }
+    Check 'Rafaga de cambios de extension: aviso' (Wait-Until { @($guard.RecordedAlarms() | Where-Object { $_.Signature -eq 'Heuristics.ClamGuard.Ransomware.Burst' }).Count -eq 1 })
+    $cfg.AntiRansomwareEnabled = $false; $guard.UpdateRoots($gl)
+    Check 'Al desactivar se borran las trampas' (-not (Test-Path $gc))
+} catch {
+    Check 'Orquestador: sin excepciones' $false ($_.Exception.Message)
+} finally {
+    if ($guard) { $guard.Stop() }
+    $cts.Cancel()
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

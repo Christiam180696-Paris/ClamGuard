@@ -20,6 +20,7 @@ namespace ClamGuard
         private ClamdHost _clamd;
         private FileMonitor _monitor;
         private RemovableDriveWatcher _usb;
+        private RansomwareGuard _ransomware;
         private UpdaterLoop _updater;
         private ScheduledScanLoop _scheduled;
         private Thread _supervisor;
@@ -62,6 +63,8 @@ namespace ClamGuard
             _clamd = new ClamdHost(delegate { return CurrentSettings; }, _stop.Token);
             _monitor = new FileMonitor(delegate { return CurrentSettings; }, _clamd, _stop.Token);
             _usb = new RemovableDriveWatcher(delegate { return CurrentSettings; }, _stop.Token);
+            _ransomware = new RansomwareGuard(delegate { return CurrentSettings; }, _stop.Token,
+                Path.Combine(AppPaths.DataDir, "canaries.txt"), null);
             _updater = new UpdaterLoop(delegate { return CurrentSettings; }, _stop.Token);
             _scheduled = new ScheduledScanLoop(delegate { return CurrentSettings; }, _stop.Token);
 
@@ -75,6 +78,7 @@ namespace ClamGuard
 
             _updater.Start();
             _usb.Start();
+            _ransomware.Start();
             _scheduled.Start();
 
             AppLog.Ok("Servicio residente en marcha.");
@@ -165,6 +169,17 @@ namespace ClamGuard
                     AppLog.Error("Supervisor: " + ex.Message);
                 }
 
+                // Anti-ransomware: independiente de la protección al acceder y de clamd;
+                // solo depende de AntiRansomwareEnabled (UpdateRoots para y retira las trampas).
+                try
+                {
+                    _ransomware.UpdateRoots(AppPaths.EffectiveMonitorPaths(CurrentSettings));
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("Anti-ransomware: " + ex.Message);
+                }
+
                 if (token.WaitHandle.WaitOne(TimeSpan.FromSeconds(20))) break;
             }
 
@@ -222,6 +237,7 @@ namespace ClamGuard
                 if (_stop != null) _stop.Cancel();
                 if (_monitor != null) _monitor.Stop();
                 if (_usb != null) _usb.Stop();
+                if (_ransomware != null) _ransomware.Stop();
                 if (_updater != null) _updater.Stop();
                 if (_scheduled != null) _scheduled.Stop();
                 if (_clamd != null) _clamd.Stop();

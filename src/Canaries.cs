@@ -242,9 +242,18 @@ namespace ClamGuard
             return Hex(data);
         }
 
+        // Se abre compartiendo lectura, escritura y borrado para no estorbar a nadie.
+        // Si otro proceso la tiene bloqueada en exclusiva, la apertura falla y Check()
+        // la trata como modificada: ningún programa legítimo bloquea una trampa.
         private static string HashFile(string path)
         {
-            return Hex(File.ReadAllBytes(path));
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete))
+            using (MemoryStream ms = new MemoryStream())
+            {
+                fs.CopyTo(ms);
+                return Hex(ms.ToArray());
+            }
         }
 
         private static string Hex(byte[] data)
