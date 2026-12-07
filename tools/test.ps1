@@ -547,6 +547,8 @@ function Wait-Until([scriptblock]$cond, [int]$ms = 8000) { $sw = [Diagnostics.St
 try {
     $guard = [ClamGuard.RansomwareGuard]::ForTesting($cfg, $cts.Token, (Join-Path $work 'guard-canaries.txt'))
     $gl = New-Object 'System.Collections.Generic.List[string]'; $gl.Add($gRoot)
+    # Raices extra para las pruebas de verificacion (una por caso: las alarmas se agrupan por raiz).
+    $vRoots = @('V1', 'V2', 'V3') | ForEach-Object { $p = Join-Path $work ('guard' + $_); New-Item -ItemType Directory $p -Force | Out-Null; $gl.Add($p); $p }
     $guard.Start(); $guard.UpdateRoots($gl)
     $tag = [ClamGuard.CanaryStore]::MachineTag(); $gc = Join-Path $gRoot ([ClamGuard.CanaryStore]::CanaryNames($tag)[0])
     Check 'El orquestador crea las trampas' (Test-Path $gc)
@@ -567,6 +569,23 @@ try {
     Check 'Trampa de otro equipo: ignorada' (@($guard.RecordedAlarms()).Count -eq $n0)
     1..25 | ForEach-Object { $f = Join-Path $gRoot "f$_.jpg"; Set-Content $f 'z'; Rename-Item $f "f$_.jpg.locked" }
     Check 'Rafaga de cambios de extension: aviso' (Wait-Until { @($guard.RecordedAlarms() | Where-Object { $_.Signature -eq 'Heuristics.ClamGuard.Ransomware.Burst' }).Count -eq 1 })
+    # Verificacion sin vigilantes: se para la guarda para que ningun evento llegue al hilo.
+    $guard.Stop()
+    $vTrap = $vRoots | ForEach-Object { Join-Path $_ ([ClamGuard.CanaryStore]::CanaryNames($tag)[0]) }
+    $n1 = @($guard.RecordedAlarms()).Count
+    $fs = [IO.File]::Open($vTrap[0], 'Open', 'ReadWrite', 'ReadWrite'); try { $fs.Write([byte[]](1..64), 0, 64) } finally { $fs.Dispose() }
+    $guard.VerifyNow($false)
+    $va = @($guard.RecordedAlarms() | Where-Object { $_.CanaryPath -eq $vTrap[0] })
+    Check 'Verificacion: trampa modificada sin evento da alarma' (@($guard.RecordedAlarms()).Count -gt $n1 -and $va.Count -ge 1 -and $va[0].Signature -eq 'Heuristics.ClamGuard.Ransomware.Suspected' -and $va[0].Action -eq 'aviso')
+    Remove-Item $vTrap[1] -Force
+    $n2 = @($guard.RecordedAlarms()).Count
+    $guard.VerifyNow($true)
+    Check 'Verificacion tras desbordamiento: trampa borrada da alarma' (@($guard.RecordedAlarms() | Where-Object { $_.CanaryPath -eq $vTrap[1] }).Count -ge 1 -and @($guard.RecordedAlarms()).Count -gt $n2)
+    Check 'Verificacion tras desbordamiento: la trampa se recrea' (Test-Path $vTrap[1])
+    Remove-Item $vTrap[2] -Force
+    $n3 = @($guard.RecordedAlarms()).Count
+    $guard.VerifyNow($false)
+    Check 'Verificacion periodica: trampa borrada se recrea sin alarma' ((Test-Path $vTrap[2]) -and @($guard.RecordedAlarms()).Count -eq $n3)
     $cfg.AntiRansomwareEnabled = $false; $guard.UpdateRoots($gl)
     Check 'Al desactivar se borran las trampas' (-not (Test-Path $gc))
 } catch {

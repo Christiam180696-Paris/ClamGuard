@@ -77,6 +77,8 @@ namespace ClamGuard
         private volatile bool _running;
         private bool _cleared;
 
+        // _workLock serializa el trabajo del hilo (eventos, reintentos, verificación) con VerifyNow.
+        private readonly object _workLock = new object();
         private readonly object _queueSync = new object();
         private readonly Queue<FsEvent> _queue = new Queue<FsEvent>();
         private readonly AutoResetEvent _signal = new AutoResetEvent(false);
@@ -348,18 +350,18 @@ namespace ClamGuard
                         }
                         ev = _queue.Dequeue();
                     }
-                    try { ProcessEvent(ev); }
+                    try { lock (_workLock) { ProcessEvent(ev); } }
                     catch (Exception ex) { AppLog.Warn("Anti-ransomware: error al procesar un evento: " + ex.Message); }
                 }
                 if (!_running || _token.IsCancellationRequested) break;
 
-                try { RetryPendingRecreates(); }
+                try { lock (_workLock) { RetryPendingRecreates(); } }
                 catch (Exception ex) { AppLog.Warn("Anti-ransomware: reintento de trampas: " + ex.Message); }
 
                 if (DateTime.UtcNow >= nextVerify)
                 {
                     nextVerify = DateTime.UtcNow + VerifyInterval;
-                    try { Verify(); }
+                    try { lock (_workLock) { Verify(null, false); } }
                     catch (Exception ex) { AppLog.Warn("Anti-ransomware: verificación de trampas: " + ex.Message); }
                 }
             }
@@ -382,7 +384,7 @@ namespace ClamGuard
             if (ev.Kind == EventKind.Overflow)
             {
                 AppLog.Warn("Anti-ransomware: se perdieron eventos en " + ev.Root + "; se revisan las trampas.");
-                Verify();
+                Verify(ev.Root, false);
                 return;
             }
 
@@ -427,7 +429,15 @@ namespace ClamGuard
 
         private void HandleTrap(string root, string trapPath, string newPath, TrapChange change)
         {
+            HandleTrap(root, trapPath, newPath, change, false);
+        }
+
+        // assumeActivity: tras perder eventos (desbordamiento) no se sabe qué actividad hubo;
+        // se supone la suficiente para que un borrado dé alarma.
+        private void HandleTrap(string root, string trapPath, string newPath, TrapChange change, bool assumeActivity)
+        {
             int activity = _activity.Count(root, DateTime.UtcNow);
+            if (assumeActivity) activity = Math.Max(activity, RansomwareRules.DeleteActivityThreshold);
             TrapDecision decision = RansomwareRules.Decide(change, activity);
             if (decision == TrapDecision.Ignore) return;
             if (decision == TrapDecision.RecreateQuietly)
@@ -579,21 +589,50 @@ namespace ClamGuard
             }
         }
 
-        // Cada 5 min: se recolocan las que falten y se rehacen las alteradas.
-        private void Verify()
+        /// <summary>
+        /// Ejecuta ya una verificación de las trampas (también sirve a las pruebas).
+        /// Con afterOverflow, todas las raíces se tratan como si su vigilante hubiera
+        /// perdido eventos: una trampa que falte cuenta como borrado con actividad.
+        /// </summary>
+        public void VerifyNow(bool afterOverflow)
+        {
+            lock (_workLock) { Verify(null, afterOverflow); }
+        }
+
+        // Verificación (cada 5 min o tras perder eventos). Una trampa alterada sigue el mismo
+        // camino que un evento Modified (culpable, reacción y recreación). Una que falte solo
+        // da alarma si se perdieron eventos en su raíz; si no, se recoloca en silencio.
+        // Se llama con _workLock tomado.
+        private void Verify(string overflowRoot, bool allOverflowed)
         {
             List<string> roots;
             lock (_sync) { roots = new List<string>(_roots); }
             if (roots.Count == 0) return;
-            List<string> present = _store.Ensure(ExistingRoots(roots));
-            for (int i = 0; i < present.Count; i++)
+            List<string> existing = ExistingRoots(roots);
+            List<string> traps = _store.All();
+            for (int r = 0; r < existing.Count; r++)
             {
-                if (_store.Check(present[i]) == CanaryState.Modified)
+                string root = existing[r];
+                bool overflowed = allOverflowed ||
+                    (overflowRoot != null && string.Equals(Normalize(root), Normalize(overflowRoot), StringComparison.OrdinalIgnoreCase));
+                for (int i = 0; i < traps.Count; i++)
                 {
-                    AppLog.Warn("Anti-ransomware: la trampa " + present[i] + " estaba alterada; se recrea.");
-                    RecreateTrap(present[i]);
+                    if (!IsTrap(traps[i], root)) continue;
+                    CanaryState state = _store.Check(traps[i]);
+                    if (state == CanaryState.Modified)
+                    {
+                        AppLog.Warn("Anti-ransomware: la verificación encontró alterada la trampa " + traps[i] + ".");
+                        HandleTrap(root, traps[i], null, TrapChange.Modified);
+                    }
+                    else if (state == CanaryState.Missing && overflowed)
+                    {
+                        AppLog.Warn("Anti-ransomware: falta la trampa " + traps[i] + " tras perder eventos.");
+                        HandleTrap(root, traps[i], null, TrapChange.Deleted, true);
+                    }
                 }
             }
+            // Las que sigan faltando (sin desbordamiento) se recolocan en silencio.
+            _store.Ensure(existing);
         }
 
         // ------------------------------------------------------------------
