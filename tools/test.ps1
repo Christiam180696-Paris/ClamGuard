@@ -470,6 +470,35 @@ Check 'Trampa de otro equipo detectada como ajena' ($store.IsForeignCanary($fore
 $store.RemoveAll()
 Check 'RemoveAll borra las trampas propias' (-not (Test-Path $c0) -and (Test-Path $foreign))
 
+Section 'Anti-ransomware: reglas'
+$R = [ClamGuard.RansomwareRules]; $C = [ClamGuard.TrapChange]; $D = [ClamGuard.TrapDecision]
+Check 'Sin cambio real (OneDrive) no hay alarma' ($R::Decide($C::Unchanged, 50) -eq $D::Ignore)
+Check 'Trampa modificada: alarma' ($R::Decide($C::Modified, 0) -eq $D::Alarm)
+Check 'Trampa renombrada: alarma' ($R::Decide($C::Renamed, 0) -eq $D::Alarm)
+Check 'Trampa borrada sin actividad: recrear en silencio' ($R::Decide($C::Deleted, 4) -eq $D::RecreateQuietly)
+Check 'Trampa borrada con actividad: alarma' ($R::Decide($C::Deleted, 5) -eq $D::Alarm)
+Check 'Ruido: archivo temporal de Office' ($R::IsNoise('C:\d\~$informe.docx'))
+Check 'Ruido: carpeta .git' ($R::IsNoise('C:\repo\.git\index'))
+Check 'Cambio de extension' ($R::IsExtensionChange('C:\d\a.jpg', 'C:\d\a.jpg.locked'))
+Check 'Mismo nombre de extension no cuenta' (-not $R::IsExtensionChange('C:\d\a.JPG', 'C:\d\b.jpg'))
+$t0 = [DateTime]::UtcNow
+$aw = New-Object ClamGuard.ActivityWindow([TimeSpan]::FromSeconds(10))
+1..5 | ForEach-Object { $aw.Add('C:\d', $t0.AddSeconds($_)) }
+$aw.Add('C:\d', $t0.AddSeconds(-30))
+Check 'Ventana de actividad cuenta solo +-10 s' ($aw.Count('C:\d', $t0) -eq 5)
+Check 'Ventana de actividad separa raices' ($aw.Count('C:\otra', $t0) -eq 0)
+$bd = New-Object ClamGuard.BurstDetector(20, [TimeSpan]::FromSeconds(10), [TimeSpan]::FromMinutes(10))
+$hits = 0; for ($i = 0; $i -lt 40; $i++) { if ($bd.AddRename('C:\d', $t0.AddMilliseconds($i * 100))) { $hits++ } }
+Check 'Rafaga: un solo aviso dentro del cooldown' ($hits -eq 1)
+$slow = New-Object ClamGuard.BurstDetector(20, [TimeSpan]::FromSeconds(10), [TimeSpan]::FromMinutes(10))
+$h2 = 0; for ($i = 0; $i -lt 40; $i++) { if ($slow.AddRename('C:\d', $t0.AddSeconds($i))) { $h2++ } }
+Check 'Renombrados lentos no son rafaga' ($h2 -eq 0)
+$bd2 = New-Object ClamGuard.BurstDetector(20, [TimeSpan]::FromSeconds(10), [TimeSpan]::FromMinutes(10))
+for ($i = 0; $i -lt 20; $i++) { [void]$bd2.AddRename('C:\d', $t0.AddMilliseconds($i)) }
+$again = $false; for ($i = 0; $i -lt 20; $i++) { if ($bd2.AddRename('C:\d', $t0.AddMinutes(11).AddMilliseconds($i))) { $again = $true } }
+Check 'Rafaga: vuelve a avisar tras el cooldown' $again
+
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }
