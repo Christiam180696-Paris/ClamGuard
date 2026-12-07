@@ -48,7 +48,7 @@
 
 ---
 
-### Tarea 1: Ajuste `AntiRansomwareEnabled` y reinicio de `clamd` al cambiar `clamd.conf`
+### Task 1: Ajuste `AntiRansomwareEnabled` y reinicio de `clamd` al cambiar `clamd.conf`
 
 **Archivos:**
 - Modificar: `src\AppSettings.cs:45` (campo nuevo tras `MonitorAllProfiles`) y `ApplyDefaults` (`:61-73`)
@@ -92,7 +92,7 @@ git commit -m "Anti-ransomware: ajuste nuevo; clamd se reinicia si cambia clamd.
 
 ---
 
-### Tarea 2: Trampas: nombres, raíces y almacén (`CanaryStore`)
+### Task 2: Trampas: nombres, raíces y almacén (`CanaryStore`)
 
 **Archivos:**
 - Crear: `src\Canaries.cs`
@@ -157,7 +157,7 @@ Check 'RemoveAll borra las trampas propias' (-not (Test-Path $c0) -and (Test-Pat
 
 ---
 
-### Tarea 3: Reglas de decisión, ventanas de actividad y ráfagas
+### Task 3: Reglas de decisión, ventanas de actividad y ráfagas
 
 **Archivos:**
 - Crear: `src\RansomwareRules.cs`
@@ -219,7 +219,7 @@ Check 'Rafaga: vuelve a avisar tras el cooldown' $again
 
 ---
 
-### Tarea 4: Identificación del culpable y filtro de confianza (`CulpritFinder`)
+### Task 4: Identificación del culpable y filtro de confianza (`CulpritFinder`)
 
 **Archivos:**
 - Crear: `src\CulpritFinder.cs`
@@ -286,7 +286,7 @@ Check 'Explorer es de confianza silenciosa' ($CF::IsQuietTrusted((Join-Path $env
 
 ---
 
-### Tarea 5: Orquestador `RansomwareGuard`, conexión al servicio y desinstalación
+### Task 5: Orquestador `RansomwareGuard`, conexión al servicio y desinstalación
 
 **Archivos:**
 - Crear: `src\RansomwareGuard.cs`
@@ -374,7 +374,7 @@ $guard.Stop(); $cts.Cancel()
 
 ---
 
-### Tarea 6: Casilla en Ajustes, traducción y README
+### Task 6: Casilla en Ajustes, traducción y README
 
 **Archivos:**
 - Modificar: `src\SettingsDialog.cs`:
@@ -405,7 +405,7 @@ Check 'Casilla anti-ransomware traducida' ([ClamGuard.L10n]::Tr('Protección ant
 
 ---
 
-### Tarea 7: Simulador y prueba de extremo a extremo con el servicio real
+### Task 7: Simulador y prueba de extremo a extremo con el servicio real
 
 **Archivos:**
 - Crear: `tools\ransomware-sim\RansomSim.cs` (no forma parte de `build.ps1` ni del paquete)
