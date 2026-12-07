@@ -171,6 +171,12 @@ namespace ClamGuard
             AppLog.Info("Supervisor detenido.");
         }
 
+        private static string ReadTextOrEmpty(string path)
+        {
+            try { return File.Exists(path) ? File.ReadAllText(path) : ""; }
+            catch { return ""; }
+        }
+
         private void ReloadSettingsIfChanged()
         {
             try
@@ -185,11 +191,14 @@ namespace ClamGuard
                 bool defenderChanged = previous == null || fresh.PauseDefender != previous.PauseDefender;
                 lock (_settingsSync) { _settings = fresh; }
                 _settingsWriteUtc = write;
+                string confBefore = ReadTextOrEmpty(AppPaths.ClamdConf);
                 ClamAv.WriteConfigs(fresh);
+                bool confChanged = ReadTextOrEmpty(AppPaths.ClamdConf) != confBefore;
 
-                if (portChanged && _clamd != null)
+                if (_clamd != null && (portChanged || confChanged))
                 {
-                    AppLog.Info("El puerto de clamd cambió; se reinicia el motor.");
+                    if (portChanged) AppLog.Info("El puerto de clamd cambió; se reinicia el motor.");
+                    else AppLog.Info("La configuración del motor cambió; se reinicia clamd.");
                     _clamd.Restart();
                 }
                 if (defenderChanged && _stop != null && !_stop.IsCancellationRequested)

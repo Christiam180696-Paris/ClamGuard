@@ -426,6 +426,16 @@ Check 'Estado del motor descrito para la interfaz' ([ClamGuard.EngineHealth]::De
 $st2.EngineStatus = 'ok'
 Check 'Motor correcto sin aviso' ([ClamGuard.EngineHealth]::Describe($st2) -eq $null)
 
+Section 'Anti-ransomware: ajustes'
+$s = New-Object ClamGuard.AppSettings
+Check 'Anti-ransomware activado por defecto' ($s.AntiRansomwareEnabled -eq $true)
+$json = '{"ClamdPort":3310,"OnAccessEnabled":true}'
+$path = Join-Path $env:CLAMGUARD_DATA 'settings.json'
+[IO.File]::WriteAllText($path, $json)
+$loaded = [ClamGuard.AppSettings]::Load()
+Check 'Una configuracion antigua sin el campo queda activada' ($loaded.AntiRansomwareEnabled -eq $true)
+Remove-Item $path
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }
