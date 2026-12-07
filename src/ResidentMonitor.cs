@@ -83,12 +83,17 @@ namespace ClamGuard
         {
             _running = false;
             _wake.Set();
+            FileSystemWatcher[] old;
             lock (_sync)
             {
-                DisposeWatchers();
+                old = DetachWatchers();
                 _pending.Clear();
                 _ready.Clear();
+                // Sin esto, lo que estaba listo al parar no se volvía a analizar
+                // tras reactivar el análisis al acceder.
+                _inFlight.Clear();
             }
+            DisposeWatchers(old);
             for (int i = 0; i < _workers.Count; i++) _readySignal.Release();
             if (_dispatcher != null)
             {
@@ -130,11 +135,14 @@ namespace ClamGuard
             valid.Sort(StringComparer.OrdinalIgnoreCase);
             string signature = string.Join("|", valid.ToArray()).ToLowerInvariant();
 
+            FileSystemWatcher[] old = null;
+            try
+            {
             lock (_sync)
             {
                 if (!force && string.Equals(signature, _pathsSignature, StringComparison.Ordinal)) return;
                 _pathsSignature = signature;
-                DisposeWatchers();
+                old = DetachWatchers();
                 _roots.Clear();
                 _roots.AddRange(valid);
                 for (int i = 0; i < valid.Count; i++)
@@ -160,6 +168,11 @@ namespace ClamGuard
                     }
                 }
             }
+            }
+            finally
+            {
+                DisposeWatchers(old);
+            }
 
             if (valid.Count > 0)
                 AppLog.Info("Vigilando " + valid.Count + " carpeta(s) en tiempo real.");
@@ -167,25 +180,41 @@ namespace ClamGuard
                 AppLog.Warn("No hay carpetas válidas que vigilar.");
         }
 
-        private void DisposeWatchers()
+        /// <summary>Saca los vigilantes de la lista. Se llama con _sync tomado.</summary>
+        private FileSystemWatcher[] DetachWatchers()
         {
-            for (int i = 0; i < _watchers.Count; i++)
+            FileSystemWatcher[] old = _watchers.ToArray();
+            _watchers.Clear();
+            return old;
+        }
+
+        /// <summary>
+        /// Libera vigilantes FUERA de _sync: Dispose toma el candado del vigilante,
+        /// bajo el que .NET ejecuta los manejadores de eventos, y estos esperan
+        /// _sync. Liberarlos con _sync tomado provocaba un interbloqueo.
+        /// </summary>
+        private static void DisposeWatchers(FileSystemWatcher[] watchers)
+        {
+            if (watchers == null) return;
+            for (int i = 0; i < watchers.Length; i++)
             {
                 try
                 {
-                    _watchers[i].EnableRaisingEvents = false;
-                    _watchers[i].Dispose();
+                    watchers[i].EnableRaisingEvents = false;
+                    watchers[i].Dispose();
                 }
                 catch
                 {
                 }
             }
-            _watchers.Clear();
         }
 
         private void OnCreatedOrChanged(object sender, FileSystemEventArgs e)
         {
-            Enqueue(e.FullPath, true);
+            // Solo se expande una carpeta cuando se crea. Windows emite «Changed» de
+            // la carpeta cada vez que cambia algo dentro; expandirla entonces volvía a
+            // encolar todo su contenido por cada archivo nuevo (coste cuadrático).
+            Enqueue(e.FullPath, e.ChangeType == WatcherChangeTypes.Created);
         }
 
         private void OnRenamed(object sender, RenamedEventArgs e)

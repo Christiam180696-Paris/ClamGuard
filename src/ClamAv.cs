@@ -247,6 +247,12 @@ namespace ClamGuard
                 // residente sin protección. ClamGuard detiene clamd terminando
                 // su proceso, así que no necesita esa orden.
                 clamd.AppendLine("EnableShutdownCommand no");
+
+                // Al recargar firmas, clamd carga por defecto un segundo motor completo
+                // mientras sigue usando el primero: el uso de memoria se duplica
+                // (~1 GB más). Sin recarga simultánea, los análisis esperan unos
+                // segundos durante la recarga y el residente los reintenta.
+                clamd.AppendLine("ConcurrentDatabaseReload no");
             }
 
             WriteIfChanged(AppPaths.FreshclamConf, fresh.ToString());
