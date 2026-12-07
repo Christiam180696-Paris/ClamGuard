@@ -48,24 +48,26 @@ namespace ClamGuard
             Controls.Add(title);
 
             Label subtitle = new Label();
-            subtitle.Text = "Descarga la base publica de IOCs (STIX2) y busca coincidencias en procesos, archivos, dominios y registro.";
+            subtitle.Text = "Descarga la base pública de IOCs (STIX2) y busca coincidencias en procesos, archivos, dominios y registro.";
             subtitle.Font = Theme.Ui(8.75f, FontStyle.Regular);
             subtitle.ForeColor = Theme.TextSecondary;
             subtitle.BackColor = Theme.Surface;
             subtitle.AutoSize = false;
             subtitle.Location = new Point(24, 44);
-            subtitle.Size = new Size(772, 32);
+            subtitle.Size = new Size(772, 20);
+            subtitle.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(subtitle);
 
             Label concept = new Label();
             concept.Text = "Los Indicadores de Compromiso (IOC) son patrones (hashes, nombres de archivo, dominios, procesos) asociados a malware o spyware conocido. " +
-                "ClamGuard descarga listas publicas (STIX2), las actualiza y las compara con tu equipo para detectar posibles infecciones que un antivirus tradicional puede pasar por alto.";
+                "ClamGuard descarga listas públicas (STIX2), las actualiza y las compara con tu equipo para detectar posibles infecciones que un antivirus tradicional puede pasar por alto.";
             concept.Font = Theme.Ui(8.5f, FontStyle.Regular);
             concept.ForeColor = Theme.TextMuted;
             concept.BackColor = Theme.Surface;
             concept.AutoSize = false;
-            concept.Location = new Point(24, 80);
-            concept.Size = new Size(772, 44);
+            concept.Location = new Point(24, 68);
+            concept.Size = new Size(772, 48);
+            concept.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(concept);
 
             Label info = new Label();
@@ -74,7 +76,7 @@ namespace ClamGuard
             info.ForeColor = Theme.TextMuted;
             info.BackColor = Theme.Surface;
             info.AutoSize = true;
-            info.Location = new Point(24, 82);
+            info.Location = new Point(24, 122);
             Controls.Add(info);
 
             _lblStatus = new Label();
@@ -83,13 +85,13 @@ namespace ClamGuard
             _lblStatus.ForeColor = Theme.TextSecondary;
             _lblStatus.BackColor = Theme.Surface;
             _lblStatus.AutoSize = false;
-            _lblStatus.Location = new Point(24, 152);
+            _lblStatus.Location = new Point(24, 146);
             _lblStatus.Size = new Size(772, 20);
             Controls.Add(_lblStatus);
 
             _bar = new ProgressBarEx();
             _bar.BackColor = Theme.Surface;
-            _bar.Location = new Point(24, 176);
+            _bar.Location = new Point(24, 170);
             _bar.Size = new Size(772, 8);
             _bar.IsIndeterminate = true;
             _bar.Visible = false;
@@ -100,7 +102,7 @@ namespace ClamGuard
             _btnUpdate.Style = ButtonStyle.Primary;
             _btnUpdate.BackColor = Theme.Surface;
             _btnUpdate.Size = new Size(150, 34);
-            _btnUpdate.Location = new Point(24, 196);
+            _btnUpdate.Location = new Point(24, 188);
             _btnUpdate.Click += Update_Click;
             Controls.Add(_btnUpdate);
 
@@ -109,35 +111,35 @@ namespace ClamGuard
             _btnScan.Style = ButtonStyle.Secondary;
             _btnScan.BackColor = Theme.Surface;
             _btnScan.Size = new Size(170, 34);
-            _btnScan.Location = new Point(186, 196);
+            _btnScan.Location = new Point(186, 188);
             _btnScan.Click += Scan_Click;
             Controls.Add(_btnScan);
 
             _btnCancel = new RoundedButton();
-            _btnCancel.Text = "Detener busqueda";
+            _btnCancel.Text = "Detener búsqueda";
             _btnCancel.Style = ButtonStyle.Secondary;
             _btnCancel.BackColor = Theme.Surface;
-            _btnCancel.Size = new Size(150, 34);
-            _btnCancel.Location = new Point(368, 196);
+            _btnCancel.Size = new Size(170, 34);
+            _btnCancel.Location = new Point(368, 188);
             _btnCancel.Click += Cancel_Click;
             _btnCancel.Enabled = false;
             Controls.Add(_btnCancel);
 
             _results = new ListBox();
             _results.Font = Theme.Ui(8.5f, FontStyle.Regular);
-            _results.Location = new Point(24, 242);
-            _results.Size = new Size(772, 360);
+            _results.Location = new Point(24, 234);
+            _results.Size = new Size(772, 346);
             _results.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(_results);
 
             Label note = new Label();
-            note.Text = "La busqueda revisa procesos en ejecucion, archivos en Escritorio/Documentos/Temp/Inicio, cache DNS y claves de inicio del registro.";
+            note.Text = "La búsqueda revisa los procesos en ejecución, los archivos del Escritorio, Documentos, Temp e Inicio, la caché DNS y las claves de inicio del registro.";
             note.Font = Theme.Ui(8.25f, FontStyle.Regular);
             note.ForeColor = Theme.TextMuted;
             note.BackColor = Theme.Surface;
             note.AutoSize = false;
-            note.Location = new Point(24, 610);
-            note.Size = new Size(772, 28);
+            note.Location = new Point(24, 586);
+            note.Size = new Size(772, 30);
             note.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(note);
         }
@@ -216,12 +218,12 @@ namespace ClamGuard
                             (string.IsNullOrEmpty(m.Source) ? string.Empty : " (" + m.Source + ")"));
                     }
                 }
-                _lblStatus.Text = "Busqueda completada: " + (matches == null ? 0 : matches.Count) + " coincidencia(s).";
+                _lblStatus.Text = "Búsqueda completada: " + (matches == null ? 0 : matches.Count) + " coincidencia(s).";
             }
             else if (_cts != null && _cts.IsCancellationRequested)
             {
-                _lblStatus.Text = "Busqueda cancelada por el usuario.";
-                _results.Items.Add("Busqueda cancelada.");
+                _lblStatus.Text = "Búsqueda cancelada por el usuario.";
+                _results.Items.Add("Búsqueda cancelada.");
             }
 
             if (_cts != null) { _cts.Dispose(); _cts = null; }

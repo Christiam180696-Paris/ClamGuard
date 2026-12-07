@@ -426,7 +426,7 @@ namespace ClamGuard
             int step = 0;
 
             step++;
-            Report(progress, "Analizando procesos en ejecucion...", step * 25, true);
+            Report(progress, "Analizando procesos en ejecución...", step * 25, true);
             try
             {
                 Process[] procs = Process.GetProcesses();
@@ -437,7 +437,7 @@ namespace ClamGuard
                     try
                     {
                         string name = p.ProcessName;
-                        Report(progress, "Analizando procesos en ejecucion...", 25, true, name + " (PID " + p.Id + ")");
+                        Report(progress, "Analizando procesos en ejecución...", 25, true, name + " (PID " + p.Id + ")");
                         CheckIndicator(matches, byType, "process:name", name, "Proceso: " + name + " (PID " + p.Id + ")", indicators);
                         try
                         {
@@ -571,8 +571,8 @@ namespace ClamGuard
             }
             catch { }
 
-            Report(progress, "Busqueda de IOCs completada.", 100, false);
-            Emit(log, LogLevel.Info, "Busqueda de IOCs finalizada: " + matches.Count + " coincidencia(s).");
+            Report(progress, "Búsqueda de IOCs completada.", 100, false);
+            Emit(log, LogLevel.Info, "Búsqueda de IOCs finalizada: " + matches.Count + " coincidencia(s).");
             return matches;
         }
 

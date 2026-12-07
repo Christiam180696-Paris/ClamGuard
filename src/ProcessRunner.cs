@@ -315,7 +315,10 @@ namespace ClamGuard
         {
             // La salida se fuerza a UTF-8 para leer bien rutas con acentos.
             // Sin barras de progreso (ensucian la salida de error) y en UTF-8.
-            string full = "$ProgressPreference = 'SilentlyContinue'\r\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n" + script;
+            // Los errores que detienen el script se escriben como texto en la salida
+            // de error (si no, PowerShell los envía serializados en CLIXML).
+            string full = "$ProgressPreference = 'SilentlyContinue'\r\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n" +
+                "try {\r\n" + script + "\r\n} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }";
             string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(full));
             // -OutputFormat Text: los errores llegan como texto legible y no en CLIXML.
             return "-NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand " + encoded;
@@ -330,7 +333,7 @@ namespace ClamGuard
             CancellationToken token, List<string> allLines)
         {
             object sync = new object();
-            return Proc.RunStreaming("powershell.exe", EncodedArguments(script), null, timeoutMs, token,
+            ProcessResult result = Proc.RunStreaming("powershell.exe", EncodedArguments(script), null, timeoutMs, token,
                 delegate(string line, bool isError)
                 {
                     if (!isError && allLines != null)
@@ -338,6 +341,32 @@ namespace ClamGuard
                         lock (sync) { allLines.Add(line); }
                     }
                 }, environment);
+            result.Error = CleanClixml(result.Error);
+            return result;
+        }
+
+        /// <summary>
+        /// Convierte la salida de error serializada de PowerShell (CLIXML) en
+        /// texto legible; si no es CLIXML, la devuelve tal cual.
+        /// </summary>
+        public static string CleanClixml(string error)
+        {
+            if (string.IsNullOrEmpty(error) || error.IndexOf("#< CLIXML", StringComparison.Ordinal) < 0) return error;
+            StringBuilder sb = new StringBuilder();
+            System.Text.RegularExpressions.MatchCollection parts = System.Text.RegularExpressions.Regex.Matches(
+                error, "<S S=\"Error\">(.*?)</S>", System.Text.RegularExpressions.RegexOptions.Singleline);
+            foreach (System.Text.RegularExpressions.Match m in parts)
+            {
+                string text = m.Groups[1].Value.Replace("_x000D_", string.Empty).Replace("_x000A_", " ")
+                    .Replace("&lt;", "<").Replace("&gt;", ">").Replace("&quot;", "\"").Replace("&amp;", "&");
+                sb.Append(text);
+            }
+            string clean = System.Text.RegularExpressions.Regex.Replace(sb.ToString(), "\\s+", " ").Trim();
+            // La primera frase basta: el resto es la posición en el script.
+            int cut = clean.IndexOf(" En línea:", StringComparison.OrdinalIgnoreCase);
+            if (cut < 0) cut = clean.IndexOf(" At line:", StringComparison.OrdinalIgnoreCase);
+            if (cut > 0) clean = clean.Substring(0, cut).Trim();
+            return clean.Length == 0 ? error : clean;
         }
     }
 }

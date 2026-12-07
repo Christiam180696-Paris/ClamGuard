@@ -119,7 +119,7 @@ namespace ClamGuard
                     UpdateInfo info = UpdateChecker.Check();
                     if (info != null && !IsDisposed)
                     {
-                        LogFromAnyThread(LogLevel.Ok, "Nueva version disponible: " + info.Version);
+                        LogFromAnyThread(LogLevel.Ok, "Nueva versión disponible: " + info.Version);
                         BeginInvoke(new Action(delegate { OfferUpdate(info); }));
                     }
                     else
@@ -473,9 +473,21 @@ namespace ClamGuard
             SuspendLayout();
             Text = L10n.T("ClamGuard — Antivirus ClamAV");
             BackColor = Theme.Background;
-            ClientSize = new Size(1100, 780);
-            MinimumSize = new Size(980, 700);
+            ClientSize = new Size(1100, 800);
+            MinimumSize = new Size(980, 640);
             StartPosition = FormStartPosition.CenterScreen;
+            // En pantallas pequeñas (por ejemplo, 1366x768) la ventana no se sale:
+            // se ajusta al área de trabajo y el registro de actividad se encoge.
+            try
+            {
+                Rectangle area = Screen.PrimaryScreen.WorkingArea;
+                Size outer = SizeFromClientSize(ClientSize);
+                if (outer.Height > area.Height || outer.Width > area.Width)
+                    Size = new Size(Math.Min(outer.Width, area.Width), Math.Min(outer.Height, area.Height));
+            }
+            catch
+            {
+            }
             Font = Theme.Ui(9f, FontStyle.Regular);
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96F, 96F);
@@ -492,7 +504,7 @@ namespace ClamGuard
             _root.RowCount = 4;
             _root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             _root.RowStyles.Add(new RowStyle(SizeType.Absolute, 0f));
-            _root.RowStyles.Add(new RowStyle(SizeType.Absolute, 246f));
+            _root.RowStyles.Add(new RowStyle(SizeType.Absolute, CardHeight * 2 + 12));
             _root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             _root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28f));
 
@@ -503,30 +515,33 @@ namespace ClamGuard
             cards.Dock = DockStyle.Fill;
             cards.BackColor = Theme.Background;
             cards.Margin = new Padding(0);
-            cards.ColumnCount = 6;
-            cards.RowCount = 1;
-            for (int i = 0; i < 6; i++)
-                cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 16.666f));
-            cards.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            // 3 columnas x 2 filas: con 6 columnas las tarjetas eran tan estrechas
+            // que títulos, descripciones y botones se cortaban (más aún en inglés).
+            cards.ColumnCount = 3;
+            cards.RowCount = 2;
+            for (int i = 0; i < 3; i++)
+                cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.333f));
+            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, CardHeight + 12));
+            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, CardHeight));
 
             CardPanel scanCard = BuildScanCard();
-            scanCard.Margin = new Padding(0, 0, 8, 0);
+            scanCard.Margin = new Padding(0, 0, 10, 12);
             CardPanel residentCard = BuildResidentCard();
-            residentCard.Margin = new Padding(0, 0, 8, 0);
+            residentCard.Margin = new Padding(0, 0, 10, 12);
             CardPanel signatureCard = BuildSignatureCard();
-            signatureCard.Margin = new Padding(0, 0, 8, 0);
+            signatureCard.Margin = new Padding(0, 0, 0, 12);
             CardPanel iocCard = BuildIocCard();
-            iocCard.Margin = new Padding(0, 0, 8, 0);
+            iocCard.Margin = new Padding(0, 0, 10, 0);
             CardPanel firewallCard = BuildFirewallCard();
-            firewallCard.Margin = new Padding(0, 0, 8, 0);
+            firewallCard.Margin = new Padding(0, 0, 10, 0);
             CardPanel auditCard = BuildAuditCard();
             auditCard.Margin = new Padding(0, 0, 0, 0);
             cards.Controls.Add(scanCard, 0, 0);
             cards.Controls.Add(residentCard, 1, 0);
             cards.Controls.Add(signatureCard, 2, 0);
-            cards.Controls.Add(iocCard, 3, 0);
-            cards.Controls.Add(firewallCard, 4, 0);
-            cards.Controls.Add(auditCard, 5, 0);
+            cards.Controls.Add(iocCard, 0, 1);
+            cards.Controls.Add(firewallCard, 1, 1);
+            cards.Controls.Add(auditCard, 2, 1);
             _root.Controls.Add(cards, 0, 1);
 
             CardPanel activity = BuildActivityCard();
@@ -654,6 +669,11 @@ namespace ClamGuard
             return banner;
         }
 
+        private const int CardHeight = 192;
+        private const int CardStatusTop = 88;
+        private const int CardButtonTop = 112;
+        private const int CardLinkTop = 160;
+
         private CardPanel CreateBaseCard(string glyph, Color badgeColor, Color glyphColor,
             string title, string description, out Label status)
         {
@@ -673,28 +693,32 @@ namespace ClamGuard
 
             Label lblTitle = MakeLabel(title, 12f, FontStyle.Bold, Theme.TextPrimary);
             lblTitle.BackColor = Theme.Surface;
-            lblTitle.Location = new Point(20, 68);
+            lblTitle.AutoSize = false;
+            lblTitle.Location = new Point(74, 16);
+            lblTitle.Height = 24;
             card.Controls.Add(lblTitle);
 
             Label lblDescription = MakeLabel(description, 8.75f, FontStyle.Regular, Theme.TextSecondary);
             lblDescription.BackColor = Theme.Surface;
             lblDescription.AutoSize = false;
-            lblDescription.Location = new Point(20, 96);
-            lblDescription.Height = 38;
+            lblDescription.Location = new Point(74, 42);
+            lblDescription.Height = 36;
             card.Controls.Add(lblDescription);
 
             status = MakeLabel(string.Empty, 8.5f, FontStyle.Regular, Theme.TextMuted);
             status.BackColor = Theme.Surface;
             status.AutoSize = false;
-            status.Location = new Point(20, 135);
+            status.Location = new Point(20, CardStatusTop);
             status.Height = 20;
+            status.AutoEllipsis = true;
             card.Controls.Add(status);
 
             Label resizableStatus = status;
             card.Resize += delegate
             {
                 int width = Math.Max(100, card.ClientSize.Width - 40);
-                lblDescription.Width = width;
+                lblTitle.Width = Math.Max(80, card.ClientSize.Width - 94);
+                lblDescription.Width = Math.Max(80, card.ClientSize.Width - 94);
                 resizableStatus.Width = width;
             };
             return card;
@@ -711,7 +735,7 @@ namespace ClamGuard
             _btnQuick = new RoundedButton();
             _btnQuick.Text = L10n.T("Análisis rápido");
             _btnQuick.Style = ButtonStyle.Primary;
-            _btnQuick.Location = new Point(20, 160);
+            _btnQuick.Location = new Point(20, CardButtonTop);
             _btnQuick.Height = 38;
             _btnQuick.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _btnQuick.Click += QuickScan_Click;
@@ -719,13 +743,16 @@ namespace ClamGuard
 
             _lnkChoose = Links.Create("Elegir otra carpeta…", ChooseFolder_Click);
             _lnkChoose.BackColor = Theme.Surface;
-            _lnkChoose.Location = new Point(20, 201);
+            _lnkChoose.Location = new Point(20, CardLinkTop);
             card.Controls.Add(_lnkChoose);
 
             LinkLabel memory = Links.Create("Analizar memoria", delegate { MemoryScan(); });
             memory.BackColor = Theme.Surface;
-            memory.Location = new Point(20, 222);
+            memory.Location = new Point(_lnkChoose.Right + 18, CardLinkTop);
             card.Controls.Add(memory);
+            // Los dos enlaces van en la misma línea; si el primero cambia de ancho
+            // (por ejemplo, al traducirlo), el segundo se recoloca.
+            _lnkChoose.SizeChanged += delegate { memory.Left = _lnkChoose.Right + 18; };
 
             card.Resize += delegate { _btnQuick.Width = Math.Max(100, card.ClientSize.Width - 40); };
             return card;
@@ -740,14 +767,14 @@ namespace ClamGuard
 
             _pillResident = new StatusPill();
             _pillResident.BackColor = Theme.Surface;
-            _pillResident.Location = new Point(20, 134);
+            _pillResident.Location = new Point(20, CardStatusTop - 1);
             _pillResident.SetState("No instalada", Color.FromArgb(248, 250, 252), Theme.TextMuted, Theme.Border);
             card.Controls.Add(_pillResident);
 
             _btnResident = new RoundedButton();
             _btnResident.Text = L10n.T("Instalar residente");
             _btnResident.Style = ButtonStyle.Primary;
-            _btnResident.Location = new Point(20, 160);
+            _btnResident.Location = new Point(20, CardButtonTop);
             _btnResident.Height = 38;
             _btnResident.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _btnResident.Click += Resident_Click;
@@ -755,7 +782,7 @@ namespace ClamGuard
 
             _lnkFolders = Links.Create("Configurar carpetas vigiladas", delegate { ShowSettings(1); });
             _lnkFolders.BackColor = Theme.Surface;
-            _lnkFolders.Location = new Point(20, 201);
+            _lnkFolders.Location = new Point(20, CardLinkTop);
             card.Controls.Add(_lnkFolders);
 
             card.Resize += delegate { _btnResident.Width = Math.Max(100, card.ClientSize.Width - 40); };
@@ -772,7 +799,7 @@ namespace ClamGuard
             _btnSignatures = new RoundedButton();
             _btnSignatures.Text = L10n.T("Comprobar y actualizar");
             _btnSignatures.Style = ButtonStyle.Primary;
-            _btnSignatures.Location = new Point(20, 160);
+            _btnSignatures.Location = new Point(20, CardButtonTop);
             _btnSignatures.Height = 38;
             _btnSignatures.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _btnSignatures.Click += Signatures_Click;
@@ -780,7 +807,7 @@ namespace ClamGuard
 
             _lnkSigInfo = Links.Create("Ver detalles de las firmas", delegate { ShowSignatureDetails(); });
             _lnkSigInfo.BackColor = Theme.Surface;
-            _lnkSigInfo.Location = new Point(20, 201);
+            _lnkSigInfo.Location = new Point(20, CardLinkTop);
             card.Controls.Add(_lnkSigInfo);
 
             card.Resize += delegate { _btnSignatures.Width = Math.Max(100, card.ClientSize.Width - 40); };
@@ -797,7 +824,7 @@ namespace ClamGuard
             _btnIoc = new RoundedButton();
             _btnIoc.Text = L10n.T("Buscar IOCs");
             _btnIoc.Style = ButtonStyle.Primary;
-            _btnIoc.Location = new Point(20, 160);
+            _btnIoc.Location = new Point(20, CardButtonTop);
             _btnIoc.Height = 38;
             _btnIoc.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _btnIoc.Click += delegate { ShowIoc(); };
@@ -805,7 +832,7 @@ namespace ClamGuard
 
             LinkLabel selfTest = Links.Create("Autodiagnóstico", delegate { ShowSelfTest(); });
             selfTest.BackColor = Theme.Surface;
-            selfTest.Location = new Point(20, 201);
+            selfTest.Location = new Point(20, CardLinkTop);
             card.Controls.Add(selfTest);
 
             card.Resize += delegate { _btnIoc.Width = Math.Max(100, card.ClientSize.Width - 40); };
@@ -822,7 +849,7 @@ namespace ClamGuard
             _btnFirewall = new RoundedButton();
             _btnFirewall.Text = L10n.T("Abrir cortafuegos");
             _btnFirewall.Style = ButtonStyle.Primary;
-            _btnFirewall.Location = new Point(20, 160);
+            _btnFirewall.Location = new Point(20, CardButtonTop);
             _btnFirewall.Height = 38;
             _btnFirewall.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _btnFirewall.Click += delegate { ShowFirewall(); };
@@ -842,7 +869,7 @@ namespace ClamGuard
             _btnAudit = new RoundedButton();
             _btnAudit.Text = "Abrir auditoría";
             _btnAudit.Style = ButtonStyle.Primary;
-            _btnAudit.Location = new Point(20, 160);
+            _btnAudit.Location = new Point(20, CardButtonTop);
             _btnAudit.Height = 38;
             _btnAudit.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _btnAudit.Click += delegate { ShowAudit(); };
@@ -850,7 +877,7 @@ namespace ClamGuard
 
             LinkLabel history = Links.Create("Historial de amenazas", delegate { ShowHistory(); });
             history.BackColor = Theme.Surface;
-            history.Location = new Point(20, 201);
+            history.Location = new Point(20, CardLinkTop);
             card.Controls.Add(history);
 
             card.Resize += delegate { _btnAudit.Width = Math.Max(100, card.ClientSize.Width - 40); };
@@ -2049,7 +2076,7 @@ namespace ClamGuard
                     "Actualizaciones", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            AppendLog(LogLevel.Ok, "Nueva version disponible: " + info.Version);
+            AppendLog(LogLevel.Ok, "Nueva versión disponible: " + info.Version);
             OfferUpdate(info);
         }
 
@@ -2170,17 +2197,22 @@ namespace ClamGuard
                     "ClamAV es software libre de Cisco Talos. ClamGuard no incluye el motor ni " +
                     "las firmas: los descarga desde sus fuentes oficiales.\n\n" +
                     "Mientras el residente está activo, ClamGuard muestra un icono en el área de " +
-                    "notificación, añade exclusiones para sus carpetas y pausa Windows Defender si " +
-                    "es posible. Al detener el residente, Windows Defender se reactiva.";
+                    "notificación y añade exclusiones para sus carpetas en Windows Defender. Si activas la " +
+                    "opción en Configuración, también lo pausa y lo reactiva al detener el residente.";
                 body.Font = Theme.Ui(9f, FontStyle.Regular);
                 body.ForeColor = Theme.TextSecondary;
                 body.BackColor = Theme.Surface;
                 body.AutoSize = false;
                 body.Location = new Point(24, 60);
-                body.Size = new Size(472, 150);
+                // La altura se calcula con el texto ya traducido, para que no se corte
+                // en ningún idioma.
+                body.Text = L10n.Tr(body.Text);
+                Size needed = TextRenderer.MeasureText(body.Text, body.Font, new Size(472, int.MaxValue),
+                    TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+                body.Size = new Size(472, needed.Height + 6);
                 about.Controls.Add(body);
 
-                int y = 218;
+                int y = body.Bottom + 14;
                 AddAboutLink(about, "GitHub", "https://github.com/davidcasascompetenciadigital-prog", ref y);
                 AddAboutLink(about, "YouTube", "https://www.youtube.com/@Competencia_Digital", ref y);
                 AddAboutLink(about, "Twitch", "https://www.twitch.tv/davidcasasm", ref y);
@@ -2190,8 +2222,9 @@ namespace ClamGuard
                 close.Style = ButtonStyle.Secondary;
                 close.BackColor = Theme.Surface;
                 close.Size = new Size(104, 34);
-                close.Location = new Point(400, 300);
+                close.Location = new Point(400, y + 10);
                 close.Click += delegate { about.Close(); };
+                about.ClientSize = new Size(520, close.Bottom + 20);
                 about.Controls.Add(close);
                 about.AcceptButton = close;
                 about.CancelButton = close;

@@ -25,9 +25,9 @@ namespace ClamGuard
         private void BuildUi()
         {
             Text = L10n.T("Cortafuegos de Windows");
-            ClientSize = new Size(760, 620);
+            ClientSize = new Size(760, 720);
             FormBorderStyle = FormBorderStyle.Sizable;
-            MinimumSize = new Size(700, 560);
+            MinimumSize = new Size(700, 680);
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Theme.Surface;
             Font = Theme.Ui(9f, FontStyle.Regular);
@@ -54,7 +54,7 @@ namespace ClamGuard
             _rtbStatus = new RichTextBox();
             _rtbStatus.Font = new Font("Consolas", 8.5f, FontStyle.Regular);
             _rtbStatus.Location = new Point(24, 68);
-            _rtbStatus.Size = new Size(712, 150);
+            _rtbStatus.Size = new Size(712, 128);
             _rtbStatus.BackColor = Theme.ConsoleBack;
             _rtbStatus.ForeColor = Theme.ConsoleText;
             _rtbStatus.ReadOnly = true;
@@ -63,8 +63,8 @@ namespace ClamGuard
             Controls.Add(_rtbStatus);
 
             _tabs = new TabControl();
-            _tabs.Location = new Point(24, 224);
-            _tabs.Size = new Size(712, 340);
+            _tabs.Location = new Point(24, 204);
+            _tabs.Size = new Size(712, 460);
             _tabs.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(_tabs);
 
@@ -108,11 +108,11 @@ namespace ClamGuard
             resetDefaults.Location = new Point(420, 28);
             resetDefaults.Click += delegate
             {
-                if (Msg.Show(this, "Se restaurara la configuracion por defecto del cortafuegos. Continuar?",
+                if (Msg.Show(this, "Se restaurará la configuración predeterminada del cortafuegos. ¿Continuar?",
                     "Cortafuegos", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
                 string error;
                 if (FirewallState.ResetToDefaults(out error))
-                    Msg.Show(this, "Configuracion restaurada.", "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    Msg.Show(this, "Configuración restaurada.", "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 else
                     Msg.Show(this, error, "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 RefreshStatus();
@@ -120,7 +120,7 @@ namespace ClamGuard
             modeTab.Controls.Add(resetDefaults);
 
             Label modeNote = new Label();
-            modeNote.Text = L10n.T("Normal: bloquea entrada, permite salida. Permitir salidas: permite todo saliente. Bloquear todo: bloquea entrada y salida (solo excepciones). Desactivado: permite todo.");
+            modeNote.Text = L10n.T("Normal: bloquea las conexiones entrantes y permite las salientes. Bloquear todo: bloquea entrada y salida (solo las excepciones que añadas). Permitir todo: deja pasar todo el tráfico, no recomendado.");
             modeNote.Font = Theme.Ui(8.25f, FontStyle.Regular);
             modeNote.ForeColor = Theme.TextMuted;
             modeNote.BackColor = Theme.Surface;
@@ -137,11 +137,14 @@ namespace ClamGuard
             _lstPrograms = new ListBox();
             _lstPrograms.Location = new Point(0, 0);
             _lstPrograms.Size = new Size(500, 360);
-            _lstPrograms.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left;
+            _lstPrograms.IntegralHeight = false;
             progTab.Controls.Add(_lstPrograms);
+            // La lista ocupa el alto de la pestaña (con anclaje se calculaba con el
+            // tamaño inicial de la pestaña y se salía por abajo).
+            progTab.Resize += delegate { _lstPrograms.Height = Math.Max(60, progTab.ClientSize.Height - progTab.Padding.Vertical); };
 
             RoundedButton addProg = new RoundedButton();
-            addProg.Text = L10n.T("Anadir programa");
+            addProg.Text = L10n.T("Añadir programa");
             addProg.Style = ButtonStyle.Primary;
             addProg.BackColor = Theme.Surface;
             addProg.Size = new Size(160, 34);
@@ -166,7 +169,8 @@ namespace ClamGuard
             _lstPorts = new ListBox();
             _lstPorts.Location = new Point(0, 0);
             _lstPorts.Size = new Size(500, 360);
-            _lstPorts.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left;
+            _lstPorts.IntegralHeight = false;
+            portTab.Resize += delegate { _lstPorts.Height = Math.Max(60, portTab.ClientSize.Height - portTab.Padding.Vertical); };
             portTab.Controls.Add(_lstPorts);
 
             Label portLabel = new Label();
@@ -224,7 +228,7 @@ namespace ClamGuard
 
             Label descLabel = new Label();
             descLabel.Name = "desc";
-            descLabel.Text = L10n.T("Descripcion: -");
+            descLabel.Text = L10n.T("Descripción: -");
             descLabel.Font = Theme.Ui(8.25f, FontStyle.Regular);
             descLabel.ForeColor = Theme.TextMuted;
             descLabel.BackColor = Theme.Surface;
@@ -239,11 +243,11 @@ namespace ClamGuard
                 if (int.TryParse(_txtPort.Text, out p))
                 {
                     string desc = PortDescription(p);
-                    descLabel.Text = L10n.T("Descripcion: ") + (string.IsNullOrEmpty(desc) ? "Puerto personalizado" : desc);
+                    descLabel.Text = L10n.T("Descripción: ") + (string.IsNullOrEmpty(desc) ? "Puerto personalizado" : desc);
                 }
                 else
                 {
-                    descLabel.Text = L10n.T("Descripcion: -");
+                    descLabel.Text = L10n.T("Descripción: -");
                 }
             };
 
@@ -315,7 +319,7 @@ namespace ClamGuard
             close.Style = ButtonStyle.Secondary;
             close.BackColor = Theme.Surface;
             close.Size = new Size(104, 34);
-            close.Location = new Point(632, 572);
+            close.Location = new Point(632, 674);
             close.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             close.Click += delegate { Close(); };
             Controls.Add(close);
@@ -407,7 +411,7 @@ namespace ClamGuard
             int port;
             if (!int.TryParse(_txtPort.Text, out port))
             {
-                Msg.Show(this, L10n.T("Puerto invalido."), "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Show(this, L10n.T("Puerto inválido."), "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             string proto = "TCP";
@@ -509,7 +513,7 @@ namespace ClamGuard
             int port;
             if (!int.TryParse(_txtPort.Text, out port))
             {
-                Msg.Show(this, L10n.T("Puerto invalido."), "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Show(this, L10n.T("Puerto inválido."), "Cortafuegos", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             string name = "CG-Port-" + port + "-" + proto.SelectedItem;

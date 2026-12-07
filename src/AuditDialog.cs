@@ -25,7 +25,7 @@ namespace ClamGuard
 
         private void BuildUi()
         {
-            Text = "Auditoria de archivos";
+            Text = "Auditoría de archivos";
             ClientSize = new Size(820, 620);
             FormBorderStyle = FormBorderStyle.Sizable;
             MinimumSize = new Size(760, 560);
@@ -34,7 +34,7 @@ namespace ClamGuard
             Font = Theme.Ui(9f, FontStyle.Regular);
 
             Label title = new Label();
-            title.Text = "Auditoria de archivos de Windows";
+            title.Text = "Auditoría de archivos de Windows";
             title.Font = Theme.Ui(14f, FontStyle.Bold);
             title.ForeColor = Theme.TextPrimary;
             title.BackColor = Theme.Surface;
@@ -113,14 +113,14 @@ namespace ClamGuard
             Controls.Add(_chkWrite);
 
             _chkExecute = new CheckBox();
-            _chkExecute.Text = "Ejecucion";
+            _chkExecute.Text = "Ejecución";
             _chkExecute.Checked = true;
             _chkExecute.Location = new Point(410, 154);
             _chkExecute.AutoSize = true;
             Controls.Add(_chkExecute);
 
             RoundedButton enablePolicy = new RoundedButton();
-            enablePolicy.Text = "Activar auditoria";
+            enablePolicy.Text = "Activar auditoría";
             enablePolicy.Style = ButtonStyle.Primary;
             enablePolicy.BackColor = Theme.Surface;
             enablePolicy.Size = new Size(150, 34);
@@ -129,7 +129,7 @@ namespace ClamGuard
             Controls.Add(enablePolicy);
 
             RoundedButton disablePolicy = new RoundedButton();
-            disablePolicy.Text = "Desactivar auditoria";
+            disablePolicy.Text = "Desactivar auditoría";
             disablePolicy.Style = ButtonStyle.Secondary;
             disablePolicy.BackColor = Theme.Surface;
             disablePolicy.Size = new Size(160, 34);
@@ -191,7 +191,7 @@ namespace ClamGuard
         private void RefreshStatus()
         {
             bool enabled = Audit.IsPolicyEnabled();
-            _lblStatus.Text = enabled ? "Auditoria activa" : "Auditoria desactivada";
+            _lblStatus.Text = enabled ? "Auditoría activa" : "Auditoría desactivada";
             if (!Audit.IsElevated)
                 _lblStatus.Text += " (sin permisos de administrador)";
         }
@@ -210,14 +210,14 @@ namespace ClamGuard
         {
             if (!Audit.IsElevated)
             {
-                Msg.Show(this, "Se necesitan permisos de administrador.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Show(this, "Se necesitan permisos de administrador.", "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             string error;
             if (Audit.EnablePolicy(out error))
-                Msg.Show(this, "Auditoria activada.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Msg.Show(this, "Auditoría activada.", "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Information);
             else
-                Msg.Show(this, error, "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Error);
             RefreshStatus();
         }
 
@@ -225,14 +225,14 @@ namespace ClamGuard
         {
             if (!Audit.IsElevated)
             {
-                Msg.Show(this, "Se necesitan permisos de administrador.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Show(this, "Se necesitan permisos de administrador.", "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             string error;
             if (Audit.DisablePolicy(out error))
-                Msg.Show(this, "Auditoria desactivada.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Msg.Show(this, "Auditoría desactivada.", "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Information);
             else
-                Msg.Show(this, error, "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Error);
             RefreshStatus();
         }
 
@@ -240,7 +240,7 @@ namespace ClamGuard
         {
             if (!Audit.IsElevated)
             {
-                Msg.Show(this, "Se necesitan permisos de administrador.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Show(this, "Se necesitan permisos de administrador.", "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             string path = _txtPath.Text;
@@ -248,9 +248,9 @@ namespace ClamGuard
             string rights = GetRights();
             string error;
             if (Audit.SetSacl(path, account, rights, true, out error))
-                Msg.Show(this, "Auditoria aplicada a la carpeta.", "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Msg.Show(this, "Auditoría aplicada a la carpeta.", "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Information);
             else
-                Msg.Show(this, error, "Auditoria", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Msg.Show(this, error, "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
 
         private void ReadEvents_Click(object sender, EventArgs e)

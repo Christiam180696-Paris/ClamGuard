@@ -64,12 +64,17 @@ namespace ClamGuard
             };
             bottom.Controls.Add(copy);
 
-            bottom.Resize += delegate
+            // Se coloca también al crearse: el panel ya tiene su tamaño definitivo y
+            // el evento Resize no vuelve a saltar (los botones quedaban amontonados).
+            EventHandler place = delegate
             {
                 close.Location = new Point(bottom.Width - close.Width - 18, 12);
                 copy.Location = new Point(close.Left - copy.Width - 8, 12);
             };
+            bottom.Resize += place;
+            place(null, EventArgs.Empty);
             CancelButton = close;
+            Shown += delegate { box.SelectionStart = 0; box.SelectionLength = 0; };
         }
     }
 
@@ -156,17 +161,19 @@ namespace ClamGuard
             html.Click += delegate { Export(true); };
             buttons.Controls.Add(html);
 
-            RoundedButton vt = MakeButton("Ver en VirusTotal", ButtonStyle.Ghost, 140);
+            RoundedButton vt = MakeButton("Ver en VirusTotal", ButtonStyle.Ghost, 160);
             vt.Location = new Point(24, 14);
             vt.Click += delegate { OpenVirusTotal(); };
             buttons.Controls.Add(vt);
 
-            buttons.Resize += delegate
+            EventHandler place = delegate
             {
                 close.Location = new Point(buttons.Width - close.Width - 24, 14);
                 csv.Location = new Point(close.Left - csv.Width - 10, 14);
                 html.Location = new Point(csv.Left - html.Width - 10, 14);
             };
+            buttons.Resize += place;
+            place(null, EventArgs.Empty);
             CancelButton = close;
         }
 

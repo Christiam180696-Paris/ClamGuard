@@ -102,8 +102,10 @@ namespace ClamGuard
             hint.Font = Theme.Ui(8.25f, FontStyle.Regular);
             hint.ForeColor = Theme.TextMuted;
             hint.BackColor = Theme.Surface;
-            hint.AutoSize = true;
+            hint.AutoSize = false;
+            hint.AutoEllipsis = true;
             hint.Location = new Point(18, 20);
+            hint.Size = new Size(400, 20);
             bottom.Controls.Add(hint);
 
             RoundedButton save = new RoundedButton();
@@ -128,11 +130,15 @@ namespace ClamGuard
             bottom.Controls.Add(cancel);
             CancelButton = cancel;
 
-            bottom.Resize += delegate
+            EventHandler place = delegate
             {
                 save.Left = bottom.Width - save.Width - 18;
                 cancel.Left = save.Left - cancel.Width - 8;
+                // La ruta de la carpeta no debe meterse debajo de los botones.
+                hint.Width = Math.Max(80, cancel.Left - hint.Left - 16);
             };
+            bottom.Resize += place;
+            place(null, EventArgs.Empty);
         }
 
         private void BuildGeneralTab(TabPage page)
@@ -320,7 +326,7 @@ namespace ClamGuard
             portLabel.ForeColor = Theme.TextPrimary;
             portLabel.BackColor = Theme.Surface;
             portLabel.AutoSize = true;
-            portLabel.Location = new Point(0, 336);
+            portLabel.Location = new Point(0, 380);
             page.Controls.Add(portLabel);
 
             _numPort = new NumericUpDown();
@@ -328,7 +334,7 @@ namespace ClamGuard
             _numPort.Maximum = 65535;
             _numPort.Value = _settings.ClamdPort;
             _numPort.Font = Theme.Ui(9f, FontStyle.Regular);
-            _numPort.Location = new Point(232, 332);
+            _numPort.Location = new Point(232, 376);
             _numPort.Width = 90;
             page.Controls.Add(_numPort);
 
@@ -340,8 +346,8 @@ namespace ClamGuard
             note.ForeColor = Theme.TextMuted;
             note.BackColor = Theme.Surface;
             note.AutoSize = false;
-            note.Location = new Point(0, 382);
-            note.Size = new Size(740, 36);
+            note.Location = new Point(0, 424);
+            note.Size = new Size(740, 56);
             page.Controls.Add(note);
         }
 
@@ -841,7 +847,7 @@ namespace ClamGuard
             dangerInfo.BackColor = Theme.Surface;
             dangerInfo.AutoSize = false;
             dangerInfo.Location = new Point(0, 274);
-            dangerInfo.Size = new Size(740, 44);
+            dangerInfo.Size = new Size(740, 60);
             page.Controls.Add(dangerInfo);
 
             RoundedButton uninstall = new RoundedButton();
@@ -849,7 +855,7 @@ namespace ClamGuard
             uninstall.Style = ButtonStyle.Secondary;
             uninstall.BackColor = Theme.Surface;
             uninstall.Size = new Size(220, 36);
-            uninstall.Location = new Point(0, 326);
+            uninstall.Location = new Point(0, 342);
             uninstall.Click += Uninstall_Click;
             page.Controls.Add(uninstall);
 
@@ -858,7 +864,7 @@ namespace ClamGuard
             fullUninstall.Style = ButtonStyle.Danger;
             fullUninstall.BackColor = Theme.Surface;
             fullUninstall.Size = new Size(300, 36);
-            fullUninstall.Location = new Point(232, 326);
+            fullUninstall.Location = new Point(232, 342);
             fullUninstall.Click += FullUninstall_Click;
             page.Controls.Add(fullUninstall);
 
@@ -868,7 +874,7 @@ namespace ClamGuard
             fullUninstallInfo.ForeColor = Theme.TextMuted;
             fullUninstallInfo.BackColor = Theme.Surface;
             fullUninstallInfo.AutoSize = false;
-            fullUninstallInfo.Location = new Point(0, 372);
+            fullUninstallInfo.Location = new Point(0, 388);
             fullUninstallInfo.Size = new Size(740, 20);
             page.Controls.Add(fullUninstallInfo);
         }
@@ -898,7 +904,9 @@ namespace ClamGuard
             panel.BackColor = Theme.Border;
             panel.Location = new Point(0, top);
             panel.Size = new Size(740, 1);
-            panel.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            // Sin anclaje a la derecha: la pestaña crece después de crearse y la línea
+            // acababa midiendo más que la ventana.
+            panel.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             return panel;
         }
 

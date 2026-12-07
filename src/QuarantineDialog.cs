@@ -143,7 +143,7 @@ namespace ClamGuard
             virusTotal.Text = "Ver en VirusTotal";
             virusTotal.Style = ButtonStyle.Ghost;
             virusTotal.BackColor = Theme.Surface;
-            virusTotal.Size = new Size(140, 36);
+            virusTotal.Size = new Size(160, 36);
             virusTotal.Location = new Point(refresh.Right + 8, 14);
             virusTotal.Click += delegate
             {
