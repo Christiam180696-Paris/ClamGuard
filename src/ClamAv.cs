@@ -255,6 +255,20 @@ namespace ClamGuard
         }
 
         /// <summary>
+        /// Línea de barra de progreso de freshclam, por ejemplo
+        /// «Time:    1.9s, ETA:    0.0s [=====>   ]   60.11MiB/60.11MiB».
+        /// </summary>
+        public static bool IsFreshclamProgress(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return false;
+            if (line.IndexOf("ETA:", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            int open = line.IndexOf('[');
+            int close = line.IndexOf(']', open + 1);
+            return open >= 0 && close > open && (line.IndexOf("iB/", StringComparison.Ordinal) >= 0 ||
+                line.IndexOf("%]", StringComparison.Ordinal) >= 0 || line.IndexOf("=>", StringComparison.Ordinal) >= 0);
+        }
+
+        /// <summary>
         /// Si clamd rechazó la opción EnableShutdownCommand (versión antigua),
         /// se deja de escribir.
         /// </summary>
@@ -554,7 +568,9 @@ namespace ClamGuard
                         if (log != null && line != null)
                         {
                             string clean = line.Trim();
-                            if (clean.Length > 0 && clean.Length < 500) log(clean);
+                            // Las barras de progreso de freshclam (miles de líneas por
+                            // descarga) no se anotan; sí el resto de mensajes.
+                            if (clean.Length > 0 && clean.Length < 500 && !IsFreshclamProgress(clean)) log(clean);
                         }
                     }, env);
 

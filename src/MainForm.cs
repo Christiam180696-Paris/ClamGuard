@@ -44,6 +44,12 @@ namespace ClamGuard
         private Label _lblPercent;
         private Label _lblSummary;
         private RichTextBox _logBox;
+        private int _logLines;
+        private const int MaxLogLines = 3000;
+        private const int TrimLogLines = 1000;
+        private readonly System.Collections.Concurrent.ConcurrentQueue<KeyValuePair<LogLevel, string>> _pendingLog =
+            new System.Collections.Concurrent.ConcurrentQueue<KeyValuePair<LogLevel, string>>();
+        private int _logFlushScheduled;
         private Font _logFont;
         private Font _logFontBold;
 
@@ -997,64 +1003,147 @@ namespace ClamGuard
         private void LogFromAnyThread(LogLevel level, string message)
         {
             if (IsDisposed || Disposing) return;
+            if (!InvokeRequired)
+            {
+                AppendLog(level, message);
+                return;
+            }
+            // Los mensajes de otros hilos se agrupan: como mucho hay una escritura
+            // pendiente en la cola de la ventana, en lugar de una por línea (freshclam
+            // escribe miles y saturaba la ventana).
+            _pendingLog.Enqueue(new KeyValuePair<LogLevel, string>(level, message));
+            ScheduleLogFlush();
+        }
+
+        private void ScheduleLogFlush()
+        {
+            if (Interlocked.Exchange(ref _logFlushScheduled, 1) != 0) return;
             try
             {
-                if (InvokeRequired)
-                    BeginInvoke(new Action<LogLevel, string>(AppendLog), level, message);
-                else
-                    AppendLog(level, message);
+                BeginInvoke(new Action(FlushPendingLog));
             }
             catch
             {
+                Interlocked.Exchange(ref _logFlushScheduled, 0);
             }
+        }
+
+        private void FlushPendingLog()
+        {
+            Interlocked.Exchange(ref _logFlushScheduled, 0);
+            if (IsDisposed) return;
+            List<KeyValuePair<LogLevel, string>> batch = new List<KeyValuePair<LogLevel, string>>();
+            KeyValuePair<LogLevel, string> item;
+            while (batch.Count < 500 && _pendingLog.TryDequeue(out item)) batch.Add(item);
+            if (batch.Count > 0) AppendLines(batch);
+            if (!_pendingLog.IsEmpty) ScheduleLogFlush();
         }
 
         private void AppendLog(LogLevel level, string message)
         {
             if (message == null) return;
-            message = L10n.Tr(message);
-            if (IsDisposed || _logBox == null || _logBox.IsDisposed) return;
+            List<KeyValuePair<LogLevel, string>> one = new List<KeyValuePair<LogLevel, string>>(1);
+            one.Add(new KeyValuePair<LogLevel, string>(level, message));
+            AppendLines(one);
+        }
 
-            Color color;
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        private const int WM_SETREDRAW = 0x000B;
+
+        private static Color LogColor(LogLevel level)
+        {
             switch (level)
             {
-                case LogLevel.Ok: color = Color.FromArgb(74, 222, 128); break;
-                case LogLevel.Warn: color = Color.FromArgb(251, 191, 36); break;
-                case LogLevel.Error: color = Color.FromArgb(248, 113, 113); break;
-                case LogLevel.Threat: color = Color.FromArgb(251, 113, 133); break;
-                default: color = Theme.ConsoleText; break;
+                case LogLevel.Ok: return Color.FromArgb(74, 222, 128);
+                case LogLevel.Warn: return Color.FromArgb(251, 191, 36);
+                case LogLevel.Error: return Color.FromArgb(248, 113, 113);
+                case LogLevel.Threat: return Color.FromArgb(251, 113, 133);
+                default: return Theme.ConsoleText;
             }
+        }
 
-            try
+        /// <summary>
+        /// Escribe un lote de líneas en el registro visible y en disco. El
+        /// redibujado se congela durante el lote y las líneas seguidas del mismo
+        /// tipo se añaden de una vez, con una sola escritura en disco por lote.
+        /// </summary>
+        private void AppendLines(List<KeyValuePair<LogLevel, string>> batch)
+        {
+            for (int i = 0; i < batch.Count; i++)
+                batch[i] = new KeyValuePair<LogLevel, string>(batch[i].Key, L10n.Tr(batch[i].Value ?? string.Empty));
+
+            if (!IsDisposed && _logBox != null && !_logBox.IsDisposed)
             {
-                _logBox.SelectionStart = _logBox.TextLength;
-                _logBox.SelectionLength = 0;
-                _logBox.SelectionColor = Color.FromArgb(100, 116, 139);
-                _logBox.SelectionFont = _logFont;
-                _logBox.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  ");
-                _logBox.SelectionColor = color;
-                _logBox.SelectionFont = level == LogLevel.Threat ? _logFontBold : _logFont;
-                _logBox.AppendText(message.Replace("\r", " ").Replace("\n", " "));
-                _logBox.AppendText(Environment.NewLine);
-                _logBox.SelectionColor = Theme.ConsoleText;
-
-                if (_logBox.TextLength > 150000)
+                bool redrawOff = false;
+                try
                 {
-                    int cut = _logBox.TextLength - 100000;
-                    int index = _logBox.Text.IndexOf('\n', Math.Min(cut, _logBox.TextLength - 1));
-                    if (index > 0) _logBox.Select(0, index + 1);
-                    else _logBox.Select(0, cut);
-                    _logBox.SelectedText = string.Empty;
+                    if (batch.Count > 1 && _logBox.IsHandleCreated)
+                    {
+                        SendMessage(_logBox.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+                        redrawOff = true;
+                    }
+                    string time = DateTime.Now.ToString("HH:mm:ss") + "  ";
+                    int index = 0;
+                    while (index < batch.Count)
+                    {
+                        LogLevel level = batch[index].Key;
+                        System.Text.StringBuilder block = new System.Text.StringBuilder();
+                        int lines = 0;
+                        while (index < batch.Count && batch[index].Key == level && lines < 200)
+                        {
+                            block.Append(time).Append(batch[index].Value.Replace("\r", " ").Replace("\n", " ")).Append(Environment.NewLine);
+                            index++;
+                            lines++;
+                        }
+                        _logBox.SelectionStart = _logBox.TextLength;
+                        _logBox.SelectionLength = 0;
+                        _logBox.SelectionColor = LogColor(level);
+                        _logBox.SelectionFont = level == LogLevel.Threat ? _logFontBold : _logFont;
+                        _logBox.AppendText(block.ToString());
+                        _logLines += lines;
+                    }
+                    _logBox.SelectionColor = Theme.ConsoleText;
+
+                    // Recorte por líneas, sin copiar todo el texto. Antes el recorte no
+                    // funcionaba (un RichTextBox de solo lectura ignora SelectedText) y el
+                    // registro crecía sin límite, copiándose entero en cada línea.
+                    if (_logLines > MaxLogLines)
+                    {
+                        int remove = _logLines - (MaxLogLines - TrimLogLines);
+                        int end = _logBox.GetFirstCharIndexFromLine(remove);
+                        if (end > 0)
+                        {
+                            _logBox.ReadOnly = false;
+                            _logBox.Select(0, end);
+                            _logBox.SelectedText = string.Empty;
+                            _logBox.ReadOnly = true;
+                            _logLines -= remove;
+                        }
+                    }
+                    _logBox.SelectionStart = _logBox.TextLength;
                 }
-
-                _logBox.SelectionStart = _logBox.TextLength;
-                _logBox.ScrollToCaret();
+                catch
+                {
+                }
+                finally
+                {
+                    if (redrawOff)
+                    {
+                        try
+                        {
+                            SendMessage(_logBox.Handle, WM_SETREDRAW, new IntPtr(1), IntPtr.Zero);
+                            _logBox.Invalidate();
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    try { _logBox.ScrollToCaret(); } catch { }
+                }
             }
-            catch
-            {
-            }
 
-            AppLog.Write(level, message);
+            AppLog.WriteMany(batch);
         }
 
         // ------------------------------------------------------------------
