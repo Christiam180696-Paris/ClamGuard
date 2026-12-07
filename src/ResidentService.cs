@@ -65,17 +65,9 @@ namespace ClamGuard
             _updater = new UpdaterLoop(delegate { return CurrentSettings; }, _stop.Token);
             _scheduled = new ScheduledScanLoop(delegate { return CurrentSettings; }, _stop.Token);
 
-            // Convivencia con Windows Defender: exclusiones y pausa temporal de
-            // la protección en tiempo real mientras el residente esté activo.
-            try
-            {
-                Defender.Prepare(_settings, null);
-            }
-            catch (Exception ex)
-            {
-                AppLog.Warn("Preparación de Windows Defender: " + ex.Message);
-            }
-
+            // La preparación de Windows Defender (PowerShell, varios segundos) se
+            // hace en el hilo supervisor: en OnStart podía superar el tiempo que
+            // Windows concede al servicio para arrancar (error 1053).
             _supervisor = new Thread(Supervise);
             _supervisor.IsBackground = true;
             _supervisor.Name = "ClamGuard supervisor";
@@ -93,10 +85,37 @@ namespace ClamGuard
             CancellationToken token = _stop.Token;
             bool started = false;
             int defenderTicks = 0;
+            int quarantineTicks = 0;
+
+            // Convivencia con Windows Defender: exclusiones y, si se eligió,
+            // pausa de la protección en tiempo real mientras el residente esté activo.
+            try
+            {
+                Defender.Prepare(CurrentSettings, null);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Preparación de Windows Defender: " + ex.Message);
+            }
+            try
+            {
+                QuarantineStore.EnforceLimits(CurrentSettings);
+            }
+            catch
+            {
+            }
+
             while (!token.IsCancellationRequested)
             {
                 try
                 {
+                    // Límites de la cuarentena (caducidad y espacio) cada ~6 horas.
+                    if (++quarantineTicks >= 1080)
+                    {
+                        quarantineTicks = 0;
+                        QuarantineStore.EnforceLimits(CurrentSettings);
+                    }
+
                     bool running = _clamd.EnsureRunning();
                     if (running && !started)
                     {
@@ -133,7 +152,7 @@ namespace ClamGuard
                     if (settings.OnAccessEnabled)
                     {
                         if (!_monitor.IsRunning && running) _monitor.Start();
-                        _monitor.UpdatePaths(settings.MonitorPaths);
+                        _monitor.UpdatePaths(AppPaths.EffectiveMonitorPaths(settings));
                     }
                     else if (_monitor.IsRunning)
                     {
@@ -255,6 +274,8 @@ namespace ClamGuard
         private bool _owned;
         private DateTime _lastFailure = DateTime.MinValue;
         private bool _reportedExternal;
+        private bool _lowPrivilegeFailed;
+        private int _unresponsiveChecks;
 
         public ClamdHost(Func<AppSettings> settings, CancellationToken token)
         {
@@ -269,6 +290,7 @@ namespace ClamGuard
                 int port = _settings().ClamdPort;
                 if (ClamAv.Ping(port, 800))
                 {
+                    _unresponsiveChecks = 0;
                     ClamdTrust.Invalidate();
                     if (!ClamdTrust.IsTrusted(port))
                     {
@@ -280,6 +302,7 @@ namespace ClamGuard
                                 ClamdTrust.LastProblem + ". Cambia el puerto en Configuración o cierra ese programa.");
                             _reportedExternal = true;
                         }
+                        EngineHealth.Report(EngineHealth.PortBusy, ClamdTrust.LastProblem);
                         _lastFailure = DateTime.UtcNow;
                         return false;
                     }
@@ -288,22 +311,29 @@ namespace ClamGuard
                         AppLog.Info("Se usará la instancia de clamd de confianza que ya está en el puerto " + port + ".");
                         _reportedExternal = true;
                     }
+                    EngineHealth.Report(EngineHealth.Ok, CurrentModeText());
                     return true;
                 }
 
                 if (_process != null)
                 {
-                    try
+                    bool exited;
+                    try { exited = _process.HasExited; }
+                    catch { exited = true; }
+                    if (exited)
                     {
-                        if (_process.HasExited)
-                        {
-                            AppLog.Warn("clamd terminó (código " + _process.ExitCode + ").");
-                            DisposeProcess();
-                        }
-                    }
-                    catch
-                    {
+                        try { AppLog.Warn("clamd terminó (código " + _process.ExitCode + ")."); } catch { }
                         DisposeProcess();
+                    }
+                    else
+                    {
+                        // El proceso sigue vivo pero no responde (por ejemplo, saturado
+                        // o recargando firmas). No se lanza otro clamd encima: se espera
+                        // y solo se reinicia tras varios fallos seguidos.
+                        _unresponsiveChecks++;
+                        if (_unresponsiveChecks < 4) return false;
+                        AppLog.Warn("clamd no responde desde hace rato; se reinicia.");
+                        KillProcess();
                     }
                 }
 
@@ -315,57 +345,119 @@ namespace ClamGuard
                 if (clamd == null)
                 {
                     AppLog.Warn("No se encontró clamd.exe; el residente esperará a que ClamAV esté instalado.");
+                    EngineHealth.Report(EngineHealth.NotInstalled, string.Empty);
                     _lastFailure = DateTime.UtcNow;
                     return false;
                 }
 
-                AppPaths.EnsureLayout();
-                ClamAv.WriteConfigs(settings);
-                try
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    if (StartAndWait(settings, dir, clamd, port)) return true;
+                    if (_token.IsCancellationRequested) return false;
+
+                    // Si clamd rechazó la opción EnableShutdownCommand (ClamAV
+                    // antiguo), se quita y se reintenta una vez.
+                    if (!ClamAv.ShutdownToggleRejected && LogMentions("EnableShutdownCommand"))
+                    {
+                        AppLog.Warn("Esta versión de clamd no admite EnableShutdownCommand; se quita la opción.");
+                        ClamAv.ShutdownToggleRejected = true;
+                        continue;
+                    }
+                    break;
+                }
+                _lastFailure = DateTime.UtcNow;
+                return false;
+            }
+        }
+
+        private bool StartAndWait(AppSettings settings, string dir, string clamd, int port)
+        {
+            AppPaths.EnsureLayout();
+            ClamAv.WriteConfigs(settings);
+            Dictionary<string, string> env = new Dictionary<string, string>();
+            env["TMP"] = AppPaths.EngineTempDir;
+            env["TEMP"] = AppPaths.EngineTempDir;
+            string arguments = "--config-file=" + Cmd.Quote(AppPaths.ClamdConf);
+
+            bool lowPrivilege = settings.ClamdLowPrivilege && !_lowPrivilegeFailed && LowPrivilegeLauncher.IsRunningAsSystem;
+            try
+            {
+                Process process = null;
+                if (lowPrivilege)
+                {
+                    try
+                    {
+                        process = LowPrivilegeLauncher.Start(clamd, arguments, dir, env);
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Error("No se pudo iniciar clamd con la cuenta LocalService (" + ex.Message +
+                            "); se usará la cuenta del sistema.");
+                        _lowPrivilegeFailed = true;
+                        lowPrivilege = false;
+                    }
+                }
+                if (process == null)
                 {
                     ProcessStartInfo psi = new ProcessStartInfo();
                     psi.FileName = clamd;
-                    psi.Arguments = "--config-file=" + Cmd.Quote(AppPaths.ClamdConf);
+                    psi.Arguments = arguments;
                     psi.WorkingDirectory = dir;
                     psi.UseShellExecute = false;
                     psi.CreateNoWindow = true;
                     psi.WindowStyle = ProcessWindowStyle.Hidden;
-                    psi.EnvironmentVariables["TMP"] = AppPaths.TempDir;
-                    psi.EnvironmentVariables["TEMP"] = AppPaths.TempDir;
-
-                    Process process = new Process();
-                    process.StartInfo = psi;
-                    process.EnableRaisingEvents = false;
-                    if (!process.Start())
+                    foreach (KeyValuePair<string, string> pair in env) psi.EnvironmentVariables[pair.Key] = pair.Value;
+                    process = Process.Start(psi);
+                    if (process == null)
                     {
                         AppLog.Error("No se pudo iniciar clamd.exe.");
-                        _lastFailure = DateTime.UtcNow;
                         return false;
                     }
-                    _process = process;
-                    _owned = true;
-                    AppLog.Info("clamd iniciado (PID " + SafePid(process) + "); cargando firmas...");
                 }
-                catch (Exception ex)
-                {
-                    AppLog.Error("No se pudo iniciar clamd: " + ex.Message);
-                    _lastFailure = DateTime.UtcNow;
-                    return false;
-                }
-
-                AppLog.Info("Esperando a que clamd cargue la base de firmas...");
-                if (ClamAv.WaitForClamd(port, 180000, _token) && ClamdTrust.IsTrusted(port))
-                {
-                    AppLog.Ok("clamd listo en el puerto " + port + ".");
-                    _reportedExternal = false;
-                    return true;
-                }
-
-                AppLog.Error("clamd no respondió en el tiempo esperado. " + LastLogHint());
-                _lastFailure = DateTime.UtcNow;
-                Stop();
+                _process = process;
+                _owned = true;
+                _unresponsiveChecks = 0;
+                AppLog.Info("clamd iniciado (PID " + SafePid(process) + ", cuenta " +
+                    (lowPrivilege ? "LocalService" : "SYSTEM") + "); cargando firmas...");
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("No se pudo iniciar clamd: " + ex.Message);
+                EngineHealth.Report(EngineHealth.Failed, ex.Message);
                 return false;
             }
+
+            EngineHealth.Report(EngineHealth.Starting, string.Empty);
+            AppLog.Info("Esperando a que clamd cargue la base de firmas...");
+            if (ClamAv.WaitForClamd(port, 180000, _token) && ClamdTrust.IsTrusted(port))
+            {
+                AppLog.Ok("clamd listo en el puerto " + port + ".");
+                _reportedExternal = false;
+                EngineHealth.Report(EngineHealth.Ok, CurrentModeText());
+                return true;
+            }
+
+            string hint = LastLogHint();
+            AppLog.Error("clamd no respondió en el tiempo esperado. " + hint);
+            bool exitedEarly;
+            try { exitedEarly = _process == null || _process.HasExited; }
+            catch { exitedEarly = true; }
+            KillProcess();
+            if (lowPrivilege && exitedEarly && !LogMentions("EnableShutdownCommand"))
+            {
+                // Con LocalService no arrancó (por ejemplo, permisos de la
+                // instalación de ClamAV): la próxima vez se usará SYSTEM.
+                AppLog.Error("clamd no pudo arrancar con la cuenta LocalService; se probará con la cuenta del sistema.");
+                _lowPrivilegeFailed = true;
+            }
+            EngineHealth.Report(EngineHealth.Failed, hint);
+            return false;
+        }
+
+        private string CurrentModeText()
+        {
+            return _owned && !_lowPrivilegeFailed && _settings().ClamdLowPrivilege && LowPrivilegeLauncher.IsRunningAsSystem
+                ? "LocalService" : "SYSTEM";
         }
 
         public void Restart()
@@ -375,35 +467,37 @@ namespace ClamGuard
             EnsureRunning();
         }
 
+        /// <summary>
+        /// Detiene clamd terminando su proceso. No se usa la orden SHUTDOWN, que
+        /// se desactiva en clamd.conf para que otros programas no puedan usarla.
+        /// </summary>
         public void Stop()
         {
             lock (_sync)
             {
-                int port = _settings().ClamdPort;
-                if (_owned && ClamAv.Ping(port, 700))
-                {
-                    AppLog.Info("Deteniendo clamd...");
-                    ClamAv.ShutdownClamd(port);
-                    try
-                    {
-                        if (_process != null) _process.WaitForExit(20000);
-                    }
-                    catch
-                    {
-                    }
-                }
-                if (_process != null)
-                {
-                    try
-                    {
-                        if (!_process.HasExited) _process.Kill();
-                    }
-                    catch
-                    {
-                    }
-                }
-                DisposeProcess();
+                if (_process != null) AppLog.Info("Deteniendo clamd...");
+                KillProcess();
+                EngineHealth.Report(EngineHealth.Stopped, string.Empty);
             }
+        }
+
+        private void KillProcess()
+        {
+            if (_process != null)
+            {
+                try
+                {
+                    if (!_process.HasExited)
+                    {
+                        _process.Kill();
+                        _process.WaitForExit(10000);
+                    }
+                }
+                catch
+                {
+                }
+            }
+            DisposeProcess();
         }
 
         private void DisposeProcess()
@@ -416,6 +510,22 @@ namespace ClamGuard
         private static int SafePid(Process process)
         {
             try { return process.Id; } catch { return 0; }
+        }
+
+        private static bool LogMentions(string text)
+        {
+            try
+            {
+                if (!File.Exists(AppPaths.ClamdLog)) return false;
+                string[] lines = File.ReadAllLines(AppPaths.ClamdLog);
+                int start = Math.Max(0, lines.Length - 20);
+                for (int i = start; i < lines.Length; i++)
+                    if (lines[i].IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            catch
+            {
+            }
+            return false;
         }
 
         private static string LastLogHint()
@@ -436,319 +546,6 @@ namespace ClamGuard
             catch
             {
                 return string.Empty;
-            }
-        }
-    }
-
-    /// <summary>
-    /// Vigila las carpetas configuradas y analiza los archivos nuevos o modificados.
-    /// Los eventos se agrupan para esperar a que el archivo termine de escribirse.
-    /// </summary>
-    public sealed class FileMonitor
-    {
-        private const long MaxFileBytes = ClamAv.MaxResidentFileBytes;
-        private const int QuietMilliseconds = 1500;
-        private const int MaxPendingMilliseconds = 30000;
-
-        private readonly Func<AppSettings> _settings;
-        private readonly ClamdHost _clamd;
-        private readonly CancellationToken _token;
-        private readonly object _sync = new object();
-        private readonly Dictionary<string, PendingFile> _pending =
-            new Dictionary<string, PendingFile>(StringComparer.OrdinalIgnoreCase);
-        private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
-        private readonly AutoResetEvent _wake = new AutoResetEvent(false);
-        private Thread _worker;
-        private string _pathsSignature = string.Empty;
-        private volatile bool _running;
-
-        public FileMonitor(Func<AppSettings> settings, ClamdHost clamd, CancellationToken token)
-        {
-            _settings = settings;
-            _clamd = clamd;
-            _token = token;
-        }
-
-        public bool IsRunning { get { return _running; } }
-
-        public void Start()
-        {
-            if (_running) return;
-            _running = true;
-            _worker = new Thread(Work);
-            _worker.IsBackground = true;
-            _worker.Name = "ClamGuard file monitor";
-            _worker.Start();
-            UpdatePaths(_settings().MonitorPaths, true);
-            AppLog.Ok("Protección al acceder activa.");
-        }
-
-        public void Stop()
-        {
-            _running = false;
-            _wake.Set();
-            lock (_sync)
-            {
-                DisposeWatchers();
-                _pending.Clear();
-            }
-            if (_worker != null)
-            {
-                try { _worker.Join(TimeSpan.FromSeconds(5)); } catch { }
-                _worker = null;
-            }
-        }
-
-        public void UpdatePaths(List<string> paths)
-        {
-            UpdatePaths(paths, false);
-        }
-
-        private void UpdatePaths(List<string> paths, bool force)
-        {
-            if (!_running) return;
-            if (paths == null) paths = new List<string>();
-
-            List<string> valid = new List<string>();
-            for (int i = 0; i < paths.Count; i++)
-            {
-                try
-                {
-                    if (Directory.Exists(paths[i]) && !AppPaths.IsUnder(paths[i], AppPaths.DataDir))
-                    {
-                        string full = Path.GetFullPath(paths[i]).TrimEnd('\\');
-                        if (!AppPaths.ContainsPath(valid, full)) valid.Add(full);
-                    }
-                }
-                catch
-                {
-                }
-            }
-            valid.Sort(StringComparer.OrdinalIgnoreCase);
-            string signature = string.Join("|", valid.ToArray()).ToLowerInvariant();
-
-            lock (_sync)
-            {
-                if (!force && string.Equals(signature, _pathsSignature, StringComparison.Ordinal)) return;
-                _pathsSignature = signature;
-                DisposeWatchers();
-                for (int i = 0; i < valid.Count; i++)
-                {
-                    try
-                    {
-                        FileSystemWatcher watcher = new FileSystemWatcher(valid[i]);
-                        watcher.IncludeSubdirectories = true;
-                        watcher.InternalBufferSize = 64 * 1024;
-                        watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName |
-                            NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime;
-                        watcher.Created += OnCreatedOrChanged;
-                        watcher.Changed += OnCreatedOrChanged;
-                        watcher.Renamed += OnRenamed;
-                        watcher.Error += OnWatcherError;
-                        watcher.EnableRaisingEvents = true;
-                        _watchers.Add(watcher);
-                    }
-                    catch (Exception ex)
-                    {
-                        AppLog.Warn("No se pudo vigilar " + valid[i] + ": " + ex.Message);
-                    }
-                }
-            }
-
-            if (valid.Count > 0)
-                AppLog.Info("Vigilando " + valid.Count + " carpeta(s) en tiempo real.");
-            else
-                AppLog.Warn("No hay carpetas válidas que vigilar.");
-        }
-
-        private void DisposeWatchers()
-        {
-            for (int i = 0; i < _watchers.Count; i++)
-            {
-                try
-                {
-                    _watchers[i].EnableRaisingEvents = false;
-                    _watchers[i].Created -= OnCreatedOrChanged;
-                    _watchers[i].Changed -= OnCreatedOrChanged;
-                    _watchers[i].Renamed -= OnRenamed;
-                    _watchers[i].Error -= OnWatcherError;
-                    _watchers[i].Dispose();
-                }
-                catch
-                {
-                }
-            }
-            _watchers.Clear();
-        }
-
-        private void OnCreatedOrChanged(object sender, FileSystemEventArgs e)
-        {
-            Enqueue(e.FullPath);
-        }
-
-        private void OnRenamed(object sender, RenamedEventArgs e)
-        {
-            Enqueue(e.FullPath);
-        }
-
-        private void OnWatcherError(object sender, ErrorEventArgs e)
-        {
-            Exception ex = e.GetException();
-            AppLog.Warn("Aviso del vigilante de archivos: " + (ex == null ? "desconocido" : ex.Message));
-        }
-
-        private void Enqueue(string path)
-        {
-            if (!_running || string.IsNullOrEmpty(path)) return;
-            try
-            {
-                if (AppPaths.IsUnder(path, AppPaths.DataDir)) return;
-                if (_settings().IsUserExcluded(path)) return;
-                if (path.IndexOf(@"\System Volume Information", StringComparison.OrdinalIgnoreCase) >= 0) return;
-                if (path.IndexOf(@"\$Recycle.Bin", StringComparison.OrdinalIgnoreCase) >= 0) return;
-                if (Directory.Exists(path) && !File.Exists(path)) return;
-                if (!File.Exists(path)) return;
-
-                DateTime now = DateTime.UtcNow;
-                lock (_sync)
-                {
-                    PendingFile entry;
-                    if (!_pending.TryGetValue(path, out entry))
-                    {
-                        if (_pending.Count > 4000) _pending.Clear();
-                        entry = new PendingFile();
-                        entry.FirstUtc = now;
-                        _pending[path] = entry;
-                    }
-                    entry.LastUtc = now;
-                }
-                _wake.Set();
-            }
-            catch
-            {
-            }
-        }
-
-        private void Work()
-        {
-            while (_running && !_token.IsCancellationRequested)
-            {
-                List<string> ready = new List<string>();
-                try
-                {
-                    DateTime now = DateTime.UtcNow;
-                    lock (_sync)
-                    {
-                        List<string> remove = new List<string>();
-                        foreach (KeyValuePair<string, PendingFile> pair in _pending)
-                        {
-                            double quiet = (now - pair.Value.LastUtc).TotalMilliseconds;
-                            double age = (now - pair.Value.FirstUtc).TotalMilliseconds;
-                            if (quiet >= QuietMilliseconds || age >= MaxPendingMilliseconds)
-                            {
-                                remove.Add(pair.Key);
-                                ready.Add(pair.Key);
-                            }
-                        }
-                        for (int i = 0; i < remove.Count; i++) _pending.Remove(remove[i]);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Warn("Cola de análisis: " + ex.Message);
-                }
-
-                for (int i = 0; i < ready.Count; i++)
-                {
-                    if (!_running || _token.IsCancellationRequested) break;
-                    ScanFile(ready[i]);
-                }
-
-                _wake.WaitOne(350);
-            }
-        }
-
-        private void ScanFile(string path)
-        {
-            try
-            {
-                FileInfo info = new FileInfo(path);
-                if (!info.Exists) return;
-                if (info.Length <= 0) return;
-                if (info.Length > MaxFileBytes)
-                {
-                    AppLog.Warn("Omitido por tamaño (> 200 MB): " + path);
-                    return;
-                }
-
-                AppSettings settings = _settings();
-                ClamdScanResult scan = ClamAv.ScanStream(path, settings.ClamdPort, 180000);
-                if (scan.Infected)
-                {
-                    AppLog.Threat("AMENAZA: " + path + "  [" + scan.Signature + "]");
-                    StateStore.RecordThreat(path, scan.Signature);
-                    ThreatActions.Apply(settings, path, scan.Signature, AppLog.Write);
-                }
-                else if (!scan.Clean)
-                {
-                    AppLog.Warn("No se pudo analizar " + path + ": " + scan.Error);
-                    if (!ClamAv.Ping(settings.ClamdPort, 800)) _clamd.EnsureRunning();
-                }
-            }
-            catch (Exception ex)
-            {
-                AppLog.Warn("Error analizando " + path + ": " + ex.Message);
-            }
-        }
-
-        private sealed class PendingFile
-        {
-            public DateTime FirstUtc;
-            public DateTime LastUtc;
-        }
-    }
-
-    /// <summary>
-    /// Aplica la política configurada ante una amenaza detectada.
-    /// </summary>
-    public static class ThreatActions
-    {
-        public static void Apply(AppSettings settings, string path, string signature,
-            Action<LogLevel, string> log)
-        {
-            if (settings == null) settings = AppSettings.Load();
-            if (settings.IsUserExcluded(path))
-            {
-                if (log != null) log(LogLevel.Info, "Amenaza en ruta excluida; no se actúa sobre ella: " + path);
-                ThreatHistory.Add(path, signature, "ignorada (excluida)", string.Empty);
-                return;
-            }
-            if (settings.IsDeletePolicy)
-            {
-                bool scheduled;
-                string error;
-                bool deleted = QuarantineStore.DeleteFilePermanently(path, out scheduled, out error);
-                if (deleted)
-                {
-                    string message = scheduled
-                        ? "El archivo está en uso; se eliminará al reiniciar: " + path
-                        : "Archivo eliminado: " + path;
-                    if (log != null) log(scheduled ? LogLevel.Warn : LogLevel.Ok, message);
-                }
-                else if (log != null)
-                {
-                    log(LogLevel.Error, "No se pudo eliminar " + path + ": " + error);
-                }
-                return;
-            }
-
-            QuarantineResult result = QuarantineStore.QuarantineFile(path, signature);
-            if (log != null)
-            {
-                if (result.Success)
-                    log(LogLevel.Ok, "Puesto en cuarentena: " + path);
-                else
-                    log(LogLevel.Error, "No se pudo poner en cuarentena " + path + ": " + result.Error);
             }
         }
     }
@@ -810,17 +607,21 @@ namespace ClamGuard
         private void CheckDrives()
         {
             DriveInfo[] drives = DriveInfo.GetDrives();
+            HashSet<string> present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < drives.Length; i++)
             {
                 DriveInfo drive = drives[i];
                 try
                 {
                     if (drive.DriveType != DriveType.Removable || !drive.IsReady) continue;
-                    string root = drive.RootDirectory.FullName;
+                    // Se identifica por letra y número de serie del volumen: así un
+                    // USB distinto (o el mismo reconectado) se vuelve a analizar.
+                    string key = drive.RootDirectory.FullName + "|" + VolumeSerial(drive.RootDirectory.FullName);
+                    present.Add(key);
                     bool isNew;
                     lock (_sync)
                     {
-                        isNew = _known.Add(root);
+                        isNew = _known.Add(key);
                     }
                     if (isNew) ScanDrive(drive);
                 }
@@ -828,6 +629,23 @@ namespace ClamGuard
                 {
                 }
             }
+            lock (_sync)
+            {
+                // Las unidades retiradas se olvidan para analizarlas al volver.
+                _known.RemoveWhere(delegate(string k) { return !present.Contains(k); });
+            }
+        }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        private static extern bool GetVolumeInformationW(string root, StringBuilder name, int nameSize, out uint serial,
+            out uint maxComponent, out uint flags, StringBuilder fileSystem, int fileSystemSize);
+
+        private static string VolumeSerial(string root)
+        {
+            uint serial, maxComponent, flags;
+            if (GetVolumeInformationW(root, null, 0, out serial, out maxComponent, out flags, null, 0))
+                return serial.ToString("X8");
+            return "?";
         }
 
         private void ScanDrive(DriveInfo drive)

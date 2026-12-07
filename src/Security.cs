@@ -36,9 +36,18 @@ namespace ClamGuard
         // ------------------------------------------------------------------
 
         /// <summary>
-        /// Aplica una lista de control de acceso protegida a la carpeta de datos:
-        /// SYSTEM y Administradores con control total, Usuarios solo lectura y
-        /// sin acceso a la cuarentena ni a la carpeta temporal del motor.
+        /// Prepara la carpeta de datos antes de usarla. Solo SYSTEM y
+        /// Administradores tienen acceso (los usuarios normales ni siquiera leen:
+        /// los registros contienen rutas de todos los usuarios).
+        ///
+        /// C:\ProgramData permite a cualquier usuario crear carpetas, así que un
+        /// usuario sin privilegios podía crear la carpeta de ClamGuard (o alguna
+        /// subcarpeta) antes que el programa y seguir controlándola. Por eso:
+        /// - Si la carpeta raíz es un enlace o su propietario no es SYSTEM,
+        ///   Administradores o TrustedInstaller, se aparta y se crea una nueva.
+        /// - Dentro, se eliminan los enlaces y uniones, se apartan los elementos
+        ///   cuyo propietario no es de confianza y se restablecen los permisos
+        ///   heredados del resto.
         /// Solo se ejecuta una vez por proceso y solo con privilegios.
         /// </summary>
         public static void HardenDataDirectory()
@@ -59,14 +68,166 @@ namespace ClamGuard
 
             try
             {
-                ApplyProtectedAcl(root, true);
-                ApplyProtectedAcl(AppPaths.QuarantineDir, false);
-                ApplyProtectedAcl(AppPaths.TempDir, false);
-                ApplyProtectedAcl(AppPaths.HistoryDir, false);
+                Privileges.Enable("SeTakeOwnershipPrivilege", "SeRestorePrivilege", "SeBackupPrivilege");
+                EnsureTrustedRoot(root);
+                ApplyProtectedAcl(root);
+                SanitizeTree(root, root);
             }
             catch (Exception ex)
             {
                 AppLog.Warn("No se pudieron reforzar los permisos de " + root + ": " + ex.Message);
+            }
+        }
+
+        private static DirectorySecurity ProtectedSecurity()
+        {
+            DirectorySecurity dacl = new DirectorySecurity();
+            dacl.SetAccessRuleProtection(true, false);
+            InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            dacl.AddAccessRule(new FileSystemAccessRule(SystemSid, FileSystemRights.FullControl, inherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            dacl.AddAccessRule(new FileSystemAccessRule(AdminsSid, FileSystemRights.FullControl, inherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            dacl.SetOwner(AdminsSid);
+            return dacl;
+        }
+
+        /// <summary>
+        /// Garantiza que la carpeta raíz existe, no es un enlace y la creó un
+        /// administrador. Si no, la aparta (sin tocar su contenido ni sus
+        /// permisos) y crea una nueva con permisos seguros desde el principio.
+        /// </summary>
+        private static void EnsureTrustedRoot(string root)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                DirectoryInfo info = new DirectoryInfo(root);
+                if (!info.Exists)
+                {
+                    Directory.CreateDirectory(root, ProtectedSecurity());
+                    continue;
+                }
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    AppLog.Warn("La carpeta de datos era un enlace; se elimina el enlace y se crea una carpeta nueva.");
+                    Directory.Delete(root, false);
+                    continue;
+                }
+                if (HasTrustedOwner(info)) return;
+
+                string aside = UniqueAsidePath(root);
+                AppLog.Error("La carpeta de datos " + root + " la creó un usuario sin privilegios; se aparta a " +
+                    aside + " y se crea una nueva.");
+                Directory.Move(root, aside);
+            }
+            if (!HasTrustedOwner(new DirectoryInfo(root)))
+                throw new UnauthorizedAccessException("No se pudo crear una carpeta de datos segura en " + root + ".");
+        }
+
+        private static string UniqueAsidePath(string root)
+        {
+            return root.TrimEnd('\\') + ".untrusted-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss") + "-" +
+                Guid.NewGuid().ToString("N").Substring(0, 8);
+        }
+
+        private static bool HasTrustedOwner(FileSystemInfo info)
+        {
+            try
+            {
+                FileSystemSecurity security = info is DirectoryInfo
+                    ? (FileSystemSecurity)((DirectoryInfo)info).GetAccessControl(AccessControlSections.Owner)
+                    : ((FileInfo)info).GetAccessControl(AccessControlSections.Owner);
+                SecurityIdentifier owner = security.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+                return owner != null && IsTrustedPrincipal(owner);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Recorre la carpeta de arriba abajo: elimina enlaces, aparta lo que no
+        /// creó un administrador y deja el resto heredando los permisos de la raíz.
+        /// </summary>
+        private static void SanitizeTree(string root, string dir)
+        {
+            FileSystemInfo[] entries;
+            try { entries = new DirectoryInfo(dir).GetFileSystemInfos(); }
+            catch (Exception ex)
+            {
+                AppLog.Warn("No se pudo revisar " + dir + ": " + ex.Message);
+                return;
+            }
+
+            string aside = null;
+            for (int i = 0; i < entries.Length; i++)
+            {
+                FileSystemInfo entry = entries[i];
+                try
+                {
+                    bool isDir = (entry.Attributes & FileAttributes.Directory) != 0;
+                    if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                    {
+                        AppLog.Warn("Se elimina un enlace dentro de la carpeta de datos: " + entry.FullName);
+                        if (isDir) Directory.Delete(entry.FullName, false);
+                        else File.Delete(entry.FullName);
+                        continue;
+                    }
+                    if (!HasTrustedOwner(entry))
+                    {
+                        if (aside == null)
+                        {
+                            aside = UniqueAsidePath(root);
+                            Directory.CreateDirectory(aside, ProtectedSecurity());
+                        }
+                        string target = Path.Combine(aside, entry.Name + "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                        AppLog.Error("Elemento creado por un usuario sin privilegios en la carpeta de datos; se aparta: " +
+                            entry.FullName + " -> " + target);
+                        if (isDir) Directory.Move(entry.FullName, target);
+                        else File.Move(entry.FullName, target);
+                        continue;
+                    }
+                    ResetToInherited(entry, isDir);
+                    if (isDir) SanitizeTree(root, entry.FullName);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("No se pudo sanear " + entry.FullName + ": " + ex.Message);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Quita los permisos explícitos para que el elemento herede solo los de
+        /// la carpeta raíz (SYSTEM y Administradores).
+        /// </summary>
+        private static void ResetToInherited(FileSystemInfo entry, bool isDir)
+        {
+            FileSystemSecurity current = isDir
+                ? (FileSystemSecurity)((DirectoryInfo)entry).GetAccessControl(AccessControlSections.Access)
+                : ((FileInfo)entry).GetAccessControl(AccessControlSections.Access);
+            bool hasExplicit = current.AreAccessRulesProtected;
+            foreach (FileSystemAccessRule rule in current.GetAccessRules(true, false, typeof(SecurityIdentifier)))
+            {
+                // Los permisos que ClamGuard da al motor (LocalService) se respetan.
+                SecurityIdentifier sid = rule.IdentityReference as SecurityIdentifier;
+                if (sid != null && sid.IsWellKnown(WellKnownSidType.LocalServiceSid)) continue;
+                hasExplicit = true;
+            }
+            if (!hasExplicit) return;
+
+            if (isDir)
+            {
+                DirectorySecurity clean = new DirectorySecurity();
+                clean.SetAccessRuleProtection(false, false);
+                Directory.SetAccessControl(entry.FullName, clean);
+            }
+            else
+            {
+                FileSecurity clean = new FileSecurity();
+                clean.SetAccessRuleProtection(false, false);
+                File.SetAccessControl(entry.FullName, clean);
             }
         }
 
@@ -106,7 +267,7 @@ namespace ClamGuard
             }
         }
 
-        private static void ApplyProtectedAcl(string dir, bool usersCanRead)
+        private static void ApplyProtectedAcl(string dir)
         {
             if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
 
@@ -117,11 +278,6 @@ namespace ClamGuard
                 PropagationFlags.None, AccessControlType.Allow));
             dacl.AddAccessRule(new FileSystemAccessRule(AdminsSid, FileSystemRights.FullControl, inherit,
                 PropagationFlags.None, AccessControlType.Allow));
-            if (usersCanRead)
-            {
-                dacl.AddAccessRule(new FileSystemAccessRule(UsersSid, FileSystemRights.ReadAndExecute, inherit,
-                    PropagationFlags.None, AccessControlType.Allow));
-            }
             Directory.SetAccessControl(dir, dacl);
 
             try
@@ -348,9 +504,31 @@ namespace ClamGuard
             }
             if ((info.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0)
             {
+                if (IsLinkReparse(handle))
+                {
+                    handle.Dispose();
+                    error = "El archivo es un enlace simbólico o una unión; se omite por seguridad.";
+                    return null;
+                }
+                // Otros puntos de análisis (por ejemplo, archivos de OneDrive) no
+                // redirigen a otra ruta: se abre el contenido real y se comprueba
+                // igualmente la ruta final más abajo.
                 handle.Dispose();
-                error = "El archivo es un enlace simbólico o punto de análisis; se omite por seguridad.";
-                return null;
+                handle = CreateFileW(@"\\?\" + expected, GENERIC_READ | FILE_READ_ATTRIBUTES | (hasDelete ? DELETE : 0),
+                    FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+                if (handle.IsInvalid)
+                {
+                    int code = Marshal.GetLastWin32Error();
+                    handle.Dispose();
+                    error = new Win32Exception(code).Message;
+                    return null;
+                }
+                if (!GetFileInformationByHandle(handle, out info))
+                {
+                    handle.Dispose();
+                    error = "No se pudo leer la información del archivo.";
+                    return null;
+                }
             }
             if ((info.FileAttributes & (uint)FileAttributes.Directory) != 0)
             {
@@ -373,6 +551,35 @@ namespace ClamGuard
                 return null;
             }
             return handle;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILE_ATTRIBUTE_TAG_INFO
+        {
+            public uint FileAttributes;
+            public uint ReparseTag;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass,
+            out FILE_ATTRIBUTE_TAG_INFO info, uint size);
+
+        private const uint IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003;
+        private const uint IO_REPARSE_TAG_SYMLINK = 0xA000000C;
+        private const uint IO_REPARSE_TAG_LX_SYMLINK = 0xA000001D;
+
+        /// <summary>
+        /// Indica si el punto de análisis abierto es un enlace (unión, enlace
+        /// simbólico). Si no se puede saber, se trata como enlace.
+        /// </summary>
+        private static bool IsLinkReparse(SafeFileHandle handle)
+        {
+            FILE_ATTRIBUTE_TAG_INFO tag;
+            if (!GetFileInformationByHandleEx(handle, 9, out tag, (uint)Marshal.SizeOf(typeof(FILE_ATTRIBUTE_TAG_INFO))))
+                return true;
+            if ((tag.FileAttributes & (uint)FileAttributes.ReparsePoint) == 0) return false;
+            return tag.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT || tag.ReparseTag == IO_REPARSE_TAG_SYMLINK ||
+                tag.ReparseTag == IO_REPARSE_TAG_LX_SYMLINK;
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -460,6 +667,113 @@ namespace ClamGuard
             return path;
         }
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileSizeEx(SafeFileHandle file, out long size);
+
+        /// <summary>Tamaño del archivo abierto (no de la ruta, que podría cambiar).</summary>
+        public static long GetLength(SafeFileHandle handle)
+        {
+            long size;
+            if (!GetFileSizeEx(handle, out size)) throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
+            return size;
+        }
+
+        private const uint FILE_SHARE_READ_WRITE = 0x3;
+
+        /// <summary>
+        /// Abre cada carpeta de la ruta (desde la raíz hasta <paramref name="dir"/>)
+        /// sin permitir que se borren ni se renombren mientras los identificadores
+        /// estén abiertos, y comprueba que la ruta real es la esperada. Así nadie
+        /// puede sustituir una carpeta por una unión durante la operación.
+        /// </summary>
+        public static List<SafeFileHandle> LockDirectoryChain(string dir, out string error)
+        {
+            error = string.Empty;
+            List<SafeFileHandle> handles = new List<SafeFileHandle>();
+            string expected = ExpectedPath(dir);
+            if (expected == null) { error = "Ruta no válida."; return null; }
+            try
+            {
+                List<string> chain = new List<string>();
+                string current = expected.TrimEnd('\\');
+                while (!string.IsNullOrEmpty(current))
+                {
+                    string withSlash = current.Length == 2 ? current + "\\" : current;
+                    chain.Insert(0, withSlash);
+                    string parent = Path.GetDirectoryName(withSlash);
+                    if (string.IsNullOrEmpty(parent)) break;
+                    current = parent.TrimEnd('\\');
+                }
+                for (int i = 0; i < chain.Count; i++)
+                {
+                    SafeFileHandle h = CreateFileW(@"\\?\" + chain[i], FILE_READ_ATTRIBUTES, FILE_SHARE_READ_WRITE,
+                        IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+                    if (h.IsInvalid)
+                    {
+                        error = "No se pudo bloquear " + chain[i] + ": " + new Win32Exception(Marshal.GetLastWin32Error()).Message;
+                        h.Dispose();
+                        ReleaseAll(handles);
+                        return null;
+                    }
+                    handles.Add(h);
+                    if (i > 0 && IsLinkReparse(h))
+                    {
+                        error = "La carpeta " + chain[i] + " es un enlace o una unión.";
+                        ReleaseAll(handles);
+                        return null;
+                    }
+                }
+                string final = FinalPath(handles[handles.Count - 1]);
+                if (final == null || !string.Equals(final.TrimEnd('\\'), expected.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                {
+                    error = "La carpeta " + dir + " no es la esperada (ruta real: " + (final ?? "?") + ").";
+                    ReleaseAll(handles);
+                    return null;
+                }
+                return handles;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                ReleaseAll(handles);
+                return null;
+            }
+        }
+
+        public static void ReleaseAll(List<SafeFileHandle> handles)
+        {
+            if (handles == null) return;
+            for (int i = 0; i < handles.Count; i++) { try { handles[i].Dispose(); } catch { } }
+            handles.Clear();
+        }
+
+        /// <summary>Comprueba que un archivo recién creado es un archivo normal en la ruta esperada.</summary>
+        public static bool IsFileAt(string path, out string error)
+        {
+            error = string.Empty;
+            string expected = ExpectedPath(path);
+            if (expected == null) { error = "Ruta no válida."; return false; }
+            using (SafeFileHandle h = CreateFileW(@"\\?\" + expected, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, IntPtr.Zero,
+                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero))
+            {
+                if (h.IsInvalid) { error = new Win32Exception(Marshal.GetLastWin32Error()).Message; return false; }
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(h, out info) || (info.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0 ||
+                    info.NumberOfLinks > 1)
+                {
+                    error = "El archivo es un enlace.";
+                    return false;
+                }
+                string final = FinalPath(h);
+                if (final == null || !string.Equals(final, expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    error = "El archivo no está en la ruta esperada.";
+                    return false;
+                }
+                return true;
+            }
+        }
+
         /// <summary>
         /// Carpetas en las que nunca se restaura un archivo desde la cuarentena.
         /// </summary>
@@ -470,6 +784,10 @@ namespace ClamGuard
                 Environment.GetFolderPath(Environment.SpecialFolder.Windows),
                 Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
                 Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms),
+                Environment.GetFolderPath(Environment.SpecialFolder.Startup),
                 AppPaths.DataDir
             };
             for (int i = 0; i < roots.Length; i++)

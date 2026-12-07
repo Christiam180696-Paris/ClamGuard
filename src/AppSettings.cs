@@ -33,28 +33,51 @@ namespace ClamGuard
         [DataMember(Order = 19)] public List<string> ExtraSignatureUrls;
         [DataMember(Order = 20)] public bool ContextMenuEnabled;
 
-        public const int CurrentSettingsVersion = 2;
+        /// <summary>Días que se conservan los archivos en cuarentena (0 = siempre).</summary>
+        [DataMember(Order = 21)] public int QuarantineMaxDays;
+        /// <summary>Espacio máximo de la cuarentena en MB; se borran los más antiguos.</summary>
+        [DataMember(Order = 22)] public int QuarantineMaxTotalMB;
+        /// <summary>Ejecutar clamd con la cuenta LocalService en lugar de SYSTEM.</summary>
+        [DataMember(Order = 23)] public bool ClamdLowPrivilege;
+        /// <summary>Hilos de análisis de la protección residente.</summary>
+        [DataMember(Order = 24)] public int ScanThreads;
+        /// <summary>Vigilar también Escritorio, Descargas, Documentos y temporal de todos los usuarios.</summary>
+        [DataMember(Order = 25)] public bool MonitorAllProfiles;
+
+        public const int CurrentSettingsVersion = 3;
 
         public AppSettings()
         {
-            // La pausa de Windows Defender ya no está activada por defecto:
-            // ClamGuard no bloquea la ejecución como lo hace Defender.
+            ApplyDefaults();
+            SettingsVersion = CurrentSettingsVersion;
+            Normalize();
+        }
+
+        /// <summary>
+        /// Valores por defecto. La protección al acceder y el análisis de USB
+        /// vienen activados: sin ellos el residente no vigila nada. La pausa de
+        /// Windows Defender no, porque ClamGuard no bloquea la ejecución como él.
+        /// </summary>
+        private void ApplyDefaults()
+        {
+            OnAccessEnabled = true;
+            ScanRemovableDrives = true;
             PauseDefender = false;
             MaxScanFileSizeMB = 200;
             Language = "es-ES";
-            SettingsVersion = CurrentSettingsVersion;
             ScheduledScanHour = 12;
-            Normalize();
+            QuarantineMaxDays = 0;
+            QuarantineMaxTotalMB = 5120;
+            ClamdLowPrivilege = true;
+            ScanThreads = 2;
+            MonitorAllProfiles = true;
         }
 
         [OnDeserializing]
         private void OnDeserializing(StreamingContext context)
         {
-            PauseDefender = false;
-            MaxScanFileSizeMB = 200;
-            Language = "es-ES";
+            ApplyDefaults();
             SettingsVersion = 0;
-            ScheduledScanHour = 12;
         }
 
         [OnDeserialized]
@@ -66,8 +89,17 @@ namespace ClamGuard
                 // defecto. Por seguridad se desactiva una vez; el usuario puede
                 // volver a activarlo en Configuración.
                 PauseDefender = false;
-                SettingsVersion = CurrentSettingsVersion;
             }
+            if (SettingsVersion < 3)
+            {
+                // Migración: antes la protección al acceder y el análisis de USB
+                // venían desactivados aunque se instalara el residente.
+                OnAccessEnabled = true;
+                ScanRemovableDrives = true;
+                ClamdLowPrivilege = true;
+                MonitorAllProfiles = true;
+            }
+            SettingsVersion = CurrentSettingsVersion;
             Normalize();
         }
 
@@ -91,6 +123,9 @@ namespace ClamGuard
             if (UpdateIntervalHours > 168) UpdateIntervalHours = 168;
             if (ClamdPort < 1024 || ClamdPort > 65535) ClamdPort = AppPaths.ClamdPort;
             if (MaxScanFileSizeMB < 1 || MaxScanFileSizeMB > 4096) MaxScanFileSizeMB = 200;
+            if (QuarantineMaxDays < 0 || QuarantineMaxDays > 3650) QuarantineMaxDays = 0;
+            if (QuarantineMaxTotalMB < 100 || QuarantineMaxTotalMB > 102400) QuarantineMaxTotalMB = 5120;
+            if (ScanThreads < 1 || ScanThreads > 8) ScanThreads = 2;
             if (string.IsNullOrEmpty(Language)) Language = "es-ES";
             if (!string.Equals(Language, "en", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(Language, "es-ES", StringComparison.OrdinalIgnoreCase))
@@ -255,6 +290,12 @@ namespace ClamGuard
         [DataMember(Order = 8)] public long LastScanFiles;
         [DataMember(Order = 9)] public int LastScanThreats;
         [DataMember(Order = 10)] public string LastScheduledScanUtc;
+        /// <summary>Estado del motor del residente (ver EngineHealth).</summary>
+        [DataMember(Order = 11)] public string EngineStatus;
+        [DataMember(Order = 12)] public string EngineDetail;
+        [DataMember(Order = 13)] public string EngineStatusUtc;
+        /// <summary>Código de producto MSI de ClamAV instalado por ClamGuard.</summary>
+        [DataMember(Order = 14)] public string ClamAvProductCode;
 
         public static DateTime? ParseUtc(string value)
         {
@@ -274,7 +315,6 @@ namespace ClamGuard
 
     public static class StateStore
     {
-        private const string MutexName = @"Global\ClamGuardStateLock";
 
         public static AppState Load()
         {
@@ -299,21 +339,12 @@ namespace ClamGuard
         public static void Mutate(Action<AppState> action)
         {
             if (action == null) return;
-            Mutex mutex = null;
-            bool locked = false;
+            DataLock stateLock = null;
             try
             {
-                try
-                {
-                    mutex = new Mutex(false, MutexName);
-                    try { locked = mutex.WaitOne(TimeSpan.FromSeconds(3)); }
-                    catch (AbandonedMutexException) { locked = true; }
-                }
-                catch
-                {
-                    locked = true;
-                }
-
+                // Candado en archivo dentro de la carpeta protegida: un mutex
+                // global podía retenerlo cualquier programa para bloquear el estado.
+                stateLock = DataLock.Acquire("state", TimeSpan.FromSeconds(3));
                 AppState state = Load();
                 action(state);
                 JsonStore.Save(AppPaths.StateFile, state);
@@ -324,11 +355,7 @@ namespace ClamGuard
             }
             finally
             {
-                if (locked && mutex != null)
-                {
-                    try { mutex.ReleaseMutex(); } catch { }
-                }
-                if (mutex != null) mutex.Dispose();
+                if (stateLock != null) stateLock.Dispose();
             }
         }
 

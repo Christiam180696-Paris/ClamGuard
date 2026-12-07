@@ -40,14 +40,11 @@ namespace ClamGuard
 
         public static void Add(string path, string threat, string action, string sha256)
         {
-            Mutex mutex = null;
-            bool locked = false;
+            DataLock historyLock = null;
             try
             {
                 Directory.CreateDirectory(AppPaths.HistoryDir);
-                mutex = new Mutex(false, @"Global\ClamGuardHistory");
-                try { locked = mutex.WaitOne(TimeSpan.FromSeconds(5)); }
-                catch (AbandonedMutexException) { locked = true; }
+                historyLock = DataLock.Acquire("history", TimeSpan.FromSeconds(5));
 
                 string file = AppPaths.ThreatHistoryFile;
                 FileInfo fi = new FileInfo(file);
@@ -72,8 +69,7 @@ namespace ClamGuard
             }
             finally
             {
-                if (locked && mutex != null) { try { mutex.ReleaseMutex(); } catch { } }
-                if (mutex != null) mutex.Dispose();
+                if (historyLock != null) historyLock.Dispose();
             }
         }
 
@@ -421,10 +417,34 @@ namespace ClamGuard
                 using (NamedPipeClientStream client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out))
                 {
                     client.Connect(3000);
+                    // Cualquier programa podría crear un canal con este nombre antes
+                    // que ClamGuard: se comprueba que el servidor es ClamGuard.
+                    if (!IsGenuineServer(client)) return false;
                     byte[] data = Encoding.UTF8.GetBytes(path ?? string.Empty);
                     client.Write(data, 0, data.Length);
                     client.Flush();
                     return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out int processId);
+
+        private static bool IsGenuineServer(NamedPipeClientStream client)
+        {
+            try
+            {
+                int pid;
+                if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out pid)) return false;
+                using (System.Diagnostics.Process p = System.Diagnostics.Process.GetProcessById(pid))
+                {
+                    string image = p.MainModule.FileName;
+                    return Deployment.SamePath(image, AppPaths.ExePath) || Deployment.SamePath(image, Deployment.InstalledExe);
                 }
             }
             catch

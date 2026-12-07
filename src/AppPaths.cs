@@ -17,9 +17,22 @@ namespace ClamGuard
 
         private static readonly string DataRoot = ResolveDataRoot();
 
+        /// <summary>
+        /// Indica si se ignoró CLAMGUARD_DATA (se registra al iniciar).
+        /// </summary>
+        public static bool CustomDataIgnored { get; private set; }
+
         private static string ResolveDataRoot()
         {
             string custom = Environment.GetEnvironmentVariable("CLAMGUARD_DATA");
+            // CLAMGUARD_DATA solo se acepta en la compilación de prueba o sin
+            // privilegios: cualquier programa del usuario puede definir variables
+            // de entorno y así desviar la versión normal a una carpeta suya.
+            if (!string.IsNullOrEmpty(custom) && Elevation.IsElevated && !IsTestExecutable())
+            {
+                CustomDataIgnored = true;
+                custom = null;
+            }
             if (!string.IsNullOrEmpty(custom))
             {
                 try
@@ -34,6 +47,20 @@ namespace ClamGuard
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), ProductName);
         }
 
+        private static bool IsTestExecutable()
+        {
+            try
+            {
+                string exe = ExePath;
+                return !string.IsNullOrEmpty(exe) &&
+                    Path.GetFileName(exe).IndexOf(".Test", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static string DataDir { get { return DataRoot; } }
         public static string SettingsFile { get { return Path.Combine(DataRoot, "settings.json"); } }
         public static string StateFile { get { return Path.Combine(DataRoot, "state.json"); } }
@@ -44,11 +71,16 @@ namespace ClamGuard
         public static string DownloadsDir { get { return Path.Combine(DataRoot, "downloads"); } }
         public static string TempDir { get { return Path.Combine(DataRoot, "temp"); } }
         public static string HistoryDir { get { return Path.Combine(DataRoot, "history"); } }
+        public static string LocksDir { get { return Path.Combine(DataRoot, "locks"); } }
+        public static string AllowListFile { get { return Path.Combine(DataRoot, "allowlist.txt"); } }
         public static string ThreatHistoryFile { get { return Path.Combine(HistoryDir, "threats.csv"); } }
         public static string UpdatesDir { get { return Path.Combine(DownloadsDir, "updates"); } }
         public static string ClamdConf { get { return Path.Combine(DataRoot, "clamd.conf"); } }
         public static string FreshclamConf { get { return Path.Combine(DataRoot, "freshclam.conf"); } }
-        public static string ClamdLog { get { return Path.Combine(LogsDir, "clamd.log"); } }
+        /// <summary>Carpeta de trabajo del motor clamd (registro y temporales).</summary>
+        public static string EngineDir { get { return Path.Combine(DataRoot, "engine"); } }
+        public static string EngineTempDir { get { return Path.Combine(EngineDir, "tmp"); } }
+        public static string ClamdLog { get { return Path.Combine(EngineDir, "clamd.log"); } }
         public static string FreshclamLog { get { return Path.Combine(LogsDir, "freshclam.log"); } }
         public static string GuiLog { get { return Path.Combine(LogsDir, "clamguard.log"); } }
         public static string ServiceLog { get { return Path.Combine(LogsDir, "resident.log"); } }
@@ -75,6 +107,9 @@ namespace ClamGuard
 
         public static void EnsureLayout()
         {
+            // Primero se valida y protege la raíz (solo SYSTEM y Administradores);
+            // después se crean las subcarpetas, que heredan esos permisos.
+            SecureFs.HardenDataDirectory();
             Directory.CreateDirectory(DataRoot);
             Directory.CreateDirectory(LogsDir);
             Directory.CreateDirectory(DatabaseDir);
@@ -82,8 +117,9 @@ namespace ClamGuard
             Directory.CreateDirectory(DownloadsDir);
             Directory.CreateDirectory(TempDir);
             Directory.CreateDirectory(HistoryDir);
-            // Solo SYSTEM y Administradores pueden escribir en la carpeta de datos.
-            SecureFs.HardenDataDirectory();
+            Directory.CreateDirectory(LocksDir);
+            Directory.CreateDirectory(EngineDir);
+            EngineAccess.Grant();
         }
 
         public static bool IsValidClamAvDir(string dir, bool requireClamd)
@@ -159,6 +195,65 @@ namespace ClamGuard
         private static void AddCandidate(List<string> list, string path)
         {
             if (!string.IsNullOrEmpty(path) && !list.Contains(path)) list.Add(path);
+        }
+
+        /// <summary>
+        /// Carpetas que vigila el residente: las configuradas y, si se eligió,
+        /// el Escritorio, Descargas, Documentos y la carpeta temporal de cada
+        /// usuario del equipo (el servicio se ejecuta como SYSTEM y no tiene
+        /// las carpetas de ningún usuario como propias).
+        /// </summary>
+        public static List<string> EffectiveMonitorPaths(AppSettings settings)
+        {
+            List<string> list = new List<string>();
+            if (settings == null) return list;
+            if (settings.MonitorPaths != null)
+            {
+                foreach (string p in settings.MonitorPaths) AddIfDirectory(list, p);
+            }
+            if (settings.MonitorAllProfiles)
+            {
+                foreach (string profile in UserProfileDirectories())
+                {
+                    AddIfDirectory(list, Path.Combine(profile, "Desktop"));
+                    AddIfDirectory(list, Path.Combine(profile, "Downloads"));
+                    AddIfDirectory(list, Path.Combine(profile, "Documents"));
+                    AddIfDirectory(list, Path.Combine(profile, @"AppData\Local\Temp"));
+                }
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Carpetas de perfil de las cuentas de usuario del equipo (no las de
+        /// servicios del sistema).
+        /// </summary>
+        public static List<string> UserProfileDirectories()
+        {
+            List<string> result = new List<string>();
+            try
+            {
+                using (Microsoft.Win32.RegistryKey list = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"))
+                {
+                    if (list == null) return result;
+                    foreach (string sid in list.GetSubKeyNames())
+                    {
+                        if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase)) continue;
+                        using (Microsoft.Win32.RegistryKey key = list.OpenSubKey(sid))
+                        {
+                            string path = key == null ? null : key.GetValue("ProfileImagePath") as string;
+                            if (string.IsNullOrEmpty(path)) continue;
+                            path = Environment.ExpandEnvironmentVariables(path);
+                            if (Directory.Exists(path) && !ContainsPath(result, path)) result.Add(path);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return result;
         }
 
         public static List<string> DefaultMonitoredPaths()

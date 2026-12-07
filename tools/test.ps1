@@ -125,7 +125,7 @@ New-Junction $docs $secret
 $q2 = [ClamGuard.QuarantineStore]::QuarantineFile((Join-Path $docs 'a.txt'), 'Test.Signature')
 Check 'Cuarentena a traves de una union se rechaza' (-not $q2.Success)
 $sched = $false; $derr = ''
-$d = [ClamGuard.QuarantineStore]::DeleteFilePermanently((Join-Path $docs 'a.txt'), [ref]$sched, [ref]$derr)
+$d = [ClamGuard.QuarantineStore]::DeleteFilePermanently((Join-Path $docs 'a.txt'), 'Test.Signature', [ref]$sched, [ref]$derr)
 Check 'Borrado a traves de una union se rechaza' (-not $d)
 Check 'El archivo protegido sigue intacto' ((Get-Content (Join-Path $secret 'a.txt')) -eq 'PROTEGIDO')
 Check 'No se restaura en System32' ([ClamGuard.SecureFs]::IsProtectedSystemLocation((Join-Path $sys32 'x.dll')))
@@ -172,7 +172,8 @@ $legacy = '{"ClamAvDirectory":"","PauseDefender":true,"MonitorPaths":[],"QuickSc
 [IO.File]::WriteAllText((Join-Path $env:CLAMGUARD_DATA 'settings.json'), $legacy)
 $st = [ClamGuard.AppSettings]::Load()
 Check 'Migracion: se desactiva la pausa de Defender' (-not $st.PauseDefender)
-Check 'Migracion: version de configuracion actualizada' ($st.SettingsVersion -eq 2)
+Check 'Migracion: version de configuracion actualizada' ($st.SettingsVersion -eq 3)
+Check 'Migracion: se activa la proteccion en tiempo real' ($st.OnAccessEnabled -and $st.ScanRemovableDrives)
 $st.PauseDefender = $true; $st.Save()
 Check 'La pausa elegida despues de migrar se respeta' ([ClamGuard.AppSettings]::Load().PauseDefender)
 $s = New-Object ClamGuard.AppSettings

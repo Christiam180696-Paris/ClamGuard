@@ -1,12 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
 using System.Text;
-using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 namespace ClamGuard
@@ -47,6 +45,17 @@ namespace ClamGuard
         public QuarantineEntry Entry;
     }
 
+    /// <summary>
+    /// Cuarentena cifrada.
+    ///
+    /// Formato v2 («CGQ2»): AES-256-CBC + HMAC-SHA256 sobre IV y datos cifrados,
+    /// con dos claves distintas derivadas de la clave maestra (una para cifrar y
+    /// otra para autenticar). El formato v1 («CGQ1», misma clave para ambas) se
+    /// sigue pudiendo leer.
+    ///
+    /// La clave maestra se protege con DPAPI de equipo y solo SYSTEM y
+    /// Administradores pueden leer la carpeta de la cuarentena.
+    /// </summary>
     public static class QuarantineStore
     {
         private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("ClamGuard.Quarantine.Key.v1");
@@ -56,6 +65,8 @@ namespace ClamGuard
         private const int IvLength = 16;
         private const int MacLength = 32;
         private const long MaxQuarantineBytes = 1024L * 1024 * 1024;
+        private const string LockName = "quarantine";
+        private static readonly TimeSpan LockTimeout = TimeSpan.FromSeconds(30);
 
         public static List<QuarantineEntry> List()
         {
@@ -66,20 +77,8 @@ namespace ClamGuard
                 string[] files = Directory.GetFiles(AppPaths.QuarantineDir, "*.json");
                 for (int i = 0; i < files.Length; i++)
                 {
-                    try
-                    {
-                        using (FileStream fs = File.OpenRead(files[i]))
-                        {
-                            DataContractJsonSerializer ser = new DataContractJsonSerializer(typeof(QuarantineEntry));
-                            QuarantineEntry entry = (QuarantineEntry)ser.ReadObject(fs);
-                            if (entry != null && !string.IsNullOrEmpty(entry.Id) &&
-                                File.Exists(PayloadPath(entry.Id)))
-                                result.Add(entry);
-                        }
-                    }
-                    catch
-                    {
-                    }
+                    QuarantineEntry entry = ReadEntry(files[i]);
+                    if (entry != null && File.Exists(PayloadPath(entry.Id))) result.Add(entry);
                 }
                 result.Sort(delegate(QuarantineEntry a, QuarantineEntry b)
                 {
@@ -91,6 +90,27 @@ namespace ClamGuard
                 AppLog.Warn("No se pudo leer la cuarentena: " + ex.Message);
             }
             return result;
+        }
+
+        private static QuarantineEntry ReadEntry(string file)
+        {
+            try
+            {
+                using (FileStream fs = File.OpenRead(file))
+                {
+                    DataContractJsonSerializer ser = new DataContractJsonSerializer(typeof(QuarantineEntry));
+                    QuarantineEntry entry = (QuarantineEntry)ser.ReadObject(fs);
+                    if (entry == null || string.IsNullOrEmpty(entry.Id)) return null;
+                    // El identificador forma parte de rutas: solo hexadecimal.
+                    for (int i = 0; i < entry.Id.Length; i++)
+                        if (!Uri.IsHexDigit(entry.Id[i])) return null;
+                    return entry;
+                }
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         public static QuarantineResult QuarantineFile(string filePath, string signature)
@@ -107,18 +127,15 @@ namespace ClamGuard
                 return result;
             }
 
-            Mutex mutex = null;
-            bool locked = false;
             string payloadTemp = null;
             string payload = null;
             SafeFileHandle handle = null;
+            DataLock quarantineLock = null;
             try
             {
                 AppPaths.EnsureLayout();
-                mutex = new Mutex(false, @"Global\ClamGuardQuarantine");
-                try { locked = mutex.WaitOne(TimeSpan.FromSeconds(30)); }
-                catch (AbandonedMutexException) { locked = true; }
-                if (!locked) { result.Error = "La cuarentena está ocupada. Inténtalo de nuevo."; return result; }
+                quarantineLock = DataLock.Acquire(LockName, LockTimeout);
+                if (quarantineLock == null) { result.Error = "La cuarentena está ocupada. Inténtalo de nuevo."; return result; }
 
                 // Se abre el archivo una sola vez, se verifica que su ruta real no
                 // pase por enlaces y se cifra y borra a través del mismo handle.
@@ -132,14 +149,14 @@ namespace ClamGuard
                     return result;
                 }
 
-                FileInfo info = new FileInfo(filePath);
-                if (info.Length > MaxQuarantineBytes)
+                long length = SecureFs.GetLength(handle);
+                if (length > MaxQuarantineBytes)
                 {
                     result.Error = "El archivo es demasiado grande para la cuarentena (más de 1 GB).";
                     return result;
                 }
                 long free = AppPaths.GetFreeSpace(AppPaths.QuarantineDir);
-                if (free > 0 && free < info.Length + 10L * 1024 * 1024)
+                if (free > 0 && free < length + 10L * 1024 * 1024)
                 {
                     result.Error = "No hay espacio suficiente en disco para la cuarentena.";
                     return result;
@@ -148,36 +165,37 @@ namespace ClamGuard
                 string id = Guid.NewGuid().ToString("N");
                 payload = PayloadPath(id);
                 payloadTemp = payload + ".tmp";
+                string fullPath = Path.GetFullPath(filePath);
 
-                byte[] key = GetKey();
+                byte[] master = GetKey();
                 byte[] iv;
                 byte[] hash;
-                EncryptFile(handle, payloadTemp, key, out iv, out hash);
+                EncryptFile(handle, payloadTemp, EncryptionKey(master), out iv, out hash);
+                string sha = ToHex(hash);
 
-                using (FileStream output = new FileStream(payload, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                // Si el mismo archivo ya estaba en cuarentena (por ejemplo, porque
+                // estaba en uso y se volvió a detectar), no se guarda otra copia.
+                QuarantineEntry existing = FindEntry(sha, fullPath);
+                QuarantineEntry entry;
+                if (existing != null)
                 {
-                    output.Write(new byte[] { (byte)'C', (byte)'G', (byte)'Q', (byte)'1' }, 0, MagicLength);
-                    output.Write(iv, 0, iv.Length);
-                    byte[] mac = ComputeMac(payloadTemp, iv, key);
-                    output.Write(mac, 0, mac.Length);
-                    using (FileStream encrypted = File.OpenRead(payloadTemp))
-                    {
-                        byte[] buffer = new byte[65536];
-                        int read;
-                        while ((read = encrypted.Read(buffer, 0, buffer.Length)) > 0)
-                            output.Write(buffer, 0, read);
-                    }
+                    TryDeleteFile(payloadTemp);
+                    payload = null;
+                    entry = existing;
                 }
-                TryDeleteFile(payloadTemp);
-
-                QuarantineEntry entry = new QuarantineEntry();
-                entry.Id = id;
-                entry.OriginalPath = Path.GetFullPath(filePath);
-                entry.ThreatName = string.IsNullOrEmpty(signature) ? "Desconocido" : signature;
-                entry.Size = info.Length;
-                entry.Sha256 = ToHex(hash);
-                entry.QuarantinedUtc = AppState.ToUtc(DateTime.UtcNow);
-                JsonStore.Save(EntryPath(id), entry);
+                else
+                {
+                    WritePayload(payload, payloadTemp, iv, MacKey(master));
+                    TryDeleteFile(payloadTemp);
+                    entry = new QuarantineEntry();
+                    entry.Id = id;
+                    entry.OriginalPath = fullPath;
+                    entry.ThreatName = string.IsNullOrEmpty(signature) ? "Desconocido" : signature;
+                    entry.Size = length;
+                    entry.Sha256 = sha;
+                    entry.QuarantinedUtc = AppState.ToUtc(DateTime.UtcNow);
+                    JsonStore.Save(EntryPath(id), entry);
+                }
 
                 string deleteError = "el archivo está en uso o es un vínculo físico";
                 bool deleted = canDelete && SecureFs.DeleteByHandle(handle, out deleteError);
@@ -194,6 +212,8 @@ namespace ClamGuard
                 StateStore.RecordThreat(entry.OriginalPath, entry.ThreatName);
                 ThreatHistory.Add(entry.OriginalPath, entry.ThreatName,
                     deleted ? "cuarentena" : "copia en cuarentena (original en uso)", entry.Sha256);
+
+                EnforceLimitsLocked(AppSettings.Load(), entry.Id);
                 return result;
             }
             catch (Exception ex)
@@ -207,24 +227,44 @@ namespace ClamGuard
             finally
             {
                 if (handle != null) handle.Dispose();
-                if (locked && mutex != null) { try { mutex.ReleaseMutex(); } catch { } }
-                if (mutex != null) mutex.Dispose();
+                if (quarantineLock != null) quarantineLock.Dispose();
             }
         }
 
+        private static QuarantineEntry FindEntry(string sha, string originalPath)
+        {
+            try
+            {
+                foreach (string file in Directory.GetFiles(AppPaths.QuarantineDir, "*.json"))
+                {
+                    QuarantineEntry e = ReadEntry(file);
+                    if (e != null && string.Equals(e.Sha256, sha, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(e.OriginalPath, originalPath, StringComparison.OrdinalIgnoreCase) &&
+                        File.Exists(PayloadPath(e.Id)))
+                        return e;
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Restaura un archivo. Mientras se escribe, todas las carpetas de la ruta
+        /// de destino quedan bloqueadas para que nadie las sustituya por una unión.
+        /// </summary>
         public static bool Restore(QuarantineEntry entry, bool overwrite, out string error)
         {
             error = string.Empty;
             if (entry == null) { error = "Entrada no válida."; return false; }
-            Mutex mutex = null;
-            bool locked = false;
+            DataLock quarantineLock = null;
+            List<SafeFileHandle> chain = null;
             string temp = null;
             try
             {
-                mutex = new Mutex(false, @"Global\ClamGuardQuarantine");
-                try { locked = mutex.WaitOne(TimeSpan.FromSeconds(30)); }
-                catch (AbandonedMutexException) { locked = true; }
-                if (!locked) { error = "La cuarentena está ocupada."; return false; }
+                quarantineLock = DataLock.Acquire(LockName, LockTimeout);
+                if (quarantineLock == null) { error = "La cuarentena está ocupada."; return false; }
 
                 string payload = PayloadPath(entry.Id);
                 if (!File.Exists(payload)) { error = "El archivo en cuarentena no existe."; return false; }
@@ -236,15 +276,17 @@ namespace ClamGuard
                 if (string.IsNullOrEmpty(parent)) { error = "Ruta de destino no válida."; return false; }
                 if (SecureFs.IsProtectedSystemLocation(target))
                 {
-                    error = "Por seguridad no se restauran archivos en carpetas del sistema, Archivos de programa " +
-                        "ni en la carpeta de ClamGuard. Restáuralo manualmente si estás seguro.";
+                    error = "Por seguridad no se restauran archivos en carpetas del sistema, Archivos de programa, " +
+                        "ProgramData, carpetas de inicio ni en la carpeta de ClamGuard. Restáuralo manualmente si estás seguro.";
                     return false;
                 }
                 Directory.CreateDirectory(parent);
-                string parentError;
-                if (!SecureFs.IsDirectoryPathGenuine(parent, out parentError))
+
+                string chainError;
+                chain = SecureFs.LockDirectoryChain(parent, out chainError);
+                if (chain == null)
                 {
-                    error = "No se restaura: " + parentError;
+                    error = "No se restaura: " + chainError;
                     return false;
                 }
                 if (File.Exists(target) && !overwrite)
@@ -260,6 +302,12 @@ namespace ClamGuard
                     error = "La verificación de integridad del archivo falló.";
                     return false;
                 }
+                string tempError;
+                if (!SecureFs.IsFileAt(temp, out tempError))
+                {
+                    error = "No se restaura: " + tempError;
+                    return false;
+                }
 
                 if (File.Exists(target))
                 {
@@ -272,7 +320,14 @@ namespace ClamGuard
                 TryDeleteFile(payload);
                 TryDeleteFile(EntryPath(entry.Id));
                 AppLog.Ok("Restaurado desde cuarentena: " + target);
+                ThreatHistory.Add(target, entry.ThreatName, "restaurado", entry.Sha256);
                 return true;
+            }
+            catch (CryptographicException)
+            {
+                error = "No se pudo descifrar el archivo: la clave de la cuarentena no coincide.";
+                AppLog.Error(error);
+                return false;
             }
             catch (Exception ex)
             {
@@ -283,8 +338,8 @@ namespace ClamGuard
             finally
             {
                 if (temp != null) { try { if (File.Exists(temp)) File.Delete(temp); } catch { } }
-                if (locked && mutex != null) { try { mutex.ReleaseMutex(); } catch { } }
-                if (mutex != null) mutex.Dispose();
+                SecureFs.ReleaseAll(chain);
+                if (quarantineLock != null) quarantineLock.Dispose();
             }
         }
 
@@ -292,33 +347,66 @@ namespace ClamGuard
         {
             error = string.Empty;
             if (entry == null) { error = "Entrada no válida."; return false; }
-            Mutex mutex = null;
-            bool locked = false;
-            try
+            using (DataLock quarantineLock = DataLock.Acquire(LockName, LockTimeout))
             {
-                mutex = new Mutex(false, @"Global\ClamGuardQuarantine");
-                try { locked = mutex.WaitOne(TimeSpan.FromSeconds(30)); }
-                catch (AbandonedMutexException) { locked = true; }
-                if (!locked) { error = "La cuarentena está ocupada."; return false; }
-
+                if (quarantineLock == null) { error = "La cuarentena está ocupada."; return false; }
                 TryDeleteFile(PayloadPath(entry.Id));
                 TryDeleteFile(EntryPath(entry.Id));
                 AppLog.Ok("Eliminado de cuarentena: " + entry.OriginalPath);
                 return true;
             }
-            catch (Exception ex)
+        }
+
+        /// <summary>
+        /// Aplica la caducidad y el espacio máximo de la cuarentena: se borran las
+        /// entradas más antiguas. Se llama tras cada cuarentena y desde el servicio.
+        /// </summary>
+        public static void EnforceLimits(AppSettings settings)
+        {
+            using (DataLock quarantineLock = DataLock.Acquire(LockName, LockTimeout))
             {
-                error = "No se pudo eliminar: " + ex.Message;
-                return false;
-            }
-            finally
-            {
-                if (locked && mutex != null) { try { mutex.ReleaseMutex(); } catch { } }
-                if (mutex != null) mutex.Dispose();
+                if (quarantineLock == null) return;
+                EnforceLimitsLocked(settings, null);
             }
         }
 
-        public static bool DeleteFilePermanently(string path, out bool scheduled, out string error)
+        private static void EnforceLimitsLocked(AppSettings settings, string keepId)
+        {
+            try
+            {
+                if (settings == null) return;
+                List<QuarantineEntry> entries = List();
+                entries.Sort(delegate(QuarantineEntry a, QuarantineEntry b) { return a.QuarantinedLocal.CompareTo(b.QuarantinedLocal); });
+                long limit = (long)settings.QuarantineMaxTotalMB * 1024 * 1024;
+                long total = 0;
+                foreach (QuarantineEntry e in entries)
+                {
+                    try { total += new FileInfo(PayloadPath(e.Id)).Length; } catch { }
+                }
+                foreach (QuarantineEntry e in entries)
+                {
+                    if (e.Id == keepId) continue;
+                    bool expired = settings.QuarantineMaxDays > 0 &&
+                        e.QuarantinedLocal != DateTime.MinValue &&
+                        DateTime.Now - e.QuarantinedLocal > TimeSpan.FromDays(settings.QuarantineMaxDays);
+                    if (!expired && total <= limit) continue;
+                    long size = 0;
+                    try { size = new FileInfo(PayloadPath(e.Id)).Length; } catch { }
+                    TryDeleteFile(PayloadPath(e.Id));
+                    TryDeleteFile(EntryPath(e.Id));
+                    total -= size;
+                    string reason = expired ? "caducada" : "espacio máximo superado";
+                    AppLog.Info("Cuarentena: se elimina la entrada " + e.OriginalPath + " (" + reason + ").");
+                    ThreatHistory.Add(e.OriginalPath, e.ThreatName, "eliminada de la cuarentena (" + reason + ")", e.Sha256);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("No se pudieron aplicar los límites de la cuarentena: " + ex.Message);
+            }
+        }
+
+        public static bool DeleteFilePermanently(string path, string signature, out bool scheduled, out string error)
         {
             scheduled = false;
             error = string.Empty;
@@ -343,21 +431,41 @@ namespace ClamGuard
                         error = "No se pudo eliminar el archivo (está en uso o es un vínculo físico).";
                         return false;
                     }
+                    string hash = HashHandle(handle);
                     string deleteError;
                     if (!SecureFs.DeleteByHandle(handle, out deleteError))
                     {
                         error = "No se pudo eliminar el archivo: " + deleteError;
                         return false;
                     }
+                    AppLog.Ok("Archivo eliminado: " + path);
+                    ThreatHistory.Add(path, signature ?? string.Empty, "eliminado", hash);
                 }
-                AppLog.Ok("Archivo eliminado: " + path);
-                ThreatHistory.Add(path, string.Empty, "eliminado", string.Empty);
                 return true;
             }
             catch (Exception ex)
             {
                 error = "No se pudo eliminar: " + ex.Message;
                 return false;
+            }
+        }
+
+        private static string HashHandle(SafeFileHandle handle)
+        {
+            try
+            {
+                using (SHA256 sha = SHA256.Create())
+                {
+                    byte[] buffer = new byte[65536];
+                    int read;
+                    while ((read = SecureFs.Read(handle, buffer)) > 0) sha.TransformBlock(buffer, 0, read, null, 0);
+                    sha.TransformFinalBlock(new byte[0], 0, 0);
+                    return ToHex(sha.Hash);
+                }
+            }
+            catch
+            {
+                return string.Empty;
             }
         }
 
@@ -369,35 +477,61 @@ namespace ClamGuard
             try { if (File.Exists(path)) File.Delete(path); } catch { }
         }
 
+        // ------------------------------------------------------------------
+        // Claves
+        // ------------------------------------------------------------------
+
         private static byte[] GetKey()
         {
             lock (KeySync)
             {
                 if (_key != null) return _key;
                 string keyPath = Path.Combine(AppPaths.QuarantineDir, "quarantine.key");
-                try
+                if (File.Exists(keyPath))
                 {
-                    if (File.Exists(keyPath))
+                    try
                     {
                         byte[] protectedBytes = File.ReadAllBytes(keyPath);
-                        _key = ProtectedData.Unprotect(protectedBytes, Entropy, DataProtectionScope.LocalMachine);
-                        if (_key != null && _key.Length == 32) return _key;
+                        byte[] key = ProtectedData.Unprotect(protectedBytes, Entropy, DataProtectionScope.LocalMachine);
+                        if (key != null && key.Length == 32)
+                        {
+                            _key = key;
+                            return _key;
+                        }
                     }
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Warn("No se pudo leer la clave de cuarentena: " + ex.Message);
+                    catch (Exception ex)
+                    {
+                        AppLog.Error("No se pudo leer la clave de la cuarentena: " + ex.Message);
+                    }
+                    // No se sobrescribe: se guarda aparte por si se puede recuperar
+                    // y las entradas antiguas no se pierden para siempre.
+                    string backup = keyPath + ".unreadable-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+                    try { File.Move(keyPath, backup); } catch { }
+                    AppLog.Error("Se crea una clave nueva de cuarentena; la anterior se conserva en " + backup + ".");
                 }
 
-                byte[] key = new byte[32];
+                byte[] fresh = new byte[32];
                 using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
-                    rng.GetBytes(key);
-                byte[] protectedKey = ProtectedData.Protect(key, Entropy, DataProtectionScope.LocalMachine);
+                    rng.GetBytes(fresh);
+                byte[] protectedKey = ProtectedData.Protect(fresh, Entropy, DataProtectionScope.LocalMachine);
                 File.WriteAllBytes(keyPath, protectedKey);
-                _key = key;
-                return key;
+                _key = fresh;
+                return fresh;
             }
         }
+
+        private static byte[] Derive(byte[] master, string purpose)
+        {
+            using (HMACSHA256 hmac = new HMACSHA256(master))
+                return hmac.ComputeHash(Encoding.ASCII.GetBytes("ClamGuard.Quarantine." + purpose));
+        }
+
+        private static byte[] EncryptionKey(byte[] master) { return Derive(master, "Encryption.v2"); }
+        private static byte[] MacKey(byte[] master) { return Derive(master, "Authentication.v2"); }
+
+        // ------------------------------------------------------------------
+        // Cifrado
+        // ------------------------------------------------------------------
 
         private static void EncryptFile(SafeFileHandle source, string destination, byte[] key, out byte[] iv, out byte[] hash)
         {
@@ -432,6 +566,24 @@ namespace ClamGuard
             }
         }
 
+        private static void WritePayload(string payload, string encryptedTemp, byte[] iv, byte[] macKey)
+        {
+            using (FileStream output = new FileStream(payload, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                output.Write(new byte[] { (byte)'C', (byte)'G', (byte)'Q', (byte)'2' }, 0, MagicLength);
+                output.Write(iv, 0, iv.Length);
+                byte[] mac = ComputeMac(encryptedTemp, iv, macKey);
+                output.Write(mac, 0, mac.Length);
+                using (FileStream encrypted = File.OpenRead(encryptedTemp))
+                {
+                    byte[] buffer = new byte[65536];
+                    int read;
+                    while ((read = encrypted.Read(buffer, 0, buffer.Length)) > 0)
+                        output.Write(buffer, 0, read);
+                }
+            }
+        }
+
         private static byte[] ComputeMac(string encryptedFile, byte[] iv, byte[] key)
         {
             using (HMACSHA256 hmac = new HMACSHA256(key))
@@ -449,23 +601,27 @@ namespace ClamGuard
             }
         }
 
-        private static string DecryptFile(string payload, string destination, byte[] key)
+        private static string DecryptFile(string payload, string destination, byte[] master)
         {
             using (FileStream input = new FileStream(payload, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 byte[] header = new byte[MagicLength + IvLength + MacLength];
                 if (input.Length < header.Length) throw new InvalidDataException("Archivo de cuarentena truncado.");
                 int readHeader = input.Read(header, 0, header.Length);
-                if (readHeader != header.Length ||
-                    header[0] != 'C' || header[1] != 'G' || header[2] != 'Q' || header[3] != '1')
+                if (readHeader != header.Length || header[0] != 'C' || header[1] != 'G' || header[2] != 'Q' ||
+                    (header[3] != '1' && header[3] != '2'))
                     throw new InvalidDataException("Formato de cuarentena desconocido.");
+
+                bool v2 = header[3] == '2';
+                byte[] encKey = v2 ? EncryptionKey(master) : master;
+                byte[] macKey = v2 ? MacKey(master) : master;
 
                 byte[] iv = new byte[IvLength];
                 byte[] expectedMac = new byte[MacLength];
                 Array.Copy(header, MagicLength, iv, 0, IvLength);
                 Array.Copy(header, MagicLength + IvLength, expectedMac, 0, MacLength);
 
-                using (HMACSHA256 hmac = new HMACSHA256(key))
+                using (HMACSHA256 hmac = new HMACSHA256(macKey))
                 {
                     hmac.TransformBlock(iv, 0, iv.Length, null, 0);
                     byte[] buffer = new byte[65536];
@@ -483,7 +639,7 @@ namespace ClamGuard
                     aes.KeySize = 256;
                     aes.Mode = CipherMode.CBC;
                     aes.Padding = PaddingMode.PKCS7;
-                    using (ICryptoTransform decryptor = aes.CreateDecryptor(key, iv))
+                    using (ICryptoTransform decryptor = aes.CreateDecryptor(encKey, iv))
                     using (SHA256 sha = SHA256.Create())
                     using (CryptoStream crypto = new CryptoStream(input, decryptor, CryptoStreamMode.Read))
                     using (FileStream output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -510,11 +666,94 @@ namespace ClamGuard
             return diff == 0;
         }
 
-        private static string ToHex(byte[] bytes)
+        public static string ToHex(byte[] bytes)
         {
             StringBuilder sb = new StringBuilder(bytes.Length * 2);
             for (int i = 0; i < bytes.Length; i++) sb.Append(bytes[i].ToString("x2"));
             return sb.ToString();
+        }
+    }
+
+    /// <summary>
+    /// Archivos que el usuario ha marcado como seguros (falsos positivos), por
+    /// su SHA-256. ClamGuard no actúa sobre ellos aunque el motor los detecte.
+    /// </summary>
+    public static class AllowList
+    {
+        private static readonly object Sync = new object();
+
+        public static HashSet<string> Load()
+        {
+            HashSet<string> result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (!File.Exists(AppPaths.AllowListFile)) return result;
+                foreach (string line in File.ReadAllLines(AppPaths.AllowListFile))
+                {
+                    string value = line.Trim();
+                    int space = value.IndexOf(' ');
+                    if (space > 0) value = value.Substring(0, space);
+                    if (IsSha256(value)) result.Add(value.ToLowerInvariant());
+                }
+            }
+            catch
+            {
+            }
+            return result;
+        }
+
+        public static bool IsSha256(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length != 64) return false;
+            for (int i = 0; i < value.Length; i++) if (!Uri.IsHexDigit(value[i])) return false;
+            return true;
+        }
+
+        public static void Add(string sha256, string note)
+        {
+            if (!IsSha256(sha256)) return;
+            lock (Sync)
+            {
+                if (Load().Contains(sha256)) return;
+                AppPaths.EnsureLayout();
+                string comment = (note ?? string.Empty).Replace("\r", " ").Replace("\n", " ");
+                File.AppendAllText(AppPaths.AllowListFile, sha256.ToLowerInvariant() + " " + comment + "\r\n", new UTF8Encoding(false));
+            }
+            AppLog.Info("Añadido a la lista de permitidos: " + sha256 + " " + note);
+        }
+
+        public static void Remove(string sha256)
+        {
+            lock (Sync)
+            {
+                if (!File.Exists(AppPaths.AllowListFile)) return;
+                List<string> kept = new List<string>();
+                foreach (string line in File.ReadAllLines(AppPaths.AllowListFile))
+                    if (!line.Trim().StartsWith(sha256, StringComparison.OrdinalIgnoreCase)) kept.Add(line);
+                File.WriteAllLines(AppPaths.AllowListFile, kept.ToArray(), new UTF8Encoding(false));
+            }
+        }
+
+        /// <summary>
+        /// Comprueba si el archivo está permitido. Solo calcula el hash si la
+        /// lista no está vacía.
+        /// </summary>
+        public static bool IsAllowed(string path, out string sha256)
+        {
+            sha256 = string.Empty;
+            HashSet<string> allowed = Load();
+            if (allowed.Count == 0) return false;
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (SHA256 sha = SHA256.Create())
+                    sha256 = QuarantineStore.ToHex(sha.ComputeHash(fs));
+                return allowed.Contains(sha256);
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 }

@@ -62,20 +62,30 @@ namespace ClamGuard
         private string _lastThreatSeen;
         private readonly CancellationTokenSource _channelCts = new CancellationTokenSource();
 
-        public MainForm() : this(false, null)
+        public MainForm() : this(false, null, false)
         {
         }
 
-        public MainForm(bool startUninstall) : this(startUninstall, null)
+        public MainForm(bool startUninstall) : this(startUninstall, null, false)
         {
         }
 
-        public MainForm(bool startUninstall, string initialScanPath)
+        public MainForm(bool startUninstall, string initialScanPath) : this(startUninstall, initialScanPath, false)
         {
+        }
+
+        private readonly bool _startInTray;
+
+        public MainForm(bool startUninstall, string initialScanPath, bool startInTray)
+        {
+            _startInTray = startInTray;
             _startUninstall = startUninstall;
             _initialScanPath = initialScanPath;
             _settings = AppSettings.Load();
             AppPaths.EnsureLayout();
+            // Se guarda la configuración en el primer arranque: si no, el servicio
+            // (que se ejecuta como SYSTEM) calcularía otras carpetas por defecto.
+            if (!File.Exists(AppPaths.SettingsFile) && Elevation.IsElevated) _settings.Save();
             AppLog.Init("clamguard");
             L10n.Load(_settings.Language);
             _lastThreatSeen = StateStore.Load().LastThreatUtc;
@@ -127,6 +137,10 @@ namespace ClamGuard
                     string path = _initialScanPath;
                     _initialScanPath = null;
                     BeginInvoke(new Action(delegate { ScanFromShell(path); }));
+                }
+                else if (_startInTray)
+                {
+                    BeginInvoke(new Action(HideToTray));
                 }
             };
         }
@@ -201,7 +215,7 @@ namespace ClamGuard
             _trayTimer.Tick += delegate
             {
                 if (IsDisposed) return;
-                UpdateTray(ResidentService.GetState());
+                ApplyResidentState(ResidentService.GetState());
                 CheckThreatNotification();
             };
             _trayTimer.Start();
@@ -266,13 +280,15 @@ namespace ClamGuard
         private void UpdateTray(ResidentState state)
         {
             if (_tray == null || IsDisposed) return;
-            bool active = state == ResidentState.Running;
+            bool running = state == ResidentState.Running;
+            // El punto verde solo aparece si la protección funciona de verdad.
+            bool active = running && ProtectionProblem() == null;
             try
             {
                 _tray.Icon = active ? _trayActiveIcon : _trayIdleIcon;
                 _tray.Text = L10n.Tr(active
                     ? "ClamGuard · Protección residente activa"
-                    : "ClamGuard · Protección residente inactiva");
+                    : (running ? "ClamGuard · Protección con problemas" : "ClamGuard · Protección residente inactiva"));
 
                 if (_trayStateItem != null)
                 {
@@ -381,13 +397,22 @@ namespace ClamGuard
 
             if (ResidentService.IsRunning())
             {
+                // Salir de la ventana ya no detiene la protección: el residente es
+                // un servicio de Windows y sigue funcionando sin la interfaz.
                 DialogResult answer = Msg.Show(
-                    "La protección residente está activa.\n\n" +
-                    "Si sales de ClamGuard, se detendrá el residente y Windows Defender volverá a activarse.\n\n" +
-                    "¿Detener la protección residente y salir?",
-                    "Salir de ClamGuard", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
-                    MessageBoxDefaultButton.Button2);
-                if (answer != DialogResult.Yes) return;
+                    "La protección residente es un servicio de Windows y seguirá activa aunque cierres ClamGuard.\n\n" +
+                    "Sí: salir y mantener la protección (recomendado).\n" +
+                    "No: detener la protección residente y salir.\n" +
+                    "Cancelar: no salir.",
+                    "Salir de ClamGuard", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button1);
+                if (answer == DialogResult.Cancel) return;
+                if (answer == DialogResult.Yes)
+                {
+                    _allowClose = true;
+                    Close();
+                    return;
+                }
 
                 SetBusy(true, "Deteniendo el servicio residente…", false);
                 string error = string.Empty;
@@ -1147,7 +1172,11 @@ namespace ClamGuard
             switch (state)
             {
                 case ResidentState.Running:
-                    _pillResident.SetState("Activa", Theme.SuccessSoft, Theme.Success, Theme.SuccessBorder);
+                    string problem = ProtectionProblem();
+                    if (problem == null)
+                        _pillResident.SetState("Activa", Theme.SuccessSoft, Theme.Success, Theme.SuccessBorder);
+                    else
+                        _pillResident.SetState("Con problemas", Theme.WarningSoft, Theme.Warning, Theme.WarningBorder);
                     _btnResident.Text = L10n.T("Detener residente");
                     _btnResident.Style = ButtonStyle.Secondary;
                     break;
@@ -1176,6 +1205,28 @@ namespace ClamGuard
             }
             _btnResident.Enabled = !_busy;
             UpdateTray(state);
+        }
+
+        private string _lastProblemLogged;
+
+        /// <summary>
+        /// Motivo por el que la protección residente no funciona por completo
+        /// aunque el servicio esté en marcha, o null si todo va bien.
+        /// </summary>
+        private string ProtectionProblem()
+        {
+            string problem = null;
+            if (_settings != null && !_settings.OnAccessEnabled)
+                problem = "El análisis en tiempo real está desactivado en Configuración: el residente no vigila carpetas.";
+            else
+                problem = EngineHealth.Describe(StateStore.Load());
+            if (problem != null && !string.Equals(problem, _lastProblemLogged, StringComparison.Ordinal))
+            {
+                _lastProblemLogged = problem;
+                AppendLog(LogLevel.Warn, problem);
+            }
+            if (problem == null) _lastProblemLogged = null;
+            return problem;
         }
 
         private static string RelativeTime(DateTime? utc)
@@ -1888,7 +1939,7 @@ namespace ClamGuard
             }
         }
 
-        private void CheckUpdates()
+        private async void CheckUpdates()
         {
             if (_busy) return;
             SetBusy(true, "Buscando actualizaciones...", false);
@@ -1896,9 +1947,11 @@ namespace ClamGuard
             UpdateInfo info = null;
             try
             {
-                info = Task.Run(delegate { return UpdateChecker.Check(); }).Result;
+                // En segundo plano: antes la ventana se quedaba congelada esperando a GitHub.
+                info = await Task.Run(delegate { return UpdateChecker.Check(); });
             }
             catch { }
+            if (IsDisposed) return;
             SetBusy(false, "Listo.", false);
             if (info == null)
             {
@@ -2075,6 +2128,16 @@ namespace ClamGuard
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
             if (_allowClose) return;
+
+            // Al apagar, cerrar sesión o desde el Administrador de tareas no se
+            // cancela el cierre: antes ClamGuard bloqueaba el apagado de Windows.
+            if (e.CloseReason == CloseReason.WindowsShutDown || e.CloseReason == CloseReason.TaskManagerClosing ||
+                e.CloseReason == CloseReason.ApplicationExitCall)
+            {
+                if (_operation != null) { try { _operation.Cancel(); } catch { } }
+                _allowClose = true;
+                return;
+            }
 
             if (_busy)
             {

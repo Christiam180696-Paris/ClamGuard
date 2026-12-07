@@ -1,0 +1,634 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+
+namespace ClamGuard
+{
+    /// <summary>
+    /// Vigila las carpetas configuradas y analiza los archivos nuevos o
+    /// modificados con varios hilos.
+    /// - Los eventos se agrupan para esperar a que el archivo termine de escribirse.
+    /// - Una carpeta movida o renombrada hacia una ruta vigilada se analiza entera.
+    /// - Si el analisis falla (archivo bloqueado, motor reiniciandose), se reintenta.
+    /// - Si llegan demasiados eventos o el vigilante pierde eventos, no se descarta
+    ///   nada: la carpeta afectada se analiza completa cuando hay calma.
+    /// - Los archivos limpios se recuerdan (ruta, tamano y fecha) hasta que cambian
+    ///   las firmas, para no analizarlos de nuevo.
+    /// </summary>
+    public sealed class FileMonitor
+    {
+        private const int QuietMilliseconds = 1500;
+        private const int MaxPendingMilliseconds = 30000;
+        private const int MaxPending = 4000;
+        private const int MaxAttempts = 5;
+        private const int MaxDirectoryExpansion = 5000;
+        private const int MaxCacheEntries = 50000;
+
+        private readonly Func<AppSettings> _settings;
+        private readonly ClamdHost _clamd;
+        private readonly CancellationToken _token;
+        private readonly object _sync = new object();
+        private readonly Dictionary<string, PendingFile> _pending =
+            new Dictionary<string, PendingFile>(StringComparer.OrdinalIgnoreCase);
+        private readonly Queue<PendingFile> _ready = new Queue<PendingFile>();
+        private readonly HashSet<string> _inFlight = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _rescanRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, CacheEntry> _cache =
+            new Dictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
+        private readonly List<string> _roots = new List<string>();
+        private readonly AutoResetEvent _wake = new AutoResetEvent(false);
+        private readonly SemaphoreSlim _readySignal = new SemaphoreSlim(0);
+        private Thread _dispatcher;
+        private readonly List<Thread> _workers = new List<Thread>();
+        private string _pathsSignature = string.Empty;
+        private long _signatureStamp;
+        private DateTime _stampCheckedUtc = DateTime.MinValue;
+        private volatile bool _running;
+        private volatile bool _rescanRunning;
+
+        public FileMonitor(Func<AppSettings> settings, ClamdHost clamd, CancellationToken token)
+        {
+            _settings = settings;
+            _clamd = clamd;
+            _token = token;
+        }
+
+        public bool IsRunning { get { return _running; } }
+
+        public void Start()
+        {
+            if (_running) return;
+            _running = true;
+            _dispatcher = new Thread(Dispatch);
+            _dispatcher.IsBackground = true;
+            _dispatcher.Name = "ClamGuard file monitor";
+            _dispatcher.Start();
+
+            int threads = Math.Max(1, Math.Min(8, _settings().ScanThreads));
+            for (int i = 0; i < threads; i++)
+            {
+                Thread worker = new Thread(Work);
+                worker.IsBackground = true;
+                worker.Name = "ClamGuard scan worker " + (i + 1);
+                worker.Start();
+                _workers.Add(worker);
+            }
+            UpdatePaths(AppPaths.EffectiveMonitorPaths(_settings()), true);
+            AppLog.Ok("Protección al acceder activa (" + threads + " hilo(s) de análisis).");
+        }
+
+        public void Stop()
+        {
+            _running = false;
+            _wake.Set();
+            lock (_sync)
+            {
+                DisposeWatchers();
+                _pending.Clear();
+                _ready.Clear();
+            }
+            for (int i = 0; i < _workers.Count; i++) _readySignal.Release();
+            if (_dispatcher != null)
+            {
+                try { _dispatcher.Join(TimeSpan.FromSeconds(5)); } catch { }
+                _dispatcher = null;
+            }
+            for (int i = 0; i < _workers.Count; i++)
+            {
+                try { _workers[i].Join(TimeSpan.FromSeconds(5)); } catch { }
+            }
+            _workers.Clear();
+        }
+
+        public void UpdatePaths(List<string> paths)
+        {
+            UpdatePaths(paths, false);
+        }
+
+        private void UpdatePaths(List<string> paths, bool force)
+        {
+            if (!_running) return;
+            if (paths == null) paths = new List<string>();
+
+            List<string> valid = new List<string>();
+            for (int i = 0; i < paths.Count; i++)
+            {
+                try
+                {
+                    if (Directory.Exists(paths[i]) && !AppPaths.IsUnder(paths[i], AppPaths.DataDir))
+                    {
+                        string full = Path.GetFullPath(paths[i]).TrimEnd('\\');
+                        if (!AppPaths.ContainsPath(valid, full)) valid.Add(full);
+                    }
+                }
+                catch
+                {
+                }
+            }
+            valid.Sort(StringComparer.OrdinalIgnoreCase);
+            string signature = string.Join("|", valid.ToArray()).ToLowerInvariant();
+
+            lock (_sync)
+            {
+                if (!force && string.Equals(signature, _pathsSignature, StringComparison.Ordinal)) return;
+                _pathsSignature = signature;
+                DisposeWatchers();
+                _roots.Clear();
+                _roots.AddRange(valid);
+                for (int i = 0; i < valid.Count; i++)
+                {
+                    try
+                    {
+                        FileSystemWatcher watcher = new FileSystemWatcher(valid[i]);
+                        watcher.IncludeSubdirectories = true;
+                        watcher.InternalBufferSize = 64 * 1024;
+                        watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName |
+                            NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime;
+                        string root = valid[i];
+                        watcher.Created += OnCreatedOrChanged;
+                        watcher.Changed += OnCreatedOrChanged;
+                        watcher.Renamed += OnRenamed;
+                        watcher.Error += delegate(object sender, ErrorEventArgs e) { OnWatcherError(root, e); };
+                        watcher.EnableRaisingEvents = true;
+                        _watchers.Add(watcher);
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Warn("No se pudo vigilar " + valid[i] + ": " + ex.Message);
+                    }
+                }
+            }
+
+            if (valid.Count > 0)
+                AppLog.Info("Vigilando " + valid.Count + " carpeta(s) en tiempo real.");
+            else
+                AppLog.Warn("No hay carpetas válidas que vigilar.");
+        }
+
+        private void DisposeWatchers()
+        {
+            for (int i = 0; i < _watchers.Count; i++)
+            {
+                try
+                {
+                    _watchers[i].EnableRaisingEvents = false;
+                    _watchers[i].Dispose();
+                }
+                catch
+                {
+                }
+            }
+            _watchers.Clear();
+        }
+
+        private void OnCreatedOrChanged(object sender, FileSystemEventArgs e)
+        {
+            Enqueue(e.FullPath, true);
+        }
+
+        private void OnRenamed(object sender, RenamedEventArgs e)
+        {
+            Enqueue(e.FullPath, true);
+        }
+
+        private void OnWatcherError(string root, ErrorEventArgs e)
+        {
+            Exception ex = e.GetException();
+            AppLog.Warn("El vigilante de " + root + " perdió eventos (" + (ex == null ? "desconocido" : ex.Message) +
+                "); se analizará la carpeta completa.");
+            RequestRescan(root);
+        }
+
+        private void RequestRescan(string root)
+        {
+            lock (_sync) { _rescanRoots.Add(root); }
+            _wake.Set();
+        }
+
+        private string RootOf(string path)
+        {
+            lock (_sync)
+            {
+                for (int i = 0; i < _roots.Count; i++)
+                    if (AppPaths.IsUnder(path, _roots[i])) return _roots[i];
+            }
+            return null;
+        }
+
+        private static bool IsIgnoredPath(string path)
+        {
+            if (AppPaths.IsUnder(path, AppPaths.DataDir)) return true;
+            if (path.IndexOf(@"\System Volume Information", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (path.IndexOf(@"\$Recycle.Bin", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        private void Enqueue(string path, bool expandDirectories)
+        {
+            if (!_running || string.IsNullOrEmpty(path)) return;
+            try
+            {
+                if (IsIgnoredPath(path)) return;
+                if (_settings().IsUserExcluded(path)) return;
+
+                if (Directory.Exists(path) && !File.Exists(path))
+                {
+                    // Carpeta creada, movida o renombrada: su contenido no genera
+                    // eventos propios, así que se encola entero.
+                    if (expandDirectories) EnqueueDirectory(path);
+                    return;
+                }
+                if (!File.Exists(path)) return;
+
+                DateTime now = DateTime.UtcNow;
+                bool overflow = false;
+                lock (_sync)
+                {
+                    PendingFile entry;
+                    if (!_pending.TryGetValue(path, out entry))
+                    {
+                        if (_pending.Count >= MaxPending)
+                        {
+                            overflow = true;
+                        }
+                        else
+                        {
+                            entry = new PendingFile();
+                            entry.Path = path;
+                            entry.FirstUtc = now;
+                            _pending[path] = entry;
+                        }
+                    }
+                    if (entry != null)
+                    {
+                        entry.LastUtc = now;
+                        entry.NotBeforeUtc = DateTime.MinValue;
+                    }
+                }
+                if (overflow)
+                {
+                    // Antes se vaciaba la cola y se perdían archivos (también el
+                    // malware recién escrito). Ahora se programa un análisis completo.
+                    string root = RootOf(path);
+                    if (root != null) RequestRescan(root);
+                    return;
+                }
+                _wake.Set();
+            }
+            catch
+            {
+            }
+        }
+
+        private void EnqueueDirectory(string dir)
+        {
+            int count = 0;
+            Stack<string> stack = new Stack<string>();
+            stack.Push(dir);
+            while (stack.Count > 0 && _running)
+            {
+                string current = stack.Pop();
+                try
+                {
+                    DirectoryInfo info = new DirectoryInfo(current);
+                    if ((info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    foreach (FileInfo file in info.GetFiles())
+                    {
+                        if (++count > MaxDirectoryExpansion)
+                        {
+                            string root = RootOf(dir);
+                            if (root != null) RequestRescan(root);
+                            return;
+                        }
+                        Enqueue(file.FullName, false);
+                    }
+                    foreach (DirectoryInfo sub in info.GetDirectories()) stack.Push(sub.FullName);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Reparto del trabajo
+        // ------------------------------------------------------------------
+
+        private void Dispatch()
+        {
+            while (_running && !_token.IsCancellationRequested)
+            {
+                try
+                {
+                    DateTime now = DateTime.UtcNow;
+                    List<PendingFile> ready = new List<PendingFile>();
+                    lock (_sync)
+                    {
+                        foreach (KeyValuePair<string, PendingFile> pair in _pending)
+                        {
+                            PendingFile p = pair.Value;
+                            if (_inFlight.Contains(p.Path)) continue;
+                            if (now < p.NotBeforeUtc) continue;
+                            double quiet = (now - p.LastUtc).TotalMilliseconds;
+                            double age = (now - p.FirstUtc).TotalMilliseconds;
+                            if (quiet >= QuietMilliseconds || age >= MaxPendingMilliseconds) ready.Add(p);
+                        }
+                        for (int i = 0; i < ready.Count; i++)
+                        {
+                            _pending.Remove(ready[i].Path);
+                            _inFlight.Add(ready[i].Path);
+                            _ready.Enqueue(ready[i]);
+                        }
+                    }
+                    for (int i = 0; i < ready.Count; i++) _readySignal.Release();
+
+                    MaybeStartRescan();
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("Cola de análisis: " + ex.Message);
+                }
+                _wake.WaitOne(350);
+            }
+        }
+
+        private void Work()
+        {
+            while (_running && !_token.IsCancellationRequested)
+            {
+                try { _readySignal.Wait(_token); }
+                catch (OperationCanceledException) { return; }
+                if (!_running) return;
+
+                PendingFile item = null;
+                lock (_sync)
+                {
+                    if (_ready.Count > 0) item = _ready.Dequeue();
+                }
+                if (item == null) continue;
+
+                bool retry = false;
+                try
+                {
+                    retry = !ScanFile(item.Path);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("Error analizando " + item.Path + ": " + ex.Message);
+                    retry = true;
+                }
+
+                lock (_sync)
+                {
+                    _inFlight.Remove(item.Path);
+                    if (retry && item.Attempts + 1 < MaxAttempts && _running)
+                    {
+                        // Reintento con espera creciente: 2, 4, 8, 16 segundos.
+                        item.Attempts++;
+                        item.NotBeforeUtc = DateTime.UtcNow.AddSeconds(Math.Pow(2, item.Attempts));
+                        item.FirstUtc = item.LastUtc = DateTime.UtcNow;
+                        if (!_pending.ContainsKey(item.Path)) _pending[item.Path] = item;
+                    }
+                    else if (retry)
+                    {
+                        AppLog.Error("No se pudo analizar " + item.Path + " tras " + MaxAttempts + " intentos.");
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Analiza un archivo. Devuelve false si hay que reintentarlo.
+        /// </summary>
+        private bool ScanFile(string path)
+        {
+            FileInfo info = new FileInfo(path);
+            if (!info.Exists) return true;
+            if (info.Length <= 0) return true;
+
+            AppSettings settings = _settings();
+            long maxBytes = (long)Math.Max(1, settings.MaxScanFileSizeMB) * 1024 * 1024;
+            if (info.Length > maxBytes)
+            {
+                AppLog.Warn("Omitido por tamaño (> " + settings.MaxScanFileSizeMB + " MB): " + path);
+                return true;
+            }
+
+            long stamp = SignatureStamp();
+            if (IsCachedClean(path, info, stamp)) return true;
+
+            ClamdScanResult scan = ClamAv.ScanStream(path, settings.ClamdPort, 180000);
+            if (scan.Infected)
+            {
+                if (IsLimitsExceeded(scan.Signature))
+                {
+                    AppLog.Warn("No se pudo analizar por completo (supera los límites): " + path);
+                    return true;
+                }
+                AppLog.Threat("AMENAZA: " + path + "  [" + scan.Signature + "]");
+                StateStore.RecordThreat(path, scan.Signature);
+                ThreatActions.Apply(settings, path, scan.Signature, AppLog.Write);
+                return true;
+            }
+            if (scan.Clean)
+            {
+                RememberClean(path, info, stamp);
+                return true;
+            }
+
+            AppLog.Warn("No se pudo analizar " + path + ": " + scan.Error);
+            if (!ClamAv.PingTrusted(settings.ClamdPort, 800)) _clamd.EnsureRunning();
+            return false;
+        }
+
+        public static bool IsLimitsExceeded(string signature)
+        {
+            return !string.IsNullOrEmpty(signature) &&
+                signature.StartsWith("Heuristics.Limits.Exceeded", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // ------------------------------------------------------------------
+        // Caché de archivos limpios
+        // ------------------------------------------------------------------
+
+        private long SignatureStamp()
+        {
+            if (DateTime.UtcNow - _stampCheckedUtc < TimeSpan.FromSeconds(60)) return _signatureStamp;
+            long stamp = 0;
+            try
+            {
+                foreach (FileInfo fi in new DirectoryInfo(AppPaths.DatabaseDir).GetFiles())
+                    stamp = unchecked(stamp * 31 + fi.LastWriteTimeUtc.Ticks + fi.Length);
+            }
+            catch
+            {
+            }
+            lock (_sync)
+            {
+                if (stamp != _signatureStamp) _cache.Clear();
+                _signatureStamp = stamp;
+                _stampCheckedUtc = DateTime.UtcNow;
+            }
+            return stamp;
+        }
+
+        private bool IsCachedClean(string path, FileInfo info, long stamp)
+        {
+            lock (_sync)
+            {
+                CacheEntry entry;
+                return _cache.TryGetValue(path, out entry) && entry.Length == info.Length &&
+                    entry.LastWriteUtc == info.LastWriteTimeUtc.Ticks && entry.Stamp == stamp;
+            }
+        }
+
+        private void RememberClean(string path, FileInfo info, long stamp)
+        {
+            lock (_sync)
+            {
+                if (_cache.Count >= MaxCacheEntries) _cache.Clear();
+                CacheEntry entry = new CacheEntry();
+                entry.Length = info.Length;
+                entry.LastWriteUtc = info.LastWriteTimeUtc.Ticks;
+                entry.Stamp = stamp;
+                _cache[path] = entry;
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Análisis completo de una carpeta cuando se perdieron eventos
+        // ------------------------------------------------------------------
+
+        private void MaybeStartRescan()
+        {
+            if (_rescanRunning) return;
+            string root = null;
+            lock (_sync)
+            {
+                if (_rescanRoots.Count == 0 || _pending.Count > 0 || _ready.Count > 0) return;
+                foreach (string r in _rescanRoots) { root = r; break; }
+                _rescanRoots.Remove(root);
+            }
+            if (root == null) return;
+
+            _rescanRunning = true;
+            Thread thread = new Thread(delegate()
+            {
+                try
+                {
+                    AppLog.Info("Analizando la carpeta completa " + root + " (se perdieron eventos del vigilante).");
+                    AppSettings settings = _settings();
+                    List<string> targets = new List<string>();
+                    targets.Add(root);
+                    ScanResult result = Scanner.Scan(settings, targets, _token, null,
+                        delegate(LogLevel level, string message)
+                        {
+                            if (level == LogLevel.Warn || level == LogLevel.Error) AppLog.Write(level, message);
+                        });
+                    for (int i = 0; i < result.Threats.Count; i++)
+                    {
+                        ScanThreat threat = result.Threats[i];
+                        if (IsLimitsExceeded(threat.Signature)) continue;
+                        AppLog.Threat("AMENAZA: " + threat.Path + "  [" + threat.Signature + "]");
+                        StateStore.RecordThreat(threat.Path, threat.Signature);
+                        ThreatActions.Apply(settings, threat.Path, threat.Signature, AppLog.Write);
+                    }
+                    AppLog.Ok("Análisis completo de " + root + " terminado: " + result.FilesScanned + " archivo(s), " +
+                        result.Threats.Count + " amenaza(s).");
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error("Análisis completo de " + root + ": " + ex.Message);
+                }
+                finally
+                {
+                    _rescanRunning = false;
+                }
+            });
+            thread.IsBackground = true;
+            thread.Name = "ClamGuard rescan";
+            thread.Start();
+        }
+
+        private sealed class PendingFile
+        {
+            public string Path;
+            public DateTime FirstUtc;
+            public DateTime LastUtc;
+            public DateTime NotBeforeUtc;
+            public int Attempts;
+        }
+
+        private sealed class CacheEntry
+        {
+            public long Length;
+            public long LastWriteUtc;
+            public long Stamp;
+        }
+    }
+
+    /// <summary>
+    /// Aplica la política configurada ante una amenaza detectada.
+    /// </summary>
+    public static class ThreatActions
+    {
+        /// <summary>
+        /// Las detecciones heurísticas o de programas no deseados pueden ser
+        /// falsos positivos: nunca se borran automáticamente, solo se aíslan.
+        /// </summary>
+        public static bool IsHeuristic(string signature)
+        {
+            if (string.IsNullOrEmpty(signature)) return false;
+            return signature.StartsWith("Heuristics.", StringComparison.OrdinalIgnoreCase) ||
+                signature.StartsWith("PUA.", StringComparison.OrdinalIgnoreCase) ||
+                signature.IndexOf(".PUA.", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static void Apply(AppSettings settings, string path, string signature,
+            Action<LogLevel, string> log)
+        {
+            if (settings == null) settings = AppSettings.Load();
+            if (FileMonitor.IsLimitsExceeded(signature)) return;
+            if (settings.IsUserExcluded(path))
+            {
+                if (log != null) log(LogLevel.Info, "Amenaza en ruta excluida; no se actúa sobre ella: " + path);
+                ThreatHistory.Add(path, signature, "ignorada (excluida)", string.Empty);
+                return;
+            }
+            string allowedHash;
+            if (AllowList.IsAllowed(path, out allowedHash))
+            {
+                if (log != null) log(LogLevel.Info, "Archivo permitido por el usuario; no se actúa sobre él: " + path);
+                ThreatHistory.Add(path, signature, "ignorada (permitida)", allowedHash);
+                return;
+            }
+
+            if (settings.IsDeletePolicy && !IsHeuristic(signature))
+            {
+                bool scheduled;
+                string error;
+                bool deleted = QuarantineStore.DeleteFilePermanently(path, signature, out scheduled, out error);
+                if (deleted)
+                {
+                    if (log != null) log(LogLevel.Ok, "Archivo eliminado: " + path);
+                }
+                else if (log != null)
+                {
+                    log(LogLevel.Error, "No se pudo eliminar " + path + ": " + error);
+                }
+                return;
+            }
+
+            QuarantineResult result = QuarantineStore.QuarantineFile(path, signature);
+            if (log != null)
+            {
+                if (result.Success)
+                    log(LogLevel.Ok, "Puesto en cuarentena: " + path);
+                else
+                    log(LogLevel.Error, "No se pudo poner en cuarentena " + path + ": " + result.Error);
+            }
+        }
+    }
+}

@@ -345,7 +345,7 @@ namespace ClamGuard
                     ScanThreat threat = _result.Threats[i];
                     bool scheduled;
                     string error;
-                    bool deleted = QuarantineStore.DeleteFilePermanently(threat.Path, out scheduled, out error);
+                    bool deleted = QuarantineStore.DeleteFilePermanently(threat.Path, threat.Signature, out scheduled, out error);
                     if (deleted)
                     {
                         ok++;

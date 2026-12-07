@@ -189,7 +189,9 @@ namespace ClamGuard
 
             string db = AppPaths.DatabaseDir.Replace('\\', '/');
             string logs = AppPaths.LogsDir.Replace('\\', '/');
-            string tmp = AppPaths.TempDir.Replace('\\', '/');
+            string tmp = AppPaths.EngineTempDir.Replace('\\', '/');
+            string clamdLog = AppPaths.ClamdLog.Replace('\\', '/');
+            Directory.CreateDirectory(AppPaths.EngineTempDir);
 
             StringBuilder fresh = new StringBuilder();
             fresh.AppendLine("# Generado automáticamente por ClamGuard. No editar a mano.");
@@ -216,7 +218,7 @@ namespace ClamGuard
             clamd.AppendLine("DatabaseDirectory \"" + db + "\"");
             clamd.AppendLine("TemporaryDirectory \"" + tmp + "\"");
             clamd.AppendLine("Foreground yes");
-            clamd.AppendLine("LogFile \"" + logs + "/clamd.log\"");
+            clamd.AppendLine("LogFile \"" + clamdLog + "\"");
             clamd.AppendLine("LogTime yes");
             clamd.AppendLine("LogFileMaxSize 10M");
             clamd.AppendLine("LogRotate yes");
@@ -234,11 +236,66 @@ namespace ClamGuard
             clamd.AppendLine("ReadTimeout 300");
             clamd.AppendLine("CommandReadTimeout 30");
             clamd.AppendLine("SelfCheck 1800");
-            clamd.AppendLine("AlertExceedsMax yes");
+            // Un archivo que supera los límites de análisis no es una amenaza:
+            // con «yes» se ponían en cuarentena o se borraban archivos legítimos grandes.
+            clamd.AppendLine("AlertExceedsMax no");
             clamd.AppendLine("DetectPUA " + (settings.DetectPua ? "yes" : "no"));
+            if (SupportsShutdownToggle(settings))
+            {
+                // Cualquier programa local puede conectarse al puerto de clamd: sin
+                // esto podría apagar el motor con la orden SHUTDOWN y dejar el
+                // residente sin protección. ClamGuard detiene clamd terminando
+                // su proceso, así que no necesita esa orden.
+                clamd.AppendLine("EnableShutdownCommand no");
+            }
 
             WriteIfChanged(AppPaths.FreshclamConf, fresh.ToString());
             WriteIfChanged(AppPaths.ClamdConf, clamd.ToString());
+            EngineAccess.Regrant();
+        }
+
+        /// <summary>
+        /// Si clamd rechazó la opción EnableShutdownCommand (versión antigua),
+        /// se deja de escribir.
+        /// </summary>
+        public static volatile bool ShutdownToggleRejected;
+
+        private static string _cachedVersionDir;
+        private static Version _cachedVersion;
+
+        /// <summary>
+        /// La opción EnableShutdownCommand existe desde ClamAV 1.5. Una opción
+        /// desconocida impide arrancar a clamd, así que solo se usa si la versión
+        /// instalada es 1.5 o posterior y clamd no la ha rechazado antes.
+        /// </summary>
+        public static bool SupportsShutdownToggle(AppSettings settings)
+        {
+            if (ShutdownToggleRejected) return false;
+            Version v = InstalledVersion(settings);
+            return v != null && v >= new Version(1, 5);
+        }
+
+        public static Version InstalledVersion(AppSettings settings)
+        {
+            try
+            {
+                string dir = AppPaths.FindClamAvDirectory(settings == null ? null : settings.ClamAvDirectory);
+                if (dir == null) return null;
+                if (string.Equals(dir, _cachedVersionDir, StringComparison.OrdinalIgnoreCase)) return _cachedVersion;
+                EngineInfo info = QueryEngine(settings);
+                Version parsed = null;
+                string text = info.Version ?? string.Empty;
+                int end = 0;
+                while (end < text.Length && (char.IsDigit(text[end]) || text[end] == '.')) end++;
+                if (end > 0) Version.TryParse(text.Substring(0, end).Trim('.'), out parsed);
+                _cachedVersionDir = dir;
+                _cachedVersion = parsed;
+                return parsed;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static void WriteIfChanged(string path, string content)
@@ -474,20 +531,11 @@ namespace ClamGuard
 
             WriteConfigs(settings);
 
-            Mutex mutex = null;
-            bool locked = false;
+            DataLock updateLock = null;
             try
             {
-                try
-                {
-                    mutex = new Mutex(false, @"Global\ClamGuardFreshclam");
-                    locked = mutex.WaitOne(0);
-                }
-                catch
-                {
-                    locked = true;
-                }
-                if (!locked)
+                updateLock = DataLock.Acquire("freshclam", TimeSpan.Zero);
+                if (updateLock == null)
                 {
                     result.Busy = true;
                     result.Message = "Ya hay una actualización de firmas en curso.";
@@ -581,11 +629,7 @@ namespace ClamGuard
             }
             finally
             {
-                if (locked && mutex != null)
-                {
-                    try { mutex.ReleaseMutex(); } catch { }
-                }
-                if (mutex != null) mutex.Dispose();
+                if (updateLock != null) updateLock.Dispose();
             }
         }
     }
