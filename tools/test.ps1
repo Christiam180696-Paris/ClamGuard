@@ -369,6 +369,12 @@ $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $sigOk = (Test-Path ($relSums + '.sig')) -and [ClamGuard.ReleaseSignature]::Verify([IO.File]::ReadAllBytes($relSums), [IO.File]::ReadAllText($relSums + '.sig'), $kpub)
 Check 'sign-release.ps1 firma lo que ClamGuard verifica' $sigOk
 Remove-Item ($relSums + '.sig') -ErrorAction SilentlyContinue
+# Como la publica GitHub Actions: solo el ZIP y SHA256SUMS.txt.
+Remove-Item (Join-Path $relDir 'ClamGuard.exe') -Force
+& $ps -NoProfile -ExecutionPolicy Bypass -File $signScript -Sums $relSums -Key $keyFile | Out-Null
+$zipOnlyOk = (Test-Path ($relSums + '.sig')) -and [ClamGuard.ReleaseSignature]::Verify([IO.File]::ReadAllBytes($relSums), [IO.File]::ReadAllText($relSums + '.sig'), $kpub)
+Check 'sign-release.ps1 firma una version con solo el ZIP (comprueba el exe de dentro)' $zipOnlyOk
+Remove-Item ($relSums + '.sig') -ErrorAction SilentlyContinue
 Add-Content -Path $relSums -Value (('0' * 64) + '  otro.txt') -Encoding ASCII
 Set-Content -Path $relSums -Value ((Get-Content $relSums) -replace '^[0-9a-f]{64}(  ClamGuard\.exe)$', (('9' * 64) + '$1')) -Encoding ASCII
 try { & $ps -NoProfile -ExecutionPolicy Bypass -File $signScript -Sums $relSums -Key $keyFile 2>&1 | Out-Null } catch { }

@@ -83,6 +83,7 @@ if (-not $Test) {
     if (-not (Test-Path $langDest)) { New-Item -ItemType Directory -Path $langDest | Out-Null }
     Copy-Item (Join-Path $root 'lang\*.json') $langDest -Force -ErrorAction SilentlyContinue
     Copy-Item (Join-Path $root 'README.md') $dist -Force -ErrorAction SilentlyContinue
+    Copy-Item (Join-Path $root 'README.en.md') $dist -Force -ErrorAction SilentlyContinue
     # La version se lee de AppPaths.ProductVersion (unico sitio donde se define).
     $versionMatch = Select-String -Path (Join-Path $root 'src\AppPaths.cs') -Pattern 'ProductVersion = "([^"]+)"'
     if (-not $versionMatch) { throw "No se encontro ProductVersion en src\AppPaths.cs." }
@@ -92,6 +93,8 @@ if (-not $Test) {
     $items = @($out)
     $readme = Join-Path $dist 'README.md'
     if (Test-Path $readme) { $items += $readme }
+    $readmeEn = Join-Path $dist 'README.en.md'
+    if (Test-Path $readmeEn) { $items += $readmeEn }
     Compress-Archive -Path $items -DestinationPath $zip -CompressionLevel Optimal
     Write-Host "Paquete creado: $zip"
 

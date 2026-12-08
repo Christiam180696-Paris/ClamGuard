@@ -959,7 +959,7 @@ namespace ClamGuard
             // ser un archivo del usuario.
             bool ownFolder = Deployment.SamePath(appDir, Deployment.InstallDir);
             string[] names = ownFolder
-                ? new string[] { "ClamGuard.exe.config", "ClamGuard.exe.manifest", "ClamGuard.pdb", "README.md" }
+                ? new string[] { "ClamGuard.exe.config", "ClamGuard.exe.manifest", "ClamGuard.pdb", "README.md", "README.en.md" }
                 : new string[] { "ClamGuard.exe.config", "ClamGuard.exe.manifest", "ClamGuard.pdb" };
             for (int i = 0; i < names.Length; i++)
             {
@@ -1053,7 +1053,7 @@ namespace ClamGuard
                 sb.AppendLine("$app = " + PsQuote(appDir));
                 sb.AppendLine("$exe = " + PsQuote(exe));
                 sb.AppendLine(Deployment.SamePath(appDir, Deployment.InstallDir)
-                    ? "$names = @('ClamGuard.exe.config','ClamGuard.exe.manifest','ClamGuard.pdb','README.md')"
+                    ? "$names = @('ClamGuard.exe.config','ClamGuard.exe.manifest','ClamGuard.pdb','README.md','README.en.md')"
                     : "$names = @('ClamGuard.exe.config','ClamGuard.exe.manifest','ClamGuard.pdb')");
                 sb.AppendLine("foreach ($n in $names) { Remove-Item -LiteralPath (Join-Path $app $n) -Force -ErrorAction SilentlyContinue }");
                 sb.AppendLine("Get-ChildItem -LiteralPath $app -Filter 'ClamGuard-*-win.zip' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue");

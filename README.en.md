@@ -1,0 +1,585 @@
+# ClamGuard
+
+![ClamGuard screenshot](captura-clamguard.png)
+
+*Versión en español: [README.md](README.md)*
+
+## What ClamGuard is
+
+ClamGuard is a free graphical interface for Windows that wraps the free
+**ClamAV** antivirus engine and its updater **freshclam**. It offers on-demand
+scans and resident protection that scans new or modified files in the monitored
+folders in the background.
+
+ClamGuard **does not include** the ClamAV engine or signatures: it downloads the
+official Cisco Talos installer from GitHub, verifies its SHA-256 hash, installs
+it silently and then downloads the virus signatures.
+
+ClamGuard is designed to **work alongside Windows Defender**, not to replace it.
+
+## Features
+
+- Quick scan, folder scan, full computer scan, memory scan and scanning from the
+  Explorer context menu.
+- Always-on resident protection (a Windows service), including scanning USB
+  drives when they are connected.
+- Anti-ransomware protection with decoy files.
+- Encrypted quarantine, safe-file list and exportable threat history.
+- Coexistence with Windows Defender without ever pausing it.
+- Silent daily update of ClamGuard (signed releases only), the ClamAV engine and
+  the signatures.
+- Indicator of compromise (IOC) search, file auditing and a Windows Firewall
+  manager.
+- Interface in Spanish and English.
+
+## Requirements
+
+- Windows 10 or 11 (x64 or ARM64).
+- .NET Framework 4.8 (included in up-to-date Windows 10/11).
+- Internet connection to install ClamAV and for updates.
+- **Administrator rights (UAC)**.
+
+## Installation and first run
+
+1. Run `ClamGuard.exe` and accept the **User Account Control (UAC)** prompt.
+2. ClamGuard copies itself to `Program Files\ClamGuard`, creates a Start menu
+   shortcut and registers itself in Windows **Installed apps**. From then on that
+   copy, which only administrators can modify, is always used. If you open a
+   newer version from another folder, it replaces the installed one; an older
+   version never replaces a newer one.
+3. Click **Install ClamAV** in the top banner. ClamGuard downloads the official
+   MSI (about 220 MB), checks its SHA-256, installs it silently and downloads the
+   signatures (about 300 MB more). This may take several minutes.
+4. When it finishes, **resident protection turns itself on** without asking.
+
+### UAC and permissions
+
+Installing ClamAV, writing to `%ProgramData%` and registering the resident
+service require administrator privileges:
+
+- `ClamGuard.exe` includes a manifest with `requireAdministrator`, so Windows
+  shows the UAC prompt when it is opened.
+- If the process starts without privileges (for example, a build without the
+  manifest), ClamGuard relaunches itself with the `runas` verb to request UAC.
+- If you decline the prompt, ClamGuard cannot install ClamAV or turn on resident
+  protection, and it closes.
+
+The `CLAMGUARD_NO_ELEVATE=1` environment variable and the `--no-elevate` argument
+exist **only for automated tests** and disable this check; do not use them on a
+real computer.
+
+### Start with Windows
+
+ClamGuard **always** starts by itself at logon, minimized to the tray and
+**without a UAC prompt**. This is done by the same `ClamGuard.exe` in Program
+Files, with the `--tray` argument, through a per-user scheduled task named
+`ClamGuard Bandeja (<user SID>)`. Every time ClamGuard opens, the task is
+registered again in case it was deleted or the path changed. The corresponding
+settings checkbox is shown checked and cannot be turned off.
+
+## Daily use
+
+### Scans
+
+- **Quick scan**: scans the usual folders (Desktop, Downloads, Documents, temp
+  and the Startup folder). The list is changed in **Settings → Folders**. You can
+  also **Choose another folder…**.
+- **Scan memory**: scans running processes and their modules
+  (`clamscan --memory`). It does not terminate processes; it shows what it found.
+- **Scan with ClamGuard** in the Explorer context menu, for files, folders and
+  drives (see [Advanced settings](#advanced-settings)). If ClamGuard is already
+  open, the scan runs in that window.
+- **Check and update**: runs `freshclam`, reloads the signatures in `clamd` and
+  shows the date and size of the database.
+
+### Tray icon
+
+While ClamGuard is open it shows an icon in the **notification area**. The green
+dot only appears if protection is really working: real-time scanning enabled
+and the engine responding. The icon menu lets you open the window, start a quick
+scan, turn the resident on or off, and exit.
+
+- If you close the window while resident protection is active, ClamGuard hides
+  in the tray.
+- **Exit ClamGuard** closes the interface but keeps protection running, because
+  the resident is a Windows service. You can also choose to stop it on exit (see
+  [Resident protection](#resident-protection)).
+- The window does not block shutting down or signing out.
+- **Tray notifications** are shown when the resident detects a threat.
+
+### Threats and quarantine
+
+When a threat is detected, ClamGuard shows a dialog to **Quarantine** or
+**Delete** the file. In **Settings → General** you choose what the resident does
+on its own (**Quarantine (recommended)** or **Delete permanently**). Heuristic
+and PUA detections are never deleted automatically: they are only quarantined.
+
+- The **quarantine** keeps an encrypted copy that cannot run and lets you restore
+  it if it is a false positive. When restoring you can **mark the file as safe**
+  so it is not detected again.
+- The **Threat history** lists every detection, quarantine and deletion, with
+  export to **CSV** or **HTML** and an optional VirusTotal hash lookup (only the
+  hash is sent, and only if you ask).
+- **Self-test** checks permissions, ClamAV installation, signatures, service,
+  engine (with an optional EICAR test), Defender and firewall.
+
+## Resident protection
+
+The `ClamGuardResident` service starts with Windows and watches the folders set
+in **Settings → Folders**. By default it also watches the Desktop, Downloads,
+Documents and temp folders of every user on the computer. With **Scan removable
+drives (USB) when they are connected.** it fully scans each new drive.
+
+- **Always on**: every time ClamGuard opens (including at logon) and ClamAV is
+  installed, the service is installed if missing and started if stopped.
+  Stopping it is **temporary**: it is turned back on the next time ClamGuard
+  opens or at logon.
+- It runs as `LocalSystem`, always from `Program Files\ClamGuard`, never from the
+  `.exe` you opened from Downloads or the Desktop. If the resident was installed
+  by an earlier version at another path, ClamGuard moves it when it opens.
+- It scans with several threads, remembers clean files until the signatures
+  change, and retries locked files. If it misses events (for example, when
+  thousands of files are copied at once) it scans the whole folder instead of
+  dropping them.
+- Files that exceed the scan limits are not treated as threats.
+- It runs the **scheduled scan** (see [Advanced settings](#advanced-settings)).
+
+## Anti-ransomware protection
+
+The resident service places hidden **decoy files** in every monitored folder
+(except the temp folder): `!!!ClamGuard-no-tocar-<COMPUTER-NAME>-<xxxx>.docx`
+and `~~~ClamGuard-no-tocar-<COMPUTER-NAME>-<xxxx>.xlsx`, where `<xxxx>` are four
+characters specific to each computer.
+
+- They carry the computer name to stand out from any other file, and the suffix
+  so that two computers with the same name sharing a synced folder do not
+  overwrite each other's decoys.
+- Their content depends only on the computer and the path: if a backup or sync
+  brings back an old decoy, it still counts as intact.
+- Ransomware that walks through folders encrypting everything it finds will
+  almost certainly touch them, and that gives it away.
+- It uses its own folder watchers, so it keeps working even if the engine
+  (`clamd`) is down.
+
+When a decoy is modified or renamed (or deleted amid a lot of other disk
+activity):
+
+- ClamGuard looks for the responsible program: first with the Windows Restart
+  Manager and, if that is not enough, the process writing the most to disk.
+- If the program is **not trusted**, ClamGuard kills it and quarantines its
+  executable. A program is untrusted if it is not in `C:\Windows` (except
+  user-writable subfolders such as `Windows\Temp`) or in Program Files, has no
+  valid digital signature, is not ClamGuard, ClamAV, Explorer or OneDrive, and is
+  not in the list of files marked as safe.
+- If the responsible program is trusted, only a **warning** is shown.
+- Additional burst warning: 20 files changing extension within 10 seconds in
+  the same folder.
+- If a decoy is deleted, ClamGuard waits about 10 seconds: if at least 5
+  different files in that folder are changed or renamed in the 10 s before and
+  after the deletion, it raises the alarm; otherwise, or if the decoy was sent to
+  the Recycle Bin, it silently recreates it.
+
+Detections appear as `Heuristics.ClamGuard.Ransomware.Canary`, `.Suspected` and
+`.Burst`. Windows Defender is never killed or counted as the culprit.
+
+**Windows Controlled folder access:** if enabled, Windows prevents ClamGuard
+from creating decoys in protected folders (Documents, Desktop…). Add
+`ClamGuard.exe` to the allowed apps in *Windows Security → Virus & threat
+protection → Ransomware protection → Allow an app through Controlled folder
+access*. While it cannot, ClamGuard retries after 1 h, then 6 h and then every
+24 h, with a single log message per attempt.
+
+What it does **not** do: it does not prevent the first files from being
+encrypted before a decoy is touched, and it does not restore anything that was
+encrypted. To recover, use OneDrive version history or backups kept off the
+computer.
+
+It is turned off in **Settings → Advanced protection** (the "Anti-ransomware
+protection" checkbox). Turning it off deletes the decoys and stops the watcher.
+The uninstaller also removes them.
+
+## Windows Defender coexistence
+
+ClamGuard and Windows Defender protect at the same time, and ClamGuard **never
+pauses or turns off Defender**. Defender blocks files before they run; ClamGuard
+adds a second opinion with the ClamAV signatures. ClamGuard does not register as
+an antivirus in Windows Security Center, so Windows never turns Defender off
+because ClamGuard is installed.
+
+To keep them out of each other's way, when the resident service starts ClamGuard:
+
+1. Adds **minimal exclusions** to Defender:
+   - its internal folders: signatures (`db`), engine (`engine`), temporary files
+     (`temp`), encrypted quarantine (`quarantine`) and IOCs (`iocs`);
+   - the **processes** `clamd.exe`, `clamscan.exe`, `clamdscan.exe` and
+     `freshclam.exe` from ClamAV and the `ClamGuard.exe` in Program Files, so
+     Defender does not rescan what ClamGuard is already scanning.
+
+   The downloads folder and the program folder are **not** excluded: executables
+   that Defender must check arrive there. Exclusions are applied through WMI
+   (`MSFT_MpPreference`), without hidden PowerShell; PowerShell is only used as a
+   fallback if WMI fails.
+2. Removes, **only once**, the broad exclusions added by earlier versions (the
+   whole data folder, the ClamAV folder or the ClamGuard folder). If you add them
+   back by hand, they are respected.
+3. If an earlier version left Defender paused (the "Pause Windows Defender"
+   option no longer exists), it **turns it back on** and deletes the
+   `defender-state.json` marker. The interface does the same at startup if the
+   service is not running.
+
+In addition, ClamGuard **never touches Defender's files**: it does not scan,
+quarantine or delete anything in its folders (definitions, quarantine, history).
+If Defender blocks or removes a file before ClamGuard, the history records it as
+"handled by Windows Defender" instead of as an error. Uninstalling removes all
+the exclusions ClamGuard added.
+
+## Automatic updates
+
+Once a day, when ClamGuard opens (including at logon, from the tray) and when the
+day changes if the computer is still on, ClamGuard updates itself silently, in
+this order:
+
+1. **ClamGuard**: only if the new release published on GitHub Releases is
+   **signed** (see below). It is installed in `Program Files\ClamGuard`, the
+   resident is restarted and the window reopens with the new version. The same
+   version is attempted **at most twice**; if it fails, the next one is awaited.
+2. **ClamAV engine**: only if **ClamGuard installed it** (recognized by its MSI
+   product code); a ClamAV installed by other means is not touched. If there is
+   a newer official version, the MSI is downloaded, its SHA-256 verified and it is
+   installed silently, stopping the resident while it runs. As with ClamGuard,
+   each version is attempted at most twice.
+3. **Virus signatures**: `freshclam`.
+
+Each step remembers its date: if one fails (for example, no network) it is
+retried after 15 minutes, after one hour and then every 3 hours, without
+repeating the steps that already succeeded. If a scan is running, the step is
+postponed. Everything is written to the log.
+
+A new **unsigned** ClamGuard release is not installed automatically: it is
+offered to the user **once**. The **Updates** link in the header still lets you
+check manually.
+
+### Release signing
+
+Releases are only accepted from the repository set in the `UpdateChecker.Repo`
+constant (`src/UpdateChecker.cs`). It currently points to the fork
+`Christiam180696-Paris/ClamGuard`; the original project is
+`davidcasascompetenciadigital-prog/ClamGuard`.
+
+Each release publishes `SHA256SUMS.txt` and its signature `SHA256SUMS.txt.sig`
+(RSA 3072, SHA-256, Base64). The public key is in `src/ReleaseSignature.cs`; the
+private key never goes into the repository.
+
+- **Create the key** (once): `tools\new-release-key.ps1` saves it to
+  `%USERPROFILE%\.clamguard\release-signing-key.xml`, readable only by you, and
+  prints the public key to copy into `ReleaseSignature.PublicKeyXml`. Keep a
+  backup: without it, no new versions can be signed.
+- **Sign a release**: when the `vX.Y.Z` tag is pushed, GitHub Actions builds
+  again and publishes the ZIP and `SHA256SUMS.txt`; those files are not the ones
+  in your `dist\`. Download both into a folder and run
+  `tools\sign-release.ps1 -Sums <folder>\SHA256SUMS.txt`. The script checks that
+  the hashes match the ZIP and the `ClamGuard.exe` inside it, and creates
+  `SHA256SUMS.txt.sig`. Attach it to the GitHub release (Edit → attach file, or
+  `gh release upload vX.Y.Z <folder>\SHA256SUMS.txt.sig`). Until then, the release
+  does not install itself.
+
+Before installing, ClamGuard checks the signature, that the ZIP and
+`ClamGuard.exe` match the signed hashes, that the executable is ClamGuard and that
+its version is the published one and newer. If anything fails, nothing is
+installed.
+
+## Indicators of compromise (IOC)
+
+Searches the computer for **indicators of compromise** by downloading public
+databases in **STIX2** format (repositories such as AmnestyTech's
+`mvt-indicators`) and comparing them with processes, files, the DNS cache and
+registry startup keys. They cover spyware (Pegasus, Predator, stalkerware…) and
+other threats.
+
+- **Update IOCs**: downloads or updates the local database.
+- **Search the computer**: shows each item being checked in real time and lists
+  the matches.
+- Downloads only use `https`, have time and size limits (50 MB per file),
+  validate the origins from the MVT index and that the content is STIX2, and
+  keep the previous version if anything fails. Each source is stored under a
+  unique name.
+- STIX hashes (`file:hashes.'SHA-256'`, `MD5`, `SHA-1`) are recognized and each
+  file is read only once. File and process names must match exactly; paths and
+  domains are only matched as substrings if they are at least 6 characters long,
+  to avoid false positives.
+
+## File auditing
+
+Turns on Windows file access auditing (`auditpol` and SACL) and shows event 4663
+in a readable form. The PowerShell scripts it uses (like those for Windows
+Defender and the final uninstall cleanup) run without being written to disk
+(`-EncodedCommand`) and receive their data through environment variables, so a
+path containing quotes cannot alter the script.
+
+## Windows Firewall
+
+A simple Windows Firewall manager (similar to TinyWall):
+
+- **Modes**:
+  - *Normal (recommended)*: blocks inbound and allows outbound traffic. It only
+    re-enables the rules that were active before using "Block all"; it does
+    **not** enable rules that Windows ships disabled (Remote Desktop, SMB,
+    WinRM…).
+  - *Block all*: blocks inbound and outbound traffic and temporarily disables the
+    active rules (the list is saved the first time so it can be restored).
+  - *Allow all (not recommended)*: allows all traffic without turning the
+    firewall off. Asks for confirmation.
+- **Programs**: add or remove executables from the exceptions list.
+- **Ports**: open or close TCP or UDP ports (inbound rule only), list open,
+  closed or all ports, and edit them.
+
+Rule names are stripped of special characters before being passed to `netsh`.
+
+## Advanced settings
+
+In **Settings → Advanced protection**:
+
+- **PUA detection**: detects potentially unwanted applications (adware,
+  miners…). May produce more false positives.
+- **Anti-ransomware protection**: see [its section](#anti-ransomware-protection).
+- **Scheduled scan**: the resident service runs a quick scan on the chosen day
+  and time (or every day). If the computer was off, it runs within the next 6
+  hours.
+- **Exclusions**: folders and extensions that are not scanned.
+- **Additional signatures**: `https` URLs of third-party signature databases that
+  freshclam downloads along with the official ones, and import of signature
+  files or **YARA** rules (`.ndb`, `.hdb`, `.ldb`, `.yar`, `.yara`, `.ign2`…).
+- **Windows integration**: adds "Scan with ClamGuard" to the Explorer context
+  menu (files, folders and drives) and lets you choose the language.
+- **Resident and quarantine**: watch the folders of every user on the computer
+  (on by default), low-privilege engine (recommended), start with Windows
+  (always on), scan threads, quarantine days and maximum size, and the list of
+  **Files marked as safe…**.
+
+**Settings → General** also covers the ClamAV folder, real-time scanning, USB
+drive scanning, the maximum file size to scan, how often signatures are checked,
+the local `clamd` port and the action to take on a threat.
+
+## Language
+
+ClamGuard is available in Spanish and English. The language is chosen in
+**Settings → Advanced protection → Idioma / Language** and applies after
+restarting the application.
+
+Translations live in `lang\en.json` (embedded into the executable at build time)
+as `"original Spanish text": "translation"` pairs. The interface is translated
+automatically: windows, menus, messages and the on-screen activity log. Compound
+sentences are translated in parts (only multi-word fragments, so paths are not
+altered), and texts whose word order changes between languages use templates
+such as `L10n.T("hace {0} min", n)`. Logs on disk stay in Spanish. To add a
+language, create `lang\<code>.json` with the same format.
+
+## Uninstall
+
+ClamGuard includes a complete uninstall. Ways to start it:
+
+1. From the application: **Settings → Maintenance → Uninstall ClamGuard
+   completely…**.
+2. From the command line or the shortcut: `ClamGuard.exe --uninstall`.
+3. From Windows: **Settings → Apps → Installed apps → ClamGuard → Uninstall**
+   (ClamGuard registers itself there at every start).
+
+In the uninstall window you can choose what to remove:
+
+- **Resident service**: stopped and removed from automatic startup. Mandatory.
+- **ClamAV engine**: uninstalled with its official MSI installer. If no
+  registered installer is found and ClamAV is inside the data folder, it is
+  deleted with it; if it is somewhere else, it is left alone so as not to remove
+  someone else's installation.
+- **Logs, signatures, settings and downloads**: the contents of
+  `%ProgramData%\ClamGuard` are deleted, except the quarantine if you keep it.
+- **Quarantine**: the encrypted files are deleted **permanently**. If you need
+  them, restore them first.
+- **Program files**: `ClamGuard.exe`, `README.md` and the ZIP package. A helper
+  process deletes whatever is still in use after the application closes.
+
+In addition, the Windows Defender exclusions added by ClamGuard are always
+removed (and Defender is turned back on if an earlier version left it paused),
+as are the anti-ransomware decoy files. If you remove the program files, the
+Installed apps entry, the Start menu shortcut, the context menu and the
+start-with-Windows tasks are removed too.
+
+**Warnings:**
+
+- The quarantine may contain real malware. Review it before deleting it.
+- If ClamAV was already installed before you used ClamGuard, the complete
+  uninstall will also uninstall it if you select the engine.
+- Some files may be in use (for example, the log). The helper process deletes
+  them after ClamGuard closes; if anything remains, delete it by hand or restart
+  Windows.
+- If you run ClamGuard from a development folder (containing `src` or
+  `build.ps1`), the program files are not deleted automatically, so the project
+  is not lost.
+
+## Data and configuration
+
+ClamGuard stores its data in `%ProgramData%\ClamGuard`. Only SYSTEM and
+Administrators can access this folder. The program lives in
+`Program Files\ClamGuard`.
+
+| Path | Contents |
+| --- | --- |
+| `settings.json` | Interface and resident settings. |
+| `state.json` | Last scan, last update, last threat, engine state and daily update state. |
+| `defender-state.json` | Windows Defender pause marker from earlier versions (deleted when Defender is turned back on). |
+| `allowlist.txt` | Files marked as safe (SHA-256). |
+| `firewall-state.txt` | Active rules saved when using "Block all". |
+| `logs\clamguard.log` | Interface log. |
+| `logs\resident.log` | Resident service log. |
+| `logs\msi-install.log` | ClamAV MSI installation log. |
+| `engine\clamd.log` | `clamd` engine log. |
+| `engine\tmp\` | Engine temporary files. |
+| `db\` | ClamAV signature database and imported signatures or YARA rules. |
+| `quarantine\` | Encrypted quarantined files and their metadata. |
+| `history\threats.csv` | Threat history. |
+| `iocs\` | Downloaded indicators of compromise. |
+| `downloads\` | MSI installer and downloaded updates. |
+| `temp\` | File lists for scans. |
+| `locks\` | Locks between the interface and the service. |
+
+For testing, the data folder can be changed with the `CLAMGUARD_DATA`
+environment variable, **only with the test build** (`ClamGuard.Test.exe`) or
+without privileges. The normal build ignores it: any user program can set
+environment variables and so redirect ClamGuard to a folder of its own.
+
+```powershell
+$env:CLAMGUARD_DATA = 'D:\ClamGuardData'
+.\dist\ClamGuard.Test.exe --no-elevate
+```
+
+## Security
+
+- **ClamAV installer**: the MSI is only downloaded from the official
+  `Cisco-Talos/clamav` releases on GitHub, with a maximum size. If the API is not
+  available, a pinned reference version with its SHA-256 hash is used. The hash
+  is verified before running it. If the MSI has an Authenticode signature, it
+  must be valid and from Cisco; if it has none, the SHA-256 is trusted and this
+  is logged.
+- **`clamd` engine**: listens only on `127.0.0.1` (port 3310 by default) and is
+  not exposed to the network. It runs under the **LocalService** account (low
+  privilege), can only read the signatures and write to `engine\`, and receives
+  file contents over the local connection, so it does not read user files. If
+  it cannot start that way, SYSTEM is used and a warning is shown. The
+  `SHUTDOWN` command is disabled (ClamAV 1.5 or later) so other programs cannot
+  stop it. Before sending files to it, ClamGuard checks that the process
+  listening on the port is the `clamd.exe` from the trusted installation.
+- **Quarantine**: AES-256-CBC + HMAC-SHA256 with separate keys for encryption and
+  authentication (derived from a key protected with machine DPAPI), no duplicate
+  copies, with configurable expiry and maximum size.
+- **Service running as `LocalSystem`**, always from `Program Files\ClamGuard`.
+  Therefore:
+  - If the data folder (or something inside it) was created by an unprivileged
+    user before ClamGuard, it is moved aside to `ClamGuard.untrusted-…`; links
+    and junctions are removed and permissions are reset.
+  - ClamAV is only accepted in a folder that only SYSTEM, Administrators or
+    TrustedInstaller can modify (including its DLLs and parent folders).
+  - Quarantine and deletion open the file only once, check that its real path
+    does not go through junctions or symbolic links, and encrypt and delete it
+    through the same handle. Deletion at reboot is never scheduled.
+  - When restoring, the whole chain of destination folders is locked while
+    writing, and nothing is restored into Windows, Program Files, ProgramData,
+    Startup folders or the ClamGuard folder.
+  - Locks between the interface and the service are files inside the protected
+    folder, not global mutexes that any program could take.
+- **External processes**: system tools (`cmd`, `powershell`, `msiexec`,
+  `auditpol`, `ipconfig`…) are launched with their full `System32` path, never
+  from the ClamGuard folder; PowerShell scripts are not written to disk and DLLs
+  are only loaded from `System32`.
+- **ClamGuard updates**: only from the configured repository, signed with the
+  project key and verified with SHA-256. Web links are opened without
+  administrator privileges.
+- **Start with Windows**: the scheduled task XML is written to the installation
+  folder (administrators only), never to `%TEMP%`.
+
+## Limitations
+
+- Resident protection is based on `FileSystemWatcher`, not on a kernel
+  minifilter. It does not block a file before it runs: it scans it when it is
+  created or modified. It is not a replacement for a full antivirus suite.
+- There is no boot, email, web browsing or real-time memory protection.
+- Scanning can use CPU and disk, especially the first time the signatures are
+  loaded.
+- ClamAV can produce false positives. Always review the quarantine before
+  deleting important files.
+
+## Troubleshooting
+
+- Check `%ProgramData%\ClamGuard\logs\clamguard.log` and `resident.log`.
+- If the ClamAV installation fails, check `logs\msi-install.log`.
+- If the resident does not start, check that the `ClamGuardResident` service
+  exists and that the configured port is not in use.
+- If Windows Defender blocks a test file (for example, EICAR), it is not a
+  ClamGuard failure: Defender intercepts the file before ClamAV sees it.
+- If ClamGuard does not appear in the tray at logon, open it once from the Start
+  menu: this registers the `ClamGuard Bandeja (<SID>)` task again.
+- To test without UAC, use a `-Test` build and set `CLAMGUARD_NO_ELEVATE=1`. The
+  service and the MSI cannot be installed this way.
+
+## Building and tests
+
+The project uses C# for .NET Framework 4.8 and is built with the `csc.exe`
+included in Windows, without installing the SDK:
+
+```powershell
+cd ClamGuard
+.\build.ps1          # builds dist\ClamGuard.exe with the UAC manifest, the ZIP and SHA256SUMS.txt
+.\build.ps1 -Test    # builds dist\ClamGuard.Test.exe without the manifest (tests)
+```
+
+The final build checks that the executable contains `requireAdministrator`; if
+it is missing, the script fails. The resulting package is
+`dist\ClamGuard-<version>-win.zip`, together with `dist\SHA256SUMS.txt`.
+
+The version is defined in a single place, `AppPaths.ProductVersion`
+(`src\AppPaths.cs`); `AssemblyVersion` and `AssemblyFileVersion` are derived from
+it. It is used so that a newer installed copy is never replaced by an older one.
+
+### Automated tests
+
+```powershell
+.\build.ps1 -Test
+.\tools\test.ps1     # returns exit code 0 if everything passes
+```
+
+About 365 checks load `dist\ClamGuard.Test.exe` in a separate process, with a
+temporary data folder, without administrator rights, without ClamAV installed
+and without network access: trusted folders, junction attacks against
+quarantine and deletion, detection of a program impersonating `clamd`, URL
+validation, settings migration, exclusions, scheduled scans, CSV/HTML history,
+installation, quarantine, safe list, locks, auditing, digital signatures, daily
+update and translation.
+
+### Continuous integration
+
+The `.github/workflows/build.yml` workflow (with actions pinned to their commit)
+builds, runs the tests and publishes the package as an artifact on every push to
+`main` and on every pull request. When a `vX.Y.Z` tag is pushed, it creates the
+GitHub release with the ZIP and `SHA256SUMS.txt`. The workflow does not create
+the `SHA256SUMS.txt.sig` signature: it is created and uploaded by hand with
+`tools\sign-release.ps1` (see [Release signing](#release-signing)).
+
+## Code signing and SmartScreen
+
+The executable has no Authenticode signature. Windows SmartScreen may show a
+warning when it is downloaded or run for the first time. To distribute it
+publicly, sign `ClamGuard.exe` with a code-signing certificate and keep the UAC
+manifest. (This is separate from the RSA release signature, which is only used
+by the automatic update.)
+
+## Credits and license
+
+- **Created by:** David Casas M
+- **GitHub:** [davidcasascompetenciadigital-prog](https://github.com/davidcasascompetenciadigital-prog)
+- **YouTube:** Competencia_Digital
+- **Twitch:** davidcasasm
+- **License:** Creative Commons Attribution-ShareAlike
+- **FREE software, without warranty or additional support.**
+
+ClamAV and freshclam are Cisco Talos projects distributed under their own
+license. ClamGuard does not include the engine or the signatures: it downloads
+them from the official sources.
