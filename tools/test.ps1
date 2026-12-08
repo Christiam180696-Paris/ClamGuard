@@ -158,8 +158,8 @@ Check 'URL de firmas http rechazada' (-not [ClamGuard.AppSettings]::IsValidSigna
 Check 'URL de firmas .exe rechazada' (-not [ClamGuard.AppSettings]::IsValidSignatureUrl('https://example.org/x.exe'))
 Check 'URL de firmas con comillas rechazada' (-not [ClamGuard.AppSettings]::IsValidSignatureUrl('https://example.org/a".ndb'))
 Check 'Actualizacion: dominio ajeno rechazado' (-not [ClamGuard.UpdateChecker]::IsAllowedUrl('https://evil.example/ClamGuard.zip'))
-Check 'Actualizacion: repositorio parecido rechazado' (-not [ClamGuard.UpdateChecker]::IsAllowedUrl('https://github.com/davidcasascompetenciadigital-prog/ClamGuardX/x.zip'))
-Check 'Actualizacion: repositorio oficial aceptado' ([ClamGuard.UpdateChecker]::IsAllowedUrl('https://github.com/davidcasascompetenciadigital-prog/ClamGuard/releases/download/v9.9.9/x.zip'))
+Check 'Actualizacion: repositorio parecido rechazado' (-not [ClamGuard.UpdateChecker]::IsAllowedUrl(('https://github.com/' + [ClamGuard.UpdateChecker]::Repo + 'X/x.zip')))
+Check 'Actualizacion: repositorio oficial aceptado' ([ClamGuard.UpdateChecker]::IsAllowedUrl(('https://github.com/' + [ClamGuard.UpdateChecker]::Repo + '/releases/download/v9.9.9/x.zip')))
 $safe = [ClamGuard.Firewall]::SafeRuleName('CG-"x" & calc %PATH% | y > z')
 Check 'Nombre de regla sin caracteres peligrosos' ($safe -notmatch '["&%|<>^]') $safe
 Check 'Carpeta de datos propia reconocida' ([ClamGuard.SecureFs]::IsOwnDataDirectory($env:CLAMGUARD_DATA))
@@ -253,6 +253,86 @@ $applyLog = New-Object System.Collections.Generic.List[string]
 $logger = [Action[ClamGuard.LogLevel, string]]{ param($l, $m) $applyLog.Add("$l|$m") }
 [ClamGuard.ThreatActions]::Apply((New-Object ClamGuard.AppSettings), (Join-Path $work 'no-existe.exe'), 'Win.Test.X', $logger)
 Check 'Si otro antivirus ya borro el archivo no es un error' ((@($applyLog | Where-Object { $_ -like 'Error|*' }).Count -eq 0) -and (@($applyLog | Where-Object { $_ -like '*Windows Defender*' }).Count -eq 1)) ($applyLog -join ' / ')
+
+Section 'Actualizacion diaria'
+$DU = [ClamGuard.DailyUpdate]
+$now = Get-Date '2026-12-08 10:00'
+Check 'Sin fecha toca actualizar' ($DU::IsDue($null, $now))
+Check 'Hecho hoy no toca' (-not $DU::IsDue('2026-12-08', $now))
+Check 'Hecho ayer toca' ($DU::IsDue('2026-12-07', $now))
+Check 'Fecha futura (reloj atrasado) toca' ($DU::IsDue('2026-12-09', $now))
+Check 'Fecha ilegible toca' ($DU::IsDue('basura', $now))
+Check 'Reintentos: 15 min, 1 h y 3 h' (($DU::RetryDelay(1).TotalMinutes -eq 15) -and ($DU::RetryDelay(2).TotalHours -eq 1) -and ($DU::RetryDelay(5).TotalHours -eq 3))
+Check 'Version nueva: se intenta' ($DU::ShouldTrySelfUpdate('1.3.0', '1.2.9', 2))
+Check 'Misma version dos veces: no se insiste' (-not $DU::ShouldTrySelfUpdate('1.3.0', '1.3.0', 2))
+Check 'Misma version una vez: se reintenta' ($DU::ShouldTrySelfUpdate('1.3.0', '1.3.0', 1))
+$ds = New-Object ClamGuard.AppState
+$ds.DailyAppDate = '2026-12-08'; $ds.DailyEngineDate = '2026-12-08'; $ds.DailyDbDate = '2026-12-08'
+Check 'Todo hecho hoy: no se ejecuta' (-not $DU::ShouldRun($ds, $now, $now.ToUniversalTime()))
+$ds.DailyDbDate = '2026-12-07'; $ds.DailyAttempts = 1; $ds.DailyLastAttemptUtc = [ClamGuard.AppState]::ToUtc($now.AddMinutes(-5))
+Check 'Fallo hace 5 min: se espera' (-not $DU::ShouldRun($ds, $now, $now.ToUniversalTime()))
+$ds.DailyLastAttemptUtc = [ClamGuard.AppState]::ToUtc($now.AddMinutes(-20))
+Check 'Fallo hace 20 min: se reintenta' ($DU::ShouldRun($ds, $now, $now.ToUniversalTime()))
+$r = $DU::Run((New-Object ClamGuard.AppSettings), [Threading.CancellationToken]::None, $null, $null)
+Check 'La compilacion de prueba no se autoactualiza' ((-not $r.RestartRequired) -and (-not $r.Pending))
+[ClamGuard.StateStore]::Mutate([Action[ClamGuard.AppState]]{ param($s) $s.DailyDbDate = '2026-12-08'; $s.SelfUpdateTriedCount = 2 })
+$rs = [ClamGuard.StateStore]::Load()
+Check 'El estado diario se guarda' (($rs.DailyDbDate -eq '2026-12-08') -and ($rs.SelfUpdateTriedCount -eq 2))
+Check 'Version de ClamAV del instalador' ([ClamGuard.ClamInstaller]::ParseClamVersion('clamav-1.5.4.win.x64.msi') -eq [Version]'1.5.4')
+Check 'Version de ClamAV de la etiqueta' ([ClamGuard.ClamInstaller]::ParseClamVersion('clamav-1.10.2') -eq [Version]'1.10.2')
+Check 'Nombre sin version: nulo' ($null -eq [ClamGuard.ClamInstaller]::ParseClamVersion('instalador.msi'))
+Check 'IsNewer: 1.3.0 > 1.2.0' ([ClamGuard.UpdateChecker]::IsNewer('1.3.0', '1.2.0'))
+Check 'IsNewer: v1.3 > 1.2.9' ([ClamGuard.UpdateChecker]::IsNewer('v1.3', '1.2.9'))
+Check 'IsNewer: igual no' (-not [ClamGuard.UpdateChecker]::IsNewer('1.2.0', '1.2.0'))
+Check 'IsNewer: basura no' (-not [ClamGuard.UpdateChecker]::IsNewer('abc', '1.2.0'))
+Check 'Se actualiza desde un unico repositorio' ([ClamGuard.UpdateChecker]::Repo -match '^[^/]+/ClamGuard$')
+
+Section 'Firma de las versiones'
+$csp = New-Object System.Security.Cryptography.CspParameters 24
+$csp.Flags = [System.Security.Cryptography.CspProviderFlags]::CreateEphemeralKey
+$testKey = New-Object System.Security.Cryptography.RSACryptoServiceProvider 2048, $csp
+$sumsText = ('a' * 64) + '  ClamGuard-1.3.0-win.zip' + "`n" + ('b' * 64) + '  ClamGuard.exe' + "`n"
+$sumsBytes = [Text.Encoding]::ASCII.GetBytes($sumsText)
+$sigB64 = [Convert]::ToBase64String($testKey.SignData($sumsBytes, 'SHA256'))
+$pub = $testKey.ToXmlString($false)
+Check 'Firma valida se acepta' ([ClamGuard.ReleaseSignature]::Verify($sumsBytes, $sigB64, $pub))
+$tampered = [Text.Encoding]::ASCII.GetBytes($sumsText.Replace('aaaa', 'aaab'))
+Check 'Huellas alteradas se rechazan' (-not [ClamGuard.ReleaseSignature]::Verify($tampered, $sigB64, $pub))
+Check 'Firmada con otra clave se rechaza' (-not [ClamGuard.ReleaseSignature]::Verify($sumsBytes, $sigB64))
+Check 'Firma vacia o ilegible se rechaza' ((-not [ClamGuard.ReleaseSignature]::Verify($sumsBytes, '', $pub)) -and (-not [ClamGuard.ReleaseSignature]::Verify($sumsBytes, '%%%', $pub)))
+$testKey.Dispose()
+$parsed = [ClamGuard.ReleaseSignature]::ParseSums($sumsText + "zzz  malo`n" + ('c' * 64) + '  ..\fuera.exe')
+Check 'Huellas: se leen las validas' (($parsed.Count -eq 2) -and ($parsed['ClamGuard.exe'] -eq ('b' * 64)))
+Check 'Huellas: se ignoran rutas' (-not $parsed.ContainsKey('..\fuera.exe'))
+$zipDir = Join-Path $work 'zip'; New-Item -ItemType Directory -Force -Path $zipDir | Out-Null
+$exeSrc = Join-Path $zipDir 'ClamGuard.exe'; [IO.File]::WriteAllBytes($exeSrc, [byte[]](77, 90, 1, 2, 3))
+$readmeSrc = Join-Path $zipDir 'README.md'; Set-Content $readmeSrc 'x'
+$goodZip = Join-Path $work 'bueno.zip'; Compress-Archive -Path $exeSrc, $readmeSrc -DestinationPath $goodZip -Force
+$out = Join-Path $work 'extraido.exe'; $zerr = ''
+Check 'Se extrae solo ClamGuard.exe del paquete' (([ClamGuard.UpdateChecker]::ExtractExe($goodZip, $out, [ref]$zerr)) -and ((Get-Item $out).Length -eq 5)) $zerr
+$noExeZip = Join-Path $work 'sinexe.zip'; Compress-Archive -Path $readmeSrc -DestinationPath $noExeZip -Force
+Check 'Un paquete sin ClamGuard.exe se rechaza' (-not [ClamGuard.UpdateChecker]::ExtractExe($noExeZip, $out, [ref]$zerr))
+Add-Type -AssemblyName System.IO.Compression
+$slipZip = Join-Path $work 'slip.zip'
+$fsz = [IO.File]::Open($slipZip, 'Create'); $za = New-Object IO.Compression.ZipArchive($fsz, [IO.Compression.ZipArchiveMode]::Create)
+$en = $za.CreateEntry('sub/ClamGuard.exe'); $sw = $en.Open(); $sw.WriteByte(77); $sw.Dispose(); $za.Dispose(); $fsz.Dispose()
+Check 'Una entrada en subcarpeta no se acepta' (-not [ClamGuard.UpdateChecker]::ExtractExe($slipZip, $out, [ref]$zerr))
+$verr = ''
+Check 'Un ejecutable de la misma version no se instala' (-not [ClamGuard.UpdateChecker]::ValidateStagedExe($Exe, [ClamGuard.AppPaths]::ProductVersion, [ref]$verr)) $verr
+Check 'Una version que no coincide no se instala' (-not [ClamGuard.UpdateChecker]::ValidateStagedExe($Exe, '9.9.9', [ref]$verr))
+Check 'Un archivo que no es ClamGuard no se instala' (-not [ClamGuard.UpdateChecker]::ValidateStagedExe($readmeSrc, '9.9.9', [ref]$verr))
+$relJson = '{"tag_name":"v99.0.0","html_url":"https://github.com/' + [ClamGuard.UpdateChecker]::Repo + '/releases/tag/v99.0.0","draft":false,"prerelease":false,"assets":[' +
+  '{"name":"ClamGuard-99.0.0-win.zip","browser_download_url":"https://github.com/' + [ClamGuard.UpdateChecker]::Repo + '/releases/download/v99.0.0/ClamGuard-99.0.0-win.zip","digest":"sha256:' + ('d' * 64) + '","size":10},' +
+  '{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/' + [ClamGuard.UpdateChecker]::Repo + '/releases/download/v99.0.0/SHA256SUMS.txt","size":10},' +
+  '{"name":"SHA256SUMS.txt.sig","browser_download_url":"https://github.com/' + [ClamGuard.UpdateChecker]::Repo + '/releases/download/v99.0.0/SHA256SUMS.txt.sig","size":10}]}'
+$ri = [ClamGuard.UpdateChecker]::ParseRelease($relJson)
+Check 'Version publicada con firma se reconoce' (($ri -ne $null) -and $ri.IsSigned -and $ri.CanVerify -and ($ri.Version -eq '99.0.0'))
+$ri2 = [ClamGuard.UpdateChecker]::ParseRelease($relJson.Replace(',{"name":"SHA256SUMS.txt.sig"', ',{"name":"otro"').Replace('SHA256SUMS.txt.sig","size"', 'otro.txt","size"'))
+Check 'Sin firma no se instala sola' (($ri2 -ne $null) -and (-not $ri2.IsSigned))
+$ri3 = [ClamGuard.UpdateChecker]::ParseRelease($relJson.Replace('v99.0.0', 'v0.0.1'))
+Check 'Una version anterior no se ofrece' ($null -eq $ri3)
+$ri4 = [ClamGuard.UpdateChecker]::ParseRelease($relJson.Replace('https://github.com/' + [ClamGuard.UpdateChecker]::Repo, 'https://evil.example'))
+Check 'Enlaces de otro sitio no se aceptan' (($ri4 -eq $null) -or ((-not $ri4.IsSigned) -and ([string]::IsNullOrEmpty($ri4.DownloadUrl))))
 
 # --- Analisis programado --------------------------------------------------------
 Section 'Analisis programado'

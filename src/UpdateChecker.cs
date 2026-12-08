@@ -20,6 +20,12 @@ namespace ClamGuard
         public long Size;
         public string ReleaseUrl = string.Empty;
         public string Notes = string.Empty;
+        /// <summary>Huellas SHA-256 y su firma (SHA256SUMS.txt y .sig) de la versión.</summary>
+        public string SumsUrl = string.Empty;
+        public string SignatureUrl = string.Empty;
+
+        /// <summary>Solo las versiones firmadas se pueden instalar sin preguntar.</summary>
+        public bool IsSigned { get { return !string.IsNullOrEmpty(SumsUrl) && !string.IsNullOrEmpty(SignatureUrl); } }
 
         public bool CanVerify { get { return !string.IsNullOrEmpty(DownloadUrl) && Sha256.Length == 64; } }
     }
@@ -37,13 +43,32 @@ namespace ClamGuard
 
     public static class UpdateChecker
     {
-        private const string Repo = "davidcasascompetenciadigital-prog/ClamGuard";
+        /// <summary>
+        /// Repositorio del que se actualiza ClamGuard. Es el único sitio que hay
+        /// que cambiar al llevar estos cambios a otro repositorio (junto con la
+        /// clave pública de ReleaseSignature).
+        /// </summary>
+        public const string Repo = "Christiam180696-Paris/ClamGuard";
         private const string ApiUrl = "https://api.github.com/repos/" + Repo + "/releases/latest";
         private const string AllowedPrefix = "https://github.com/" + Repo + "/";
         private const long MaxDownloadBytes = 100L * 1024 * 1024;
+        private const int MaxSmallDownloadBytes = 64 * 1024;
+        private const long MaxExeBytes = 50L * 1024 * 1024;
 
+        /// <summary>Nueva versión, o null si no la hay o no se pudo consultar.</summary>
         public static UpdateInfo Check()
         {
+            string error;
+            return CheckDetailed(out error);
+        }
+
+        /// <summary>
+        /// Como Check, pero distingue «no hay versión nueva» (null, error vacío) de
+        /// «no se pudo consultar» (null, con error).
+        /// </summary>
+        public static UpdateInfo CheckDetailed(out string error)
+        {
+            error = string.Empty;
             try
             {
                 string json;
@@ -54,40 +79,58 @@ namespace ClamGuard
                     wc.Encoding = Encoding.UTF8;
                     json = wc.DownloadString(ApiUrl);
                 }
-
-                ClamGuardRelease release;
-                DataContractJsonSerializer ser = new DataContractJsonSerializer(typeof(ClamGuardRelease));
-                using (MemoryStream ms = new MemoryStream(Encoding.UTF8.GetBytes(json)))
-                    release = (ClamGuardRelease)ser.ReadObject(ms);
-                if (release == null || release.Draft || release.Prerelease) return null;
-
-                UpdateInfo info = new UpdateInfo();
-                info.TagName = release.TagName ?? string.Empty;
-                info.Version = info.TagName.TrimStart('v', 'V');
-                info.ReleaseUrl = IsAllowedUrl(release.HtmlUrl) ? release.HtmlUrl : AllowedPrefix + "releases";
-                info.Notes = release.Body ?? string.Empty;
-                if (info.Notes.Length > 1500) info.Notes = info.Notes.Substring(0, 1500) + "…";
-
-                GitHubAsset asset = PickAsset(release.Assets, ".zip");
-                if (asset == null) asset = PickAsset(release.Assets, ".exe");
-                if (asset != null)
-                {
-                    info.DownloadUrl = asset.DownloadUrl;
-                    info.AssetName = Path.GetFileName(new Uri(asset.DownloadUrl).AbsolutePath);
-                    info.Size = asset.Size;
-                    string digest = asset.Digest ?? string.Empty;
-                    if (digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
-                        info.Sha256 = digest.Substring(7).Trim().ToLowerInvariant();
-                }
-
-                if (string.IsNullOrEmpty(info.Version)) return null;
-                if (!IsNewer(info.Version, AppPaths.ProductVersion)) return null;
-                return info;
+                return ParseRelease(json);
             }
-            catch
+            catch (WebException ex)
             {
+                // Sin ninguna versión publicada GitHub responde 404: no es un error.
+                HttpWebResponse response = ex.Response as HttpWebResponse;
+                if (response != null && response.StatusCode == HttpStatusCode.NotFound) return null;
+                error = ex.Message;
                 return null;
             }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return null;
+            }
+        }
+
+        /// <summary>Interpreta la respuesta de la API de GitHub (público para las pruebas).</summary>
+        public static UpdateInfo ParseRelease(string json)
+        {
+            ClamGuardRelease release;
+            DataContractJsonSerializer ser = new DataContractJsonSerializer(typeof(ClamGuardRelease));
+            using (MemoryStream ms = new MemoryStream(Encoding.UTF8.GetBytes(json)))
+                release = (ClamGuardRelease)ser.ReadObject(ms);
+            if (release == null || release.Draft || release.Prerelease) return null;
+
+            UpdateInfo info = new UpdateInfo();
+            info.TagName = release.TagName ?? string.Empty;
+            info.Version = info.TagName.TrimStart('v', 'V');
+            info.ReleaseUrl = IsAllowedUrl(release.HtmlUrl) ? release.HtmlUrl : AllowedPrefix + "releases";
+            info.Notes = release.Body ?? string.Empty;
+            if (info.Notes.Length > 1500) info.Notes = info.Notes.Substring(0, 1500) + "…";
+
+            GitHubAsset asset = PickAsset(release.Assets, ".zip");
+            if (asset == null) asset = PickAsset(release.Assets, ".exe");
+            if (asset != null)
+            {
+                info.DownloadUrl = asset.DownloadUrl;
+                info.AssetName = Path.GetFileName(new Uri(asset.DownloadUrl).AbsolutePath);
+                info.Size = asset.Size;
+                string digest = asset.Digest ?? string.Empty;
+                if (digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                    info.Sha256 = digest.Substring(7).Trim().ToLowerInvariant();
+            }
+            GitHubAsset sums = PickAsset(release.Assets, "/SHA256SUMS.txt");
+            GitHubAsset sig = PickAsset(release.Assets, "/SHA256SUMS.txt.sig");
+            if (sums != null) info.SumsUrl = sums.DownloadUrl;
+            if (sig != null) info.SignatureUrl = sig.DownloadUrl;
+
+            if (string.IsNullOrEmpty(info.Version)) return null;
+            if (!IsNewer(info.Version, AppPaths.ProductVersion)) return null;
+            return info;
         }
 
         private static GitHubAsset PickAsset(List<GitHubAsset> assets, string ext)
@@ -189,7 +232,208 @@ namespace ClamGuard
             }
         }
 
-        private static bool IsNewer(string remote, string current)
+        /// <summary>
+        /// Prepara una versión firmada para instalarla sin preguntar: descarga
+        /// SHA256SUMS.txt y su firma, comprueba la firma con la clave pública de
+        /// ClamGuard, descarga el paquete, comprueba su hash contra las huellas
+        /// firmadas, extrae solo ClamGuard.exe y comprueba también su hash y su
+        /// versión. Devuelve la ruta del ejecutable preparado o null.
+        /// </summary>
+        public static string StageSignedUpdate(UpdateInfo info, CancellationToken token, out string error)
+        {
+            error = string.Empty;
+            if (info == null || !info.IsSigned)
+            {
+                error = "La versión no está firmada; no se instala automáticamente.";
+                return null;
+            }
+            if (!IsAllowedUrl(info.SumsUrl) || !IsAllowedUrl(info.SignatureUrl))
+            {
+                error = "Los enlaces de las huellas no pertenecen al repositorio.";
+                return null;
+            }
+            byte[] sumsBytes = DownloadSmall(info.SumsUrl, out error);
+            if (sumsBytes == null) return null;
+            byte[] sigBytes = DownloadSmall(info.SignatureUrl, out error);
+            if (sigBytes == null) return null;
+            if (!ReleaseSignature.Verify(sumsBytes, Encoding.ASCII.GetString(sigBytes)))
+            {
+                error = "La firma de la versión " + info.Version + " no es válida. No se instala.";
+                AppLog.Error(error);
+                return null;
+            }
+            Dictionary<string, string> sums = ReleaseSignature.ParseSums(Encoding.ASCII.GetString(sumsBytes));
+
+            string package = DownloadVerified(info, token, out error);
+            if (package == null) return null;
+            string expected;
+            if (!sums.TryGetValue(info.AssetName, out expected) ||
+                !string.Equals(ClamInstaller.ComputeSha256(package), expected, StringComparison.OrdinalIgnoreCase))
+            {
+                error = "El paquete descargado no coincide con las huellas firmadas. No se instala.";
+                AppLog.Error(error);
+                return null;
+            }
+
+            string staged = Path.Combine(AppPaths.UpdatesDir, "staging", "ClamGuard.exe");
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(staged));
+                if (File.Exists(staged)) File.Delete(staged);
+                if (package.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!ExtractExe(package, staged, out error)) return null;
+                }
+                else
+                {
+                    File.Copy(package, staged, true);
+                }
+            }
+            catch (Exception ex)
+            {
+                error = "No se pudo preparar la actualización: " + ex.Message;
+                return null;
+            }
+
+            string exeExpected;
+            if (!sums.TryGetValue("ClamGuard.exe", out exeExpected) ||
+                !string.Equals(ClamInstaller.ComputeSha256(staged), exeExpected, StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(staged); } catch { }
+                error = "ClamGuard.exe no coincide con las huellas firmadas. No se instala.";
+                AppLog.Error(error);
+                return null;
+            }
+            if (!ValidateStagedExe(staged, info.Version, out error))
+            {
+                try { File.Delete(staged); } catch { }
+                return null;
+            }
+            AppLog.Ok("Versión " + info.Version + " verificada (firma y SHA-256) y preparada.");
+            return staged;
+        }
+
+        /// <summary>
+        /// Extrae solo la entrada que se llama exactamente ClamGuard.exe (nada de
+        /// rutas: evita escribir fuera de la carpeta), con un tamaño máximo.
+        /// </summary>
+        public static bool ExtractExe(string zipPath, string destination, out string error)
+        {
+            error = string.Empty;
+            try
+            {
+                using (FileStream fs = File.OpenRead(zipPath))
+                using (System.IO.Compression.ZipArchive zip = new System.IO.Compression.ZipArchive(fs,
+                    System.IO.Compression.ZipArchiveMode.Read))
+                {
+                    foreach (System.IO.Compression.ZipArchiveEntry entry in zip.Entries)
+                    {
+                        if (!string.Equals(entry.FullName, "ClamGuard.exe", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (entry.Length <= 0 || entry.Length > MaxExeBytes)
+                        {
+                            error = "ClamGuard.exe tiene un tamaño no válido en el paquete.";
+                            return false;
+                        }
+                        using (Stream input = entry.Open())
+                        using (FileStream output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            byte[] buffer = new byte[65536];
+                            long total = 0;
+                            int read;
+                            while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                            {
+                                total += read;
+                                if (total > MaxExeBytes) throw new InvalidDataException("ClamGuard.exe supera el tamaño máximo.");
+                                output.Write(buffer, 0, read);
+                            }
+                        }
+                        return true;
+                    }
+                }
+                error = "El paquete no contiene ClamGuard.exe.";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(destination)) File.Delete(destination); } catch { }
+                error = "No se pudo extraer ClamGuard.exe: " + ex.Message;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// El ejecutable preparado debe ser ClamGuard, de la versión anunciada y
+        /// más nueva que la actual (nunca se instala una versión anterior).
+        /// </summary>
+        public static bool ValidateStagedExe(string exe, string expectedVersion, out string error)
+        {
+            error = string.Empty;
+            try
+            {
+                FileVersionInfo fvi = FileVersionInfo.GetVersionInfo(exe);
+                if (!string.Equals(fvi.ProductName, AppPaths.ProductName, StringComparison.OrdinalIgnoreCase))
+                {
+                    error = "El ejecutable descargado no es ClamGuard.";
+                    return false;
+                }
+                string fileVersion = fvi.FileVersion ?? string.Empty;
+                if (!SameVersion(fileVersion, expectedVersion))
+                {
+                    error = "La versión del ejecutable (" + fileVersion + ") no coincide con la publicada (" + expectedVersion + ").";
+                    return false;
+                }
+                if (!IsNewer(fileVersion, AppPaths.ProductVersion))
+                {
+                    error = "La versión descargada no es más nueva que la instalada.";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "No se pudo comprobar el ejecutable descargado: " + ex.Message;
+                return false;
+            }
+        }
+
+        private static bool SameVersion(string a, string b)
+        {
+            try { return new Version(Normalize(a)) == new Version(Normalize(b)); }
+            catch { return false; }
+        }
+
+        private static byte[] DownloadSmall(string url, out string error)
+        {
+            error = string.Empty;
+            try
+            {
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
+                request.UserAgent = "ClamGuard/" + AppPaths.ProductVersion;
+                request.AllowAutoRedirect = true;
+                request.Timeout = 30000;
+                request.ReadWriteTimeout = 30000;
+                using (WebResponse response = request.GetResponse())
+                using (Stream input = response.GetResponseStream())
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    byte[] buffer = new byte[8192];
+                    int read;
+                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        if (ms.Length + read > MaxSmallDownloadBytes) throw new InvalidDataException("Archivo demasiado grande.");
+                        ms.Write(buffer, 0, read);
+                    }
+                    return ms.ToArray();
+                }
+            }
+            catch (Exception ex)
+            {
+                error = "No se pudo descargar " + url + ": " + ex.Message;
+                return null;
+            }
+        }
+
+        public static bool IsNewer(string remote, string current)
         {
             try
             {

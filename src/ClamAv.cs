@@ -285,6 +285,13 @@ namespace ClamGuard
         private static string _cachedVersionDir;
         private static Version _cachedVersion;
 
+        /// <summary>Tras actualizar ClamAV hay que volver a leer su versión.</summary>
+        public static void InvalidateVersionCache()
+        {
+            _cachedVersionDir = null;
+            _cachedVersion = null;
+        }
+
         /// <summary>
         /// La opción EnableShutdownCommand existe desde ClamAV 1.5. Una opción
         /// desconocida impide arrancar a clamd, así que solo se usa si la versión

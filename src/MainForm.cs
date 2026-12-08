@@ -138,20 +138,12 @@ namespace ClamGuard
                     {
                         AppLog.Warn("Protección residente: " + ex.Message);
                     }
+                    // Actualización diaria silenciosa: ClamGuard, ClamAV y firmas.
+                    // Al iniciar sesión se espera un poco a que haya red.
+                    if (_startInTray) Thread.Sleep(TimeSpan.FromSeconds(60));
+                    RunDailyUpdate();
                 });
-                Task.Run(delegate
-                {
-                    UpdateInfo info = UpdateChecker.Check();
-                    if (info != null && !IsDisposed)
-                    {
-                        LogFromAnyThread(LogLevel.Ok, "Nueva versión disponible: " + info.Version);
-                        BeginInvoke(new Action(delegate { OfferUpdate(info); }));
-                    }
-                    else
-                    {
-                        LogFromAnyThread(LogLevel.Info, "No hay actualizaciones disponibles.");
-                    }
-                });
+                if (!startingForUninstall) StartDailyTimer();
 
                 GuiChannel.StartServer(delegate(string path)
                 {
@@ -182,6 +174,81 @@ namespace ClamGuard
                     BeginInvoke(new Action(HideToTray));
                 }
             };
+        }
+
+        // ------------------------------------------------------------------
+        // Actualización diaria silenciosa (DailyUpdate)
+        // ------------------------------------------------------------------
+
+        private System.Windows.Forms.Timer _dailyTimer;
+
+        /// <summary>
+        /// Cada 15 minutos se comprueba si toca (cambio de día o reintento tras un
+        /// fallo): así un equipo que no se apaga también se actualiza a diario.
+        /// </summary>
+        private void StartDailyTimer()
+        {
+            _dailyTimer = new System.Windows.Forms.Timer();
+            _dailyTimer.Interval = 15 * 60 * 1000;
+            _dailyTimer.Tick += delegate
+            {
+                if (_startUninstall) return;
+                Task.Run(delegate { RunDailyUpdate(); });
+            };
+            _dailyTimer.Start();
+        }
+
+        /// <summary>Se ejecuta fuera del hilo de la interfaz.</summary>
+        private void RunDailyUpdate()
+        {
+            try
+            {
+                AppSettings settings = AppSettings.Load();
+                DailyUpdateResult result = DailyUpdate.Run(settings, CancellationToken.None,
+                    new Action<LogLevel, string>(LogFromAnyThread), delegate { return _busy; });
+                if (result.RestartRequired && !IsDisposed)
+                    BeginInvoke(new Action(RestartAfterUpdate));
+                else if (!IsDisposed)
+                    BeginInvoke(new Action(RefreshStatusAsync));
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Actualización diaria: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Se instaló una versión nueva en Archivos de programa: se abre la nueva
+        /// (que espera a que esta se cierre) y esta se cierra.
+        /// </summary>
+        private void RestartAfterUpdate()
+        {
+            if (IsDisposed) return;
+            if (_busy)
+            {
+                // Hay un análisis en marcha: se reinicia en cuanto termine.
+                System.Windows.Forms.Timer retry = new System.Windows.Forms.Timer();
+                retry.Interval = 30000;
+                retry.Tick += delegate { retry.Stop(); retry.Dispose(); RestartAfterUpdate(); };
+                retry.Start();
+                return;
+            }
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(Deployment.InstalledExe,
+                    (Visible && Opacity >= 1 ? string.Empty : "--tray ") + "--after-update");
+                psi.UseShellExecute = false;
+                psi.WorkingDirectory = Deployment.InstallDir;
+                Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                AppendLog(LogLevel.Warn, "ClamGuard se actualizó; ábrelo de nuevo para usar la versión nueva (" + ex.Message + ").");
+                return;
+            }
+            try { _tray.Visible = false; } catch { }
+            _allowClose = true;
+            Close();
         }
 
         private void TrySetIcon()

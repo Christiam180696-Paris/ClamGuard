@@ -179,6 +179,52 @@ namespace ClamGuard
             File.Move(staging, InstalledExe);
         }
 
+        /// <summary>
+        /// Instala en Archivos de programa una versión nueva ya verificada
+        /// (UpdateChecker.StageSignedUpdate). El servicio y la tarea de inicio
+        /// apuntan a esa ruta, así que la siguiente ejecución ya es la nueva.
+        /// </summary>
+        /// <summary>Versión de la copia instalada en Archivos de programa, o null.</summary>
+        public static Version InstalledVersion()
+        {
+            return File.Exists(InstalledExe) ? FileVersionOf(InstalledExe) : null;
+        }
+
+        public static bool InstallUpdate(string stagedExe, out string error)
+        {
+            error = string.Empty;
+            try
+            {
+                if (!Elevation.IsElevated)
+                {
+                    error = "Se necesitan permisos de administrador para actualizar ClamGuard.";
+                    return false;
+                }
+                if (IsTestBuild)
+                {
+                    error = "La compilación de prueba no se actualiza.";
+                    return false;
+                }
+                Directory.CreateDirectory(InstallDir);
+                if (!SecureFs.IsTrustedExecutableDirectory(InstallDir))
+                {
+                    error = "La carpeta " + InstallDir + " no es segura: " + SecureFs.DescribeTrust(InstallDir);
+                    return false;
+                }
+                CleanupOldCopies();
+                CopyIntoPlace(stagedExe);
+                CreateStartMenuShortcut(InstalledExe);
+                AppLog.Ok("ClamGuard actualizado en " + InstallDir + ".");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "No se pudo instalar la actualización: " + ex.Message;
+                AppLog.Error(error);
+                return false;
+            }
+        }
+
         private static void CleanupOldCopies()
         {
             try

@@ -32,6 +32,7 @@ namespace ClamGuard
             bool serviceMode = false;
             bool uninstallMode = false;
             bool trayMode = false;
+            bool afterUpdate = false;
             string scanPath = null;
             if (args != null)
             {
@@ -43,6 +44,8 @@ namespace ClamGuard
                         uninstallMode = true;
                     if (string.Equals(args[i], "--tray", StringComparison.OrdinalIgnoreCase))
                         trayMode = true;
+                    if (string.Equals(args[i], "--after-update", StringComparison.OrdinalIgnoreCase))
+                        afterUpdate = true;
                     if (string.Equals(args[i], "--scan", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                         scanPath = NormalizeScanArgument(args[i + 1]);
                 }
@@ -104,6 +107,13 @@ namespace ClamGuard
             bool created;
             using (Mutex mutex = new Mutex(true, @"Local\ClamGuardGui", out created))
             {
+                if (!created && afterUpdate)
+                {
+                    // La versión anterior se está cerrando tras actualizarse: se espera
+                    // a que suelte el candado en lugar de salir sin hacer nada.
+                    try { created = mutex.WaitOne(TimeSpan.FromSeconds(20)); }
+                    catch (AbandonedMutexException) { created = true; }
+                }
                 if (!created)
                 {
                     // «Analizar con ClamGuard» con la ventana ya abierta: se le

@@ -302,6 +302,15 @@ namespace ClamGuard
         [DataMember(Order = 13)] public string EngineStatusUtc;
         /// <summary>Código de producto MSI de ClamAV instalado por ClamGuard.</summary>
         [DataMember(Order = 14)] public string ClamAvProductCode;
+        /// <summary>Actualización diaria (DailyUpdate): fecha local yyyy-MM-dd de cada paso.</summary>
+        [DataMember(Order = 15)] public string DailyAppDate;
+        [DataMember(Order = 16)] public string DailyEngineDate;
+        [DataMember(Order = 17)] public string DailyDbDate;
+        [DataMember(Order = 18)] public string DailyLastAttemptUtc;
+        [DataMember(Order = 19)] public int DailyAttempts;
+        /// <summary>Versión de ClamGuard que se intentó instalar y cuántas veces.</summary>
+        [DataMember(Order = 20)] public string SelfUpdateTriedVersion;
+        [DataMember(Order = 21)] public int SelfUpdateTriedCount;
 
         public static DateTime? ParseUtc(string value)
         {

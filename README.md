@@ -178,8 +178,8 @@ $env:CLAMGUARD_DATA = 'D:\ClamGuardData'
   - Las herramientas del sistema se lanzan con su ruta completa de `System32`, los
     scripts de PowerShell no se escriben en disco y las DLL solo se cargan desde
     `System32`.
-- Las actualizaciones de ClamGuard solo se aceptan del repositorio oficial y se
-  verifican con el SHA-256 publicado por GitHub. Los enlaces se abren sin
+- Las actualizaciones de ClamGuard solo se aceptan del repositorio configurado, deben
+  estar firmadas con la clave del proyecto y se verifican con SHA-256. Los enlaces se abren sin
   privilegios de administrador.
 
 ## Limitaciones
@@ -209,9 +209,43 @@ fuentes oficiales.
 
 ## Actualizaciones
 
-ClamGuard comprueba automáticamente al iniciar si hay una nueva versión en GitHub Releases.
-Si existe, avisa al usuario y permite descargarla. También se puede comprobar manualmente
-desde el enlace «Actualizaciones» de la cabecera.
+Una vez al día, al abrir ClamGuard (también al iniciar sesión, desde la bandeja) y
+cuando cambia el día si el equipo sigue encendido, ClamGuard se actualiza solo y
+sin ventanas, en este orden:
+
+1. **ClamGuard**: solo si la nueva versión publicada en GitHub Releases está
+   **firmada** (ver abajo). Se instala en `Archivos de programa\ClamGuard`, se
+   reinicia el residente y la ventana se vuelve a abrir con la versión nueva.
+   Una versión que falla al instalarse no se reintenta más de dos veces.
+2. **Motor ClamAV**: si hay una versión oficial más nueva, se descarga el MSI, se
+   verifica su SHA-256 y se instala en silencio deteniendo el residente mientras dura.
+3. **Firmas de virus**: `freshclam`.
+
+Cada paso recuerda su fecha: si uno falla (por ejemplo, sin red) se reintenta a los
+15 minutos, a la hora y luego cada 3 horas, sin repetir los que ya salieron bien.
+Todo queda anotado en el registro. El enlace «Actualizaciones» de la cabecera sigue
+permitiendo comprobarlo a mano.
+
+### Firma de las versiones
+
+Las versiones se aceptan solo del repositorio configurado en
+`UpdateChecker.Repo` (`src/UpdateChecker.cs`). Cada versión publica
+`SHA256SUMS.txt` y su firma `SHA256SUMS.txt.sig` (RSA 3072, SHA-256, en Base64). La
+clave pública está en `src/ReleaseSignature.cs`; la privada nunca va al repositorio.
+
+- Crear la clave (una sola vez): `tools\new-release-key.ps1` la guarda en
+  `%USERPROFILE%\.clamguard\release-signing-key.xml`, legible solo por ti, y muestra
+  la clave pública que hay que copiar en `ReleaseSignature.PublicKeyXml`.
+- Firmar una versión: tras compilar, `tools\sign-release.ps1` genera
+  `dist\SHA256SUMS.txt.sig`, que se sube a la versión de GitHub junto al zip y a
+  `SHA256SUMS.txt`.
+
+ClamGuard comprueba la firma, que el zip y `ClamGuard.exe` coinciden con las huellas
+firmadas, que el ejecutable es ClamGuard y que su versión es la publicada y más nueva.
+Si algo falla, no instala nada. Una versión sin firma no se instala sola: solo se ofrece
+desde el enlace «Actualizaciones».
+
+## Autor
 
 - **David Casas M**
 - GitHub: https://github.com/davidcasascompetenciadigital-prog
