@@ -155,7 +155,8 @@ namespace ClamGuard
             Uri uri;
             if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
             if (uri.Scheme != Uri.UriSchemeHttps) return false;
-            return url.StartsWith(AllowedPrefix, StringComparison.OrdinalIgnoreCase);
+            // Se compara la ruta ya normalizada: "/repo/../otro" no pasa.
+            return uri.AbsoluteUri.StartsWith(AllowedPrefix, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -168,6 +169,18 @@ namespace ClamGuard
             if (info == null || !info.CanVerify)
             {
                 error = "GitHub no publicó un hash SHA-256 para este paquete; no se puede verificar.";
+                return null;
+            }
+            return DownloadVerified(info, info.Sha256, token, out error);
+        }
+
+        /// <summary>Igual, pero con la huella esperada indicada (la de SHA256SUMS.txt firmado).</summary>
+        private static string DownloadVerified(UpdateInfo info, string expectedSha256, CancellationToken token, out string error)
+        {
+            error = string.Empty;
+            if (info == null || string.IsNullOrEmpty(expectedSha256) || expectedSha256.Length != 64)
+            {
+                error = "No hay una huella SHA-256 con la que verificar el paquete.";
                 return null;
             }
             if (!IsAllowedUrl(info.DownloadUrl))
@@ -212,7 +225,7 @@ namespace ClamGuard
                 }
 
                 string actual = ClamInstaller.ComputeSha256(part);
-                if (!string.Equals(actual, info.Sha256, StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
                 {
                     try { File.Delete(part); } catch { }
                     error = "La verificación SHA-256 falló: el archivo descargado no coincide con el publicado. Se descartó.";
@@ -239,9 +252,10 @@ namespace ClamGuard
         /// firmadas, extrae solo ClamGuard.exe y comprueba también su hash y su
         /// versión. Devuelve la ruta del ejecutable preparado o null.
         /// </summary>
-        public static string StageSignedUpdate(UpdateInfo info, CancellationToken token, out string error)
+        public static string StageSignedUpdate(UpdateInfo info, CancellationToken token, out string exeSha256, out string error)
         {
             error = string.Empty;
+            exeSha256 = null;
             if (info == null || !info.IsSigned)
             {
                 error = "La versión no está firmada; no se instala automáticamente.";
@@ -263,17 +277,19 @@ namespace ClamGuard
                 return null;
             }
             Dictionary<string, string> sums = ReleaseSignature.ParseSums(Encoding.ASCII.GetString(sumsBytes));
-
-            string package = DownloadVerified(info, token, out error);
-            if (package == null) return null;
             string expected;
-            if (!sums.TryGetValue(info.AssetName, out expected) ||
-                !string.Equals(ClamInstaller.ComputeSha256(package), expected, StringComparison.OrdinalIgnoreCase))
+            string exeExpected;
+            if (string.IsNullOrEmpty(info.AssetName) || !sums.TryGetValue(info.AssetName, out expected) ||
+                !sums.TryGetValue("ClamGuard.exe", out exeExpected))
             {
-                error = "El paquete descargado no coincide con las huellas firmadas. No se instala.";
+                error = "Las huellas firmadas no incluyen el paquete de esta versión. No se instala.";
                 AppLog.Error(error);
                 return null;
             }
+
+            // El paquete se comprueba directamente contra la huella firmada.
+            string package = DownloadVerified(info, expected, token, out error);
+            if (package == null) return null;
 
             string staged = Path.Combine(AppPaths.UpdatesDir, "staging", "ClamGuard.exe");
             try
@@ -295,9 +311,8 @@ namespace ClamGuard
                 return null;
             }
 
-            string exeExpected;
-            if (!sums.TryGetValue("ClamGuard.exe", out exeExpected) ||
-                !string.Equals(ClamInstaller.ComputeSha256(staged), exeExpected, StringComparison.OrdinalIgnoreCase))
+            try { File.Delete(package); } catch { }
+            if (!string.Equals(ClamInstaller.ComputeSha256(staged), exeExpected, StringComparison.OrdinalIgnoreCase))
             {
                 try { File.Delete(staged); } catch { }
                 error = "ClamGuard.exe no coincide con las huellas firmadas. No se instala.";
@@ -310,6 +325,7 @@ namespace ClamGuard
                 return null;
             }
             AppLog.Ok("Versión " + info.Version + " verificada (firma y SHA-256) y preparada.");
+            exeSha256 = exeExpected.ToLowerInvariant();
             return staged;
         }
 

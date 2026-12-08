@@ -139,6 +139,16 @@ namespace ClamGuard
         /// </summary>
         private static void CopyIntoPlace(string source)
         {
+            CopyIntoPlace(source, null, null);
+        }
+
+        /// <summary>
+        /// Con expectedSha256, lo leído debe coincidir con esa huella (la firmada):
+        /// así no importa si el archivo de origen cambió tras verificarlo. Con
+        /// expectedVersion, la copia ya colocada se valida otra vez antes de usarla.
+        /// </summary>
+        private static void CopyIntoPlace(string source, string expectedSha256, string expectedVersion)
+        {
             string staging = InstalledExe + ".new";
             if (File.Exists(staging)) File.Delete(staging);
             // El original se abre sin permitir escrituras, borrados ni cambios de
@@ -163,6 +173,17 @@ namespace ClamGuard
                 File.Delete(staging);
                 throw new IOException("La copia del ejecutable no coincide con el original.");
             }
+            if (expectedSha256 != null && !string.Equals(sourceHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                File.Delete(staging);
+                throw new IOException("El ejecutable preparado no coincide con la huella firmada.");
+            }
+            string validationError;
+            if (expectedVersion != null && !UpdateChecker.ValidateStagedExe(staging, expectedVersion, out validationError))
+            {
+                File.Delete(staging);
+                throw new IOException(validationError);
+            }
 
             if (File.Exists(InstalledExe))
             {
@@ -179,18 +200,18 @@ namespace ClamGuard
             File.Move(staging, InstalledExe);
         }
 
-        /// <summary>
-        /// Instala en Archivos de programa una versión nueva ya verificada
-        /// (UpdateChecker.StageSignedUpdate). El servicio y la tarea de inicio
-        /// apuntan a esa ruta, así que la siguiente ejecución ya es la nueva.
-        /// </summary>
         /// <summary>Versión de la copia instalada en Archivos de programa, o null.</summary>
         public static Version InstalledVersion()
         {
             return File.Exists(InstalledExe) ? FileVersionOf(InstalledExe) : null;
         }
 
-        public static bool InstallUpdate(string stagedExe, out string error)
+        /// <summary>
+        /// Instala en Archivos de programa una versión nueva ya verificada
+        /// (UpdateChecker.StageSignedUpdate). El servicio y la tarea de inicio
+        /// apuntan a esa ruta, así que la siguiente ejecución ya es la nueva.
+        /// </summary>
+        public static bool InstallUpdate(string stagedExe, string expectedSha256, string expectedVersion, out string error)
         {
             error = string.Empty;
             try
@@ -211,8 +232,14 @@ namespace ClamGuard
                     error = "La carpeta " + InstallDir + " no es segura: " + SecureFs.DescribeTrust(InstallDir);
                     return false;
                 }
+                if (string.IsNullOrEmpty(expectedSha256) || string.IsNullOrEmpty(expectedVersion))
+                {
+                    error = "Falta la huella firmada de la actualización.";
+                    return false;
+                }
                 CleanupOldCopies();
-                CopyIntoPlace(stagedExe);
+                CopyIntoPlace(stagedExe, expectedSha256, expectedVersion);
+                try { File.Delete(stagedExe); } catch { }
                 CreateStartMenuShortcut(InstalledExe);
                 AppLog.Ok("ClamGuard actualizado en " + InstallDir + ".");
                 return true;

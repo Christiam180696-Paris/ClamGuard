@@ -181,6 +181,7 @@ namespace ClamGuard
         // ------------------------------------------------------------------
 
         private System.Windows.Forms.Timer _dailyTimer;
+        private readonly CancellationTokenSource _dailyCts = new CancellationTokenSource();
 
         /// <summary>
         /// Cada 15 minutos se comprueba si toca (cambio de día o reintento tras un
@@ -196,6 +197,11 @@ namespace ClamGuard
                 Task.Run(delegate { RunDailyUpdate(); });
             };
             _dailyTimer.Start();
+            FormClosed += delegate
+            {
+                try { _dailyTimer.Stop(); } catch { }
+                try { _dailyCts.Cancel(); } catch { }
+            };
         }
 
         /// <summary>Se ejecuta fuera del hilo de la interfaz.</summary>
@@ -204,12 +210,22 @@ namespace ClamGuard
             try
             {
                 AppSettings settings = AppSettings.Load();
-                DailyUpdateResult result = DailyUpdate.Run(settings, CancellationToken.None,
+                DailyUpdateResult result = DailyUpdate.Run(settings, _dailyCts.Token,
                     new Action<LogLevel, string>(LogFromAnyThread), delegate { return _busy; });
-                if (result.RestartRequired && !IsDisposed)
+                if (IsDisposed) return;
+                if (result.RestartRequired)
+                {
                     BeginInvoke(new Action(RestartAfterUpdate));
-                else if (!IsDisposed)
-                    BeginInvoke(new Action(RefreshStatusAsync));
+                    return;
+                }
+                BeginInvoke(new Action(RefreshStatusAsync));
+                if (result.Offer != null)
+                {
+                    // Una versión que no se instala sola se ofrece como antes, una vez.
+                    UpdateInfo offer = result.Offer;
+                    LogFromAnyThread(LogLevel.Ok, "Nueva versión disponible: " + offer.Version);
+                    BeginInvoke(new Action(delegate { OfferUpdate(offer); }));
+                }
             }
             catch (Exception ex)
             {
@@ -224,9 +240,11 @@ namespace ClamGuard
         private void RestartAfterUpdate()
         {
             if (IsDisposed) return;
-            if (_busy)
+            // Ya no se comprueba nada más en esta versión: la nueva se encarga.
+            if (_dailyTimer != null) _dailyTimer.Stop();
+            if (_busy || Application.OpenForms.Count > 1)
             {
-                // Hay un análisis en marcha: se reinicia en cuanto termine.
+                // Hay un análisis o una ventana abierta: se reinicia cuando terminen.
                 System.Windows.Forms.Timer retry = new System.Windows.Forms.Timer();
                 retry.Interval = 30000;
                 retry.Tick += delegate { retry.Stop(); retry.Dispose(); RestartAfterUpdate(); };
@@ -2110,11 +2128,26 @@ namespace ClamGuard
         private void ShowUninstall()
         {
             if (_busy) return;
-            bool completed = false;
-            using (UninstallDialog dialog = new UninstallDialog(_settings))
+            if (DailyUpdate.IsRunning)
             {
-                dialog.ShowDialog(this);
-                completed = dialog.Completed;
+                Msg.Show(this, "ClamGuard se está actualizando en segundo plano. Espera a que termine y vuelve a intentarlo.",
+                    "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            bool completed = false;
+            // Durante la desinstalación no se actualiza nada.
+            if (_dailyTimer != null) _dailyTimer.Stop();
+            try
+            {
+                using (UninstallDialog dialog = new UninstallDialog(_settings))
+                {
+                    dialog.ShowDialog(this);
+                    completed = dialog.Completed;
+                }
+            }
+            finally
+            {
+                if (!completed && _dailyTimer != null && !IsDisposed) _dailyTimer.Start();
             }
             if (!completed) return;
 
@@ -2375,6 +2408,17 @@ namespace ClamGuard
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
+            // Cerrar a mitad de la actualización del motor dejaría el residente
+            // detenido: se espera (salvo al apagar Windows).
+            if (DailyUpdate.IsRunning && e.CloseReason != CloseReason.WindowsShutDown &&
+                e.CloseReason != CloseReason.TaskManagerClosing)
+            {
+                e.Cancel = true;
+                _allowClose = false;
+                Msg.Show(this, "ClamGuard se está actualizando en segundo plano. Espera a que termine y vuelve a intentarlo.",
+                    "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             if (_allowClose) return;
 
             // Al apagar, cerrar sesión o desde el Administrador de tareas no se

@@ -9,8 +9,14 @@ using System.Threading;
 namespace ClamGuard
 {
     [DataContract]
-    public sealed class AppSettings
+    public sealed class AppSettings : IExtensibleDataObject
     {
+        /// <summary>
+        /// Campos de una versión más nueva que esta no conoce: se conservan al
+        /// guardar (por ejemplo, el servicio de una versión anterior no los borra).
+        /// </summary>
+        public ExtensionDataObject ExtensionData { get; set; }
+
         [DataMember(Order = 1)] public string ClamAvDirectory;
         [DataMember(Order = 2)] public List<string> MonitorPaths;
         [DataMember(Order = 3)] public List<string> QuickScanPaths;
@@ -284,8 +290,11 @@ namespace ClamGuard
     }
 
     [DataContract]
-    public sealed class AppState
+    public sealed class AppState : IExtensibleDataObject
     {
+        /// <summary>Campos de versiones más nuevas: se conservan al guardar.</summary>
+        public ExtensionDataObject ExtensionData { get; set; }
+
         [DataMember(Order = 1)] public string LastUpdateUtc;
         [DataMember(Order = 2)] public string LastUpdateMessage;
         [DataMember(Order = 3)] public bool LastUpdateOk;
@@ -313,6 +322,11 @@ namespace ClamGuard
         [DataMember(Order = 21)] public int SelfUpdateTriedCount;
         /// <summary>Ya se retiraron las exclusiones amplias de Defender de versiones anteriores.</summary>
         [DataMember(Order = 22)] public bool LegacyDefenderExclusionsRemoved;
+        /// <summary>Versión de ClamAV que se intentó instalar y cuántas veces.</summary>
+        [DataMember(Order = 23)] public string EngineUpdateTriedVersion;
+        [DataMember(Order = 24)] public int EngineUpdateTriedCount;
+        /// <summary>Última versión de ClamGuard que se ofreció al usuario (sin firma o tras fallar).</summary>
+        [DataMember(Order = 25)] public string OfferedVersion;
 
         public static DateTime? ParseUtc(string value)
         {

@@ -57,6 +57,7 @@ namespace ClamGuard
         {
             Dictionary<string, string> sums = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (string.IsNullOrEmpty(text)) return sums;
+            HashSet<string> conflicts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string raw in text.Replace("\r", string.Empty).Split('\n'))
             {
                 string line = raw.Trim();
@@ -69,8 +70,12 @@ namespace ClamGuard
                 if (!hex) continue;
                 string name = line.Substring(space).Trim().TrimStart('*');
                 if (name.Length == 0 || name.IndexOfAny(new char[] { '\\', '/' }) >= 0) continue;
+                // Un nombre repetido con huellas distintas es ambiguo: no vale ninguna.
+                string previous;
+                if (sums.TryGetValue(name, out previous) && previous != hash) conflicts.Add(name);
                 sums[name] = hash;
             }
+            foreach (string name in conflicts) sums.Remove(name);
             return sums;
         }
     }

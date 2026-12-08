@@ -263,19 +263,33 @@ namespace ClamGuard
 
         /// <summary>
         /// Actualiza el motor ClamAV si hay una versión oficial más nueva, sin
-        /// ventanas: descarga y verifica el MSI (SHA-256 publicado por el
-        /// repositorio oficial), detiene el residente mientras se instala y lo
-        /// vuelve a arrancar. Solo si ClamAV ya está instalado.
+        /// ventanas. Solo el ClamAV que instaló ClamGuard (por su código de
+        /// producto MSI): uno instalado aparte por el usuario no se toca. El MSI se
+        /// verifica por SHA-256 sobre un descriptor que se mantiene abierto mientras
+        /// msiexec lo instala, y el residente se detiene mientras dura.
+        /// Devuelve true si el paso queda hecho por hoy y false si hay que reintentar.
         /// </summary>
         public static bool UpgradeIfNewer(AppSettings settings, CancellationToken token,
-            Action<LogLevel, string> log, out bool upgraded, out string message)
+            Action<LogLevel, string> log, Func<bool> canStopResident, out bool upgraded, out string message)
         {
             upgraded = false;
             message = string.Empty;
+            ClamAv.InvalidateVersionCache();
             Version installed = ClamAv.InstalledVersion(settings);
             if (installed == null)
             {
-                message = "ClamAV no está instalado; no hay motor que actualizar.";
+                if (AppPaths.FindClamAvDirectory(settings.ClamAvDirectory) == null)
+                {
+                    message = "ClamAV no está instalado; no hay motor que actualizar.";
+                    return true;
+                }
+                message = "No se pudo leer la versión de ClamAV instalada.";
+                return false;
+            }
+            string ourCode = StateStore.Load().ClamAvProductCode;
+            if (string.IsNullOrEmpty(ourCode))
+            {
+                message = "ClamAV " + installed + " no lo instaló ClamGuard: no se actualiza automáticamente.";
                 return true;
             }
             if (!ResidentService.IsAdministrator())
@@ -284,7 +298,8 @@ namespace ClamGuard
                 return false;
             }
 
-            GitHubAsset asset = FindWindowsAsset(null);
+            // Sin el respaldo: si no se puede consultar GitHub no se sabe cuál es la última.
+            GitHubAsset asset = FindWindowsAsset(null, false);
             Version latest = asset == null ? null : ParseClamVersion(asset.Name);
             if (asset == null || latest == null)
             {
@@ -294,6 +309,20 @@ namespace ClamGuard
             if (latest <= installed)
             {
                 message = "ClamAV " + installed + " está al día.";
+                return true;
+            }
+            if (string.IsNullOrEmpty(asset.DownloadUrl) ||
+                !asset.DownloadUrl.StartsWith(OfficialDownloadPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                message = "El enlace del instalador de ClamAV no es del repositorio oficial.";
+                return false;
+            }
+            string latestText = latest.ToString();
+            AppState tries = StateStore.Load();
+            if (!DailyUpdate.ShouldTrySelfUpdate(latestText, tries.EngineUpdateTriedVersion, tries.EngineUpdateTriedCount))
+            {
+                message = "La actualización a ClamAV " + latestText + " ya falló " + DailyUpdate.MaxSelfUpdateTries +
+                    " veces; se esperará a la próxima versión.";
                 return true;
             }
 
@@ -322,21 +351,6 @@ namespace ClamGuard
                     if (File.Exists(msiPath)) File.Delete(msiPath);
                     File.Move(part, msiPath);
                 }
-                if (!string.Equals(ComputeSha256(msiPath), expectedHash, StringComparison.OrdinalIgnoreCase))
-                {
-                    try { File.Delete(msiPath); } catch { }
-                    message = "La verificación SHA-256 del instalador de ClamAV falló. Se descartó.";
-                    AppLog.Error(message);
-                    return false;
-                }
-                string signatureMessage;
-                if (!Authenticode.CheckOptionalPublisher(msiPath, "Cisco", out signatureMessage))
-                {
-                    try { File.Delete(msiPath); } catch { }
-                    message = "La firma del instalador de ClamAV no es válida: " + signatureMessage;
-                    AppLog.Error(message);
-                    return false;
-                }
             }
             catch (OperationCanceledException)
             {
@@ -349,17 +363,69 @@ namespace ClamGuard
                 return false;
             }
 
-            // Nadie ejecuta freshclam ni clamd mientras el MSI sustituye los archivos.
-            DataLock updateLock = DataLock.Acquire("freshclam", TimeSpan.FromMinutes(2));
-            bool wasRunning = ResidentService.IsRunning();
+            FileStream held = null;
+            DataLock updateLock = null;
+            bool stopped = false;
             try
             {
-                if (wasRunning)
+                // Nadie puede cambiar el MSI entre comprobarlo e instalarlo: se
+                // mantiene abierto sin permitir escrituras y se hashea ese descriptor.
+                held = new FileStream(msiPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                string actual;
+                using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                    actual = QuarantineStore.ToHex(sha.ComputeHash(held));
+                if (!string.Equals(actual, expectedHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    held.Dispose();
+                    held = null;
+                    try { File.Delete(msiPath); } catch { }
+                    message = "La verificación SHA-256 del instalador de ClamAV falló. Se descartó.";
+                    AppLog.Error(message);
+                    return false;
+                }
+                string signatureMessage;
+                if (!Authenticode.CheckOptionalPublisher(msiPath, "Cisco", out signatureMessage))
+                {
+                    message = "La firma del instalador de ClamAV no es válida: " + signatureMessage;
+                    AppLog.Error(message);
+                    return false;
+                }
+
+                // Justo antes de detener el residente se vuelve a mirar si hay un análisis.
+                if (canStopResident != null && !canStopResident())
+                {
+                    message = "Hay un análisis en curso; ClamAV se actualizará más tarde.";
+                    return false;
+                }
+                // Nadie ejecuta freshclam ni clamd mientras el MSI sustituye los archivos.
+                updateLock = DataLock.Acquire("freshclam", TimeSpan.FromMinutes(2));
+                if (updateLock == null)
+                {
+                    message = "Las firmas se están actualizando; ClamAV se actualizará más tarde.";
+                    return false;
+                }
+                if (ResidentService.IsRunning())
                 {
                     string stopError;
                     if (!ResidentService.Stop(out stopError))
-                        Log(log, LogLevel.Warn, "No se pudo detener el residente para actualizar ClamAV: " + stopError);
+                    {
+                        message = "No se pudo detener el residente para actualizar ClamAV: " + stopError;
+                        return false;
+                    }
+                    stopped = true;
                 }
+
+                StateStore.Mutate(delegate(AppState s)
+                {
+                    if (string.Equals(s.EngineUpdateTriedVersion, latestText, StringComparison.OrdinalIgnoreCase))
+                        s.EngineUpdateTriedCount++;
+                    else
+                    {
+                        s.EngineUpdateTriedVersion = latestText;
+                        s.EngineUpdateTriedCount = 1;
+                    }
+                });
+                // msiexec no se cancela: cortarlo a medias dejaría el motor roto.
                 string msiArgs = "/i " + Cmd.Quote(msiPath) + " /qn /norestart /l*v " + Cmd.Quote(AppPaths.MsiLog);
                 ProcessResult msi = Proc.Run("msiexec.exe", msiArgs, AppPaths.DownloadsDir, 20 * 60 * 1000, CancellationToken.None);
                 if (msi.ExitCode != 0 && msi.ExitCode != 3010 && msi.ExitCode != 1641)
@@ -368,41 +434,62 @@ namespace ClamGuard
                     AppLog.Error(message);
                     return false;
                 }
+
+                // La configuración se ajusta a la versión nueva antes de volver a arrancar clamd.
+                ClamAv.InvalidateVersionCache();
+                string dir = AppPaths.FindClamAvDirectory(null);
+                if (dir != null)
+                {
+                    settings.ClamAvDirectory = dir;
+                    settings.Save();
+                    ClamAv.WriteConfigs(settings);
+                }
+                // El código de producto MSI cambia con la versión: se actualiza para que
+                // la desinstalación siga encontrando el ClamAV que instaló ClamGuard.
+                string productCode = Uninstaller.FindClamAvProductCode();
+                if (!string.IsNullOrEmpty(productCode))
+                    StateStore.Mutate(delegate(AppState s) { s.ClamAvProductCode = productCode; });
+
+                Version now = ClamAv.InstalledVersion(settings);
+                if (now == null || now < latest)
+                {
+                    message = "Tras instalar, ClamAV sigue en la versión " + (now == null ? "desconocida" : now.ToString()) + ".";
+                    AppLog.Error(message);
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                message = "No se pudo actualizar ClamAV: " + ex.Message;
+                return false;
             }
             finally
             {
+                if (held != null) held.Dispose();
                 if (updateLock != null) updateLock.Dispose();
-                if (wasRunning)
+                if (stopped)
                 {
                     string startError;
-                    if (!ResidentService.Start(out startError))
+                    if (!ResidentService.StartWithRetry(out startError))
                         Log(log, LogLevel.Warn, "No se pudo volver a arrancar el residente: " + startError);
                 }
             }
 
-            ClamAv.InvalidateVersionCache();
-            string dir = AppPaths.FindClamAvDirectory(null);
-            if (dir != null)
-            {
-                settings.ClamAvDirectory = dir;
-                settings.Save();
-                ClamAv.WriteConfigs(settings);
-            }
-            // El código de producto MSI cambia con la versión: se actualiza para que
-            // la desinstalación siga encontrando el ClamAV que instaló ClamGuard.
-            if (!string.IsNullOrEmpty(StateStore.Load().ClamAvProductCode))
-            {
-                string productCode = Uninstaller.FindClamAvProductCode();
-                if (!string.IsNullOrEmpty(productCode))
-                    StateStore.Mutate(delegate(AppState s) { s.ClamAvProductCode = productCode; });
-            }
+            try { File.Delete(msiPath); } catch { }
             upgraded = true;
             message = "ClamAV actualizado a la versión " + latest + ".";
             AppLog.Ok(message);
             return true;
         }
 
+        private const string OfficialDownloadPrefix = "https://github.com/Cisco-Talos/clamav/releases/download/";
+
         private static GitHubAsset FindWindowsAsset(Action<LogLevel, string> log)
+        {
+            return FindWindowsAsset(log, true);
+        }
+
+        private static GitHubAsset FindWindowsAsset(Action<LogLevel, string> log, bool allowFallback)
         {
             bool arm64 = IsArm64();
             string suffix = arm64 ? ".win.arm64.msi" : ".win.x64.msi";
@@ -432,6 +519,8 @@ namespace ClamGuard
             {
                 Log(log, LogLevel.Warn, "No se pudo consultar GitHub: " + ex.Message);
             }
+
+            if (!allowFallback) return null;
 
             if (arm64)
             {

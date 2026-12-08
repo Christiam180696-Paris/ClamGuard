@@ -168,6 +168,11 @@ namespace ClamGuard
 
         public static bool Start(out string error)
         {
+            if (Suppressed)
+            {
+                error = "Se está desinstalando ClamGuard.";
+                return false;
+            }
             bool retryable;
             return StartCore(out error, out retryable);
         }
@@ -301,6 +306,13 @@ namespace ClamGuard
             return Start(out error);
         }
 
+        /// <summary>Reinicio tras sustituir ClamGuard.exe: el arranque se reintenta si falla con 1053.</summary>
+        public static bool RestartWithRetry(out string error)
+        {
+            if (!Stop(out error)) return false;
+            return StartWithRetry(out error);
+        }
+
         private static int RunSc(string arguments, out string error)
         {
             string output;
@@ -370,7 +382,7 @@ namespace ClamGuard
         /// antes de dejarlo arrancar y Windows puede rendirse a los 30 s (error
         /// 1053, eventos 7009/7000). Solo en ese caso se reintenta una vez.
         /// </summary>
-        private static bool StartWithRetry(out string error)
+        public static bool StartWithRetry(out string error)
         {
             bool retryable;
             if (StartCore(out error, out retryable)) return true;

@@ -111,7 +111,7 @@ namespace ClamGuard
                 {
                     // La versión anterior se está cerrando tras actualizarse: se espera
                     // a que suelte el candado en lugar de salir sin hacer nada.
-                    try { created = mutex.WaitOne(TimeSpan.FromSeconds(20)); }
+                    try { created = mutex.WaitOne(TimeSpan.FromMinutes(2)); }
                     catch (AbandonedMutexException) { created = true; }
                 }
                 if (!created)
