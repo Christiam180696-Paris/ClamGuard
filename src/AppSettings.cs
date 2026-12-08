@@ -108,6 +108,9 @@ namespace ClamGuard
 
         public void Normalize()
         {
+            // ClamGuard convive con Windows Defender y ya no lo pausa nunca. El
+            // campo se conserva para leer configuraciones antiguas.
+            PauseDefender = false;
             string found = AppPaths.FindClamAvDirectory(ClamAvDirectory);
             if (found != null) ClamAvDirectory = found;
             else if (ClamAvDirectory == null) ClamAvDirectory = string.Empty;

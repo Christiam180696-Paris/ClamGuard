@@ -486,15 +486,13 @@ namespace ClamGuard
             }
             if (IsDisposed || status == null) return;
 
-            bool conflict = status.Present && status.RealTimeEnabled && ResidentService.IsRunning();
-            AppendLog(conflict ? LogLevel.Warn : LogLevel.Info,
+            // Lo normal y recomendado es que Defender y ClamGuard protejan a la vez.
+            // Solo se avisa si Defender está instalado con el tiempo real apagado.
+            bool realTimeOff = status.Present && !status.RealTimeEnabled;
+            AppendLog(realTimeOff ? LogLevel.Warn : LogLevel.Info,
                 "Windows Defender: " + Defender.Describe(status) + ".");
-            if (conflict)
-            {
-                AppendLog(LogLevel.Warn,
-                    "Windows Defender sigue protegiendo en tiempo real mientras el residente está activo. " +
-                    "ClamGuard mantiene exclusiones para sus carpetas; revisa la configuración si hay análisis duplicados.");
-            }
+            if (status.Present && status.RealTimeEnabled && ResidentService.IsRunning())
+                AppendLog(LogLevel.Info, "Windows Defender y ClamGuard protegen a la vez (configuración recomendada).");
         }
 
         private void BuildUi()
@@ -1818,10 +1816,7 @@ namespace ClamGuard
                 if (ok)
                 {
                     AppendLog(LogLevel.Ok, "Protección residente activada.");
-                    ShowTrayBalloon("ClamGuard",
-                        _settings.PauseDefender
-                            ? "Windows Defender se ha desactivado temporalmente. Ahora se encarga ClamGuard de la protección del equipo."
-                            : "El sistema ahora está protegido por ClamGuard.");
+                    ShowTrayBalloon("ClamGuard", "El sistema ahora está protegido por ClamGuard.");
                 }
                 else
                 {
@@ -1882,10 +1877,7 @@ namespace ClamGuard
             if (started)
             {
                 AppendLog(LogLevel.Ok, "Protección residente activa.");
-                ShowTrayBalloon("ClamGuard",
-                    _settings.PauseDefender
-                        ? "El sistema ahora está protegido por ClamGuard. Windows Defender se ha pausado temporalmente."
-                        : "El sistema ahora está protegido por ClamGuard.");
+                ShowTrayBalloon("ClamGuard", "El sistema ahora está protegido por ClamGuard.");
             }
             else
             {

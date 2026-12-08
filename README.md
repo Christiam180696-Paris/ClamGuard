@@ -70,9 +70,12 @@ restaurarla si se trata de un falso positivo.
 
 ## Convivencia con Windows Defender
 
-Dos antivirus analizando a la vez los mismos archivos consumen CPU y disco y
-pueden interferir entre sí. Para evitarlo, cuando arranca el servicio residente
-ClamGuard:
+ClamGuard está pensado para **funcionar junto a Windows Defender**, no para
+sustituirlo: los dos protegen a la vez y ClamGuard **nunca pausa ni desactiva
+Defender**. Defender bloquea los archivos antes de que se ejecuten; ClamGuard
+añade una segunda opinión con las firmas de ClamAV.
+
+Para que no se estorben, cuando arranca el servicio residente ClamGuard:
 
 1. Añade **exclusiones** en Windows Defender para sus propias carpetas de datos,
    cuarentena, firmas y para la carpeta de instalación de ClamAV. Así Defender no
@@ -80,29 +83,13 @@ ClamGuard:
    `ClamGuard.exe` solo se excluye si está dentro de *Archivos de programa*: si
    lo ejecutas desde Descargas o el Escritorio, esa carpeta **no** se excluye
    (y se retira la exclusión que añadían versiones anteriores).
-2. Si la opción **«Pausar Windows Defender mientras el residente esté activo»**
-   está marcada, pausa la **protección en tiempo real** de Windows Defender y
-   guarda una marca en `defender-state.json`. **Desde la versión actual está
-   desactivada por defecto** (también se desactiva una vez al actualizar):
-   Defender bloquea los archivos antes de que se ejecuten y ClamGuard no, así
-   que pausarlo reduce la protección.
-3. Al **detener o desinstalar** el residente, o al salir de ClamGuard desde la
-   bandeja, reactiva Windows Defender automáticamente. Si la aplicación se cerró
-   de forma inesperada, la interfaz detecta la marca pendiente al arrancar y
-   restaura Defender.
-4. Cada pocos minutos comprueba que Defender no haya vuelto a activarse por su
-   cuenta y, si es necesario, vuelve a pausarlo mientras el residente siga activo.
+2. Si una **versión anterior** de ClamGuard dejó Defender en pausa (la opción
+   «Pausar Windows Defender» ya no existe), lo **reactiva** y borra la marca
+   `defender-state.json`. La interfaz hace lo mismo al arrancar si el servicio
+   no está en marcha.
 
-La pausa puede fallar si Windows Defender tiene la **protección contra
-alteraciones (Tamper Protection)** activada o si una directiva de empresa lo
-impide. En ese caso ClamGuard no fuerza el cambio: mantiene las exclusiones,
-registra un aviso y sigue funcionando. Puedes desactivar la pausa automática en
-**Configuración → General** si prefieres que Defender siga activo.
-
-ClamGuard no se registra como antivirus en el Centro de seguridad de Windows, por
-lo que Windows puede mostrar avisos de que Defender está desactivado mientras el
-residente está en marcha. Es normal: al detener el residente, Defender vuelve a
-su estado habitual.
+ClamGuard no se registra como antivirus en el Centro de seguridad de Windows, así
+que Windows nunca apaga Defender por tenerlo instalado.
 
 ## Datos y configuración
 
@@ -113,7 +100,7 @@ SYSTEM y Administradores tienen acceso a esta carpeta.
 | --- | --- |
 | `settings.json` | Configuración de la interfaz y del residente. |
 | `state.json` | Último análisis, última actualización, última amenaza y estado del motor. |
-| `defender-state.json` | Marca temporal de pausa de Windows Defender (se elimina al restaurarlo). |
+| `defender-state.json` | Marca de pausa de Windows Defender de versiones anteriores (se elimina al reactivarlo). |
 | `allowlist.txt` | Archivos marcados como seguros (SHA-256). |
 | `firewall-state.txt` | Reglas activas guardadas al usar «Bloquear todo». |
 | `logs\clamguard.log` | Registro de la interfaz. |
@@ -404,7 +391,7 @@ En la ventana de desinstalación puedes elegir qué eliminar:
   proceso auxiliar que elimina lo que esté en uso después de cerrar la
   aplicación.
 
-También se restaura Windows Defender si estaba en pausa y se retiran las
+También se reactiva Windows Defender si una versión anterior lo dejó en pausa y se retiran las
 exclusiones que ClamGuard añadió.
 
 **Advertencias:**
@@ -481,11 +468,6 @@ detiene.
 - Si falla la instalación, revisa `logs\msi-install.log`.
 - Si el residente no arranca, comprueba que el servicio `ClamGuardResident`
   existe y que el puerto configurado no esté ocupado.
-- Si Windows Defender no se pausa, revisa `resident.log`: probablemente la
-  protección contra alteraciones esté activa. ClamGuard seguirá funcionando con
-  exclusiones y reactivará Defender al detener el residente.
-- Si usas Windows Defender junto al residente con la pausa desactivada, pueden
-  aparecer análisis duplicados y un mayor consumo de CPU.
 - Si Windows Defender bloquea un archivo de prueba (por ejemplo, EICAR), no es un
   fallo de ClamGuard: Defender intercepta el archivo antes de que ClamAV lo vea.
 - Para probar sin UAC, usa una compilación `-Test` y define

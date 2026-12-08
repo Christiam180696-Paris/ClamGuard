@@ -16,7 +16,6 @@ namespace ClamGuard
         private Label _lblEngineInfo;
         private CheckBox _chkOnAccess;
         private CheckBox _chkRemovable;
-        private CheckBox _chkPauseDefender;
         private ComboBox _cboAction;
         private NumericUpDown _numInterval;
         private NumericUpDown _numPort;
@@ -237,15 +236,6 @@ namespace ClamGuard
             _chkRemovable.Location = new Point(0, 194);
             page.Controls.Add(_chkRemovable);
 
-            _chkPauseDefender = new CheckBox();
-            _chkPauseDefender.Text = "Pausar Windows Defender mientras el residente esté activo (se reactiva al detenerlo).";
-            _chkPauseDefender.Checked = _settings.PauseDefender;
-            _chkPauseDefender.Font = Theme.Ui(9f, FontStyle.Regular);
-            _chkPauseDefender.ForeColor = Theme.TextPrimary;
-            _chkPauseDefender.BackColor = Theme.Surface;
-            _chkPauseDefender.AutoSize = true;
-            _chkPauseDefender.Location = new Point(0, 220);
-            page.Controls.Add(_chkPauseDefender);
 
             Label maxFileLabel = new Label();
             maxFileLabel.Text = "No analizar archivos mayores de:";
@@ -340,8 +330,7 @@ namespace ClamGuard
 
             Label note = new Label();
             note.Text = "El servicio residente aplica estos cambios automáticamente en unos segundos.\n" +
-                "Si Windows Defender tiene la protección contra alteraciones activa, quizá no se pueda pausar; " +
-                "en ese caso ClamGuard solo añade exclusiones para sus carpetas.";
+                "ClamGuard y Windows Defender protegen a la vez: ClamGuard nunca desactiva Defender.";
             note.Font = Theme.Ui(8.5f, FontStyle.Regular);
             note.ForeColor = Theme.TextMuted;
             note.BackColor = Theme.Surface;
@@ -1028,7 +1017,6 @@ namespace ClamGuard
             _settings.QuickScanPaths = CollectList(_lstQuick);
             _settings.OnAccessEnabled = _chkOnAccess.Checked;
             _settings.ScanRemovableDrives = _chkRemovable.Checked;
-            _settings.PauseDefender = _chkPauseDefender.Checked;
             _settings.MaxScanFileSizeMB = (int)_numMaxFile.Value;
             _settings.QuarantineAction = _cboAction.SelectedIndex == 1 ? "delete" : "quarantine";
             _settings.UpdateIntervalHours = (int)_numInterval.Value;

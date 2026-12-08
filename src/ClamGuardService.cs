@@ -103,11 +103,10 @@ namespace ClamGuard
         {
             CancellationToken token = _stop.Token;
             bool started = false;
-            int defenderTicks = 0;
             int quarantineTicks = 0;
 
-            // Convivencia con Windows Defender: exclusiones y, si se eligió,
-            // pausa de la protección en tiempo real mientras el residente esté activo.
+            // Convivencia con Windows Defender: exclusiones y reactivarlo si una
+            // versión anterior lo dejó en pausa (también tras un cierre inesperado).
             try
             {
                 Defender.Prepare(CurrentSettings, null);
@@ -151,21 +150,6 @@ namespace ClamGuard
                     }
 
                     ReloadSettingsIfChanged();
-
-                    // Cada ~10 minutos se comprueba que Defender siga en pausa.
-                    defenderTicks++;
-                    if (defenderTicks >= 30)
-                    {
-                        defenderTicks = 0;
-                        try
-                        {
-                            Defender.Enforce(CurrentSettings, null);
-                        }
-                        catch (Exception ex)
-                        {
-                            AppLog.Warn("Comprobación de Windows Defender: " + ex.Message);
-                        }
-                    }
 
                     AppSettings settings = CurrentSettings;
                     if (settings.OnAccessEnabled)
@@ -262,7 +246,6 @@ namespace ClamGuard
                 AppSettings fresh = AppSettings.Load();
                 AppSettings previous = _settings;
                 bool portChanged = previous == null || fresh.ClamdPort != previous.ClamdPort;
-                bool defenderChanged = previous == null || fresh.PauseDefender != previous.PauseDefender;
                 lock (_settingsSync) { _settings = fresh; }
                 _settingsWriteUtc = write;
                 string confBefore = ReadTextOrEmpty(AppPaths.ClamdConf);
@@ -274,11 +257,6 @@ namespace ClamGuard
                     if (portChanged) AppLog.Info("El puerto de clamd cambió; se reinicia el motor.");
                     else AppLog.Info("La configuración del motor cambió; se reinicia clamd.");
                     _clamd.Restart();
-                }
-                if (defenderChanged && _stop != null && !_stop.IsCancellationRequested)
-                {
-                    AppLog.Info("La configuración de Windows Defender cambió; se aplica.");
-                    Defender.Prepare(fresh, null);
                 }
                 AppLog.Info("Configuración recargada.");
             }

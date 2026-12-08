@@ -77,7 +77,6 @@ namespace ClamGuard
             bool fwOn = Firewall.AllProfilesEnabled(out fwDetail);
             Line(sb, fwOn, "Cortafuegos de Windows activo en todos los perfiles" + (fwOn ? string.Empty : " (" + fwDetail.Trim() + ")"), ref problems);
 
-            Line(sb, !settings.PauseDefender, "La pausa automática de Defender está desactivada", ref problems);
             sb.AppendLine(new string('-', 70));
             sb.AppendLine(problems == 0 ? "Todo correcto." : problems + " aspecto(s) que revisar.");
             return sb.ToString();

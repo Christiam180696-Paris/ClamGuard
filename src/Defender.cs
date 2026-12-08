@@ -35,15 +35,11 @@ namespace ClamGuard
     }
 
     /// <summary>
-    /// Convivencia con Windows Defender. ClamGuard añade exclusiones para sus
-    /// propias carpetas y, si el usuario lo permite, pausa la protección en
-    /// tiempo real mientras el servicio residente está activo. Al detener el
-    /// residente se restaura el estado anterior.
-    ///
-    /// Todo se hace con cmdlets de PowerShell (Get-MpComputerStatus,
-    /// Set-MpPreference y Add-MpPreference). Si la protección contra
-    /// alteraciones (Tamper Protection) impide el cambio, se informa y se
-    /// mantienen las exclusiones, sin bloquear el residente.
+    /// Convivencia con Windows Defender: los dos protegen a la vez. ClamGuard
+    /// nunca pausa ni desactiva Defender; solo le añade exclusiones para sus
+    /// propias carpetas y, si una versión anterior lo dejó en pausa, lo reactiva.
+    /// Windows nunca apaga Defender por ClamGuard porque este no se registra
+    /// como antivirus en el Centro de seguridad.
     /// </summary>
     public static class Defender
     {
@@ -222,69 +218,25 @@ namespace ClamGuard
         }
 
         /// <summary>
-        /// Prepara la convivencia antes de arrancar el residente: añade
-        /// exclusiones y, si la configuración lo permite, pausa la protección
-        /// en tiempo real de Defender. Nunca lanza excepciones.
+        /// Prepara la convivencia antes de arrancar el residente: ClamGuard y
+        /// Windows Defender protegen a la vez. Se añaden exclusiones y, si una
+        /// versión anterior dejó Defender en pausa, se reactiva. ClamGuard nunca
+        /// pausa Defender. Nunca lanza excepciones.
         /// </summary>
         public static bool Prepare(AppSettings settings, Action<LogLevel, string> log)
         {
             lock (Sync)
             {
-                bool pause = settings == null || settings.PauseDefender;
                 AddExclusions(settings, log);
-
                 DefenderMarker existing = LoadMarker();
-                DefenderStatus status = Query();
-                if (!status.Available || !status.Present)
+                if (existing != null)
                 {
-                    Emit(log, LogLevel.Info, "Windows Defender: " + Describe(status) + ". No es necesario pausarlo.");
-                    // No se toca una marca previa: si Defender no se puede
-                    // consultar, se intentará restaurar más adelante.
-                    return true;
-                }
-
-                if (!pause)
-                {
-                    Emit(log, LogLevel.Info, "Windows Defender: " + Describe(status) +
-                        ". La pausa automática está desactivada en la configuración.");
-                    if (existing != null && existing.PausedByUs) Restore(log);
+                    if (existing.PausedByUs) Restore(log);
                     else DeleteMarker();
-                    return true;
                 }
-
-                if (!status.RealTimeEnabled)
-                {
-                    if (existing != null && existing.PausedByUs && existing.RealTimeWasEnabled)
-                    {
-                        Emit(log, LogLevel.Info,
-                            "Windows Defender continúa en pausa por ClamGuard; se reactivará al detener el residente.");
-                    }
-                    else
-                    {
-                        DeleteMarker();
-                        Emit(log, LogLevel.Info, "Windows Defender ya tiene la protección en tiempo real desactivada.");
-                    }
-                    return true;
-                }
-
-                bool set = SetRealTime(true);
-                if (set && WaitForRealTime(false, 4))
-                {
-                    SaveMarker(true, true, "Pausado por ClamGuard.");
-                    Emit(log, LogLevel.Ok,
-                        "Windows Defender en pausa mientras la protección residente esté activa. " +
-                        "Se reactivará al detener el residente.");
-                    return true;
-                }
-
-                DeleteMarker();
-                string hint = status.TamperProtected
-                    ? " La protección contra alteraciones de Windows Defender puede impedirlo."
-                    : string.Empty;
-                Emit(log, LogLevel.Warn,
-                    "No se pudo pausar Windows Defender." + hint +
-                    " ClamGuard funcionará con exclusiones para sus carpetas; puede haber análisis duplicados.");
-                return false;
+                DefenderStatus status = Query();
+                Emit(log, LogLevel.Info, "Windows Defender: " + Describe(status) + ".");
+                return true;
             }
         }
 
@@ -306,7 +258,7 @@ namespace ClamGuard
                     return true;
                 }
 
-                bool set = SetRealTime(false);
+                bool set = EnableRealTime();
                 if (set && WaitForRealTime(true, 4))
                 {
                     DeleteMarker();
@@ -343,35 +295,6 @@ namespace ClamGuard
         {
             try { return File.Exists(AppPaths.DefenderStateFile); }
             catch { return false; }
-        }
-
-        /// <summary>
-        /// Comprueba periódicamente que Defender sigue en pausa mientras el
-        /// residente está activo. Windows puede reactivar su protección en
-        /// tiempo real al no reconocer a ClamGuard como antivirus registrado.
-        /// </summary>
-        public static void Enforce(AppSettings settings, Action<LogLevel, string> log)
-        {
-            lock (Sync)
-            {
-                DefenderMarker marker = LoadMarker();
-                if (marker == null || !marker.PausedByUs || !marker.RealTimeWasEnabled) return;
-
-                DefenderStatus status = Query();
-                if (!status.Present || !status.RealTimeEnabled) return;
-
-                if (SetRealTime(true) && WaitForRealTime(false, 3))
-                {
-                    Emit(log, LogLevel.Warn,
-                        "Windows Defender reactivó su protección en tiempo real; ClamGuard la pausa de nuevo.");
-                }
-                else
-                {
-                    Emit(log, LogLevel.Warn,
-                        "Windows Defender volvió a activar la protección en tiempo real y no se pudo pausar. " +
-                        "Puede haber análisis duplicados.");
-                }
-            }
         }
 
         // ------------------------------------------------------------------
@@ -527,12 +450,16 @@ namespace ClamGuard
             }
         }
 
-        private static bool SetRealTime(bool disable)
+        /// <summary>
+        /// Solo reactiva la protección en tiempo real (para deshacer la pausa
+        /// de versiones anteriores). ClamGuard ya no la desactiva nunca.
+        /// </summary>
+        private static bool EnableRealTime()
         {
             string script =
                 "$ErrorActionPreference = 'Stop'\r\n" +
                 "try {\r\n" +
-                "  Set-MpPreference -DisableRealtimeMonitoring $" + (disable ? "true" : "false") + " -ErrorAction Stop\r\n" +
+                "  Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction Stop\r\n" +
                 "  'SET=OK'\r\n" +
                 "} catch {\r\n" +
                 "  'SET=ERR ' + ($_.Exception.Message -replace \"`r|`n\", ' ')\r\n" +
@@ -612,23 +539,6 @@ namespace ClamGuard
         // ------------------------------------------------------------------
         // Marca persistente
         // ------------------------------------------------------------------
-
-        private static void SaveMarker(bool pausedByUs, bool wasEnabled, string detail)
-        {
-            try
-            {
-                DefenderMarker marker = new DefenderMarker();
-                marker.PausedByUs = pausedByUs;
-                marker.RealTimeWasEnabled = wasEnabled;
-                marker.SinceUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
-                marker.Detail = detail;
-                JsonStore.Save(AppPaths.DefenderStateFile, marker);
-            }
-            catch (Exception ex)
-            {
-                AppLog.Warn("No se pudo guardar el estado de Windows Defender: " + ex.Message);
-            }
-        }
 
         private static DefenderMarker LoadMarker()
         {
