@@ -229,6 +229,31 @@ Check 'Sin ClamGuard instalado no se excluye el programa de prueba' (@($plan.Pro
 $removal = [ClamGuard.Defender]::BuildExclusionPlan((New-Object ClamGuard.AppSettings), $true)
 Check 'Al desinstalar se retira la exclusion del programa instalado' (@($removal.Processes | Where-Object { $_ -like '*\ClamGuard\ClamGuard.exe' }).Count -eq 1)
 
+Section 'Archivos de Windows Defender'
+$mpcmd = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+$defData = Join-Path $env:ProgramData 'Microsoft\Windows Defender'
+Check 'Las definiciones de Defender son de Defender' ([ClamGuard.DefenderPaths]::IsDefenderPath((Join-Path $defData 'Definition Updates\x\mpavbase.vdm')))
+Check 'La cuarentena de Defender es de Defender' ([ClamGuard.DefenderPaths]::IsDefenderPath((Join-Path $defData 'Quarantine\a')))
+Check 'Program Files\Windows Defender es de Defender' ([ClamGuard.DefenderPaths]::IsDefenderPath((Join-Path $env:ProgramFiles 'Windows Defender\MsMpEng.exe')))
+Check 'Un nombre parecido no es de Defender' (-not [ClamGuard.DefenderPaths]::IsDefenderPath((Join-Path $env:ProgramData 'Microsoft\Windows Defenderx\a')))
+Check 'Una carpeta del usuario no es de Defender' (-not [ClamGuard.DefenderPaths]::IsDefenderPath((Join-Path $work 'Windows Defender\a')))
+Check 'Ruta vacia no es de Defender' (-not [ClamGuard.DefenderPaths]::IsDefenderPath($null))
+if (Test-Path $mpcmd) {
+    $q = [ClamGuard.QuarantineStore]::QuarantineFile($mpcmd, 'Win.Test.X')
+    Check 'No se pone en cuarentena un archivo de Defender' ((-not $q.Success) -and ($q.Error -match 'Defender') -and (Test-Path $mpcmd)) $q.Error
+    $sch = $false; $derr = ''
+    $d = [ClamGuard.QuarantineStore]::DeleteFilePermanently($mpcmd, 'Win.Test.X', [ref]$sch, [ref]$derr)
+    Check 'No se borra un archivo de Defender' ((-not $d) -and ($derr -match 'Defender') -and (Test-Path $mpcmd)) $derr
+}
+Check 'Error 225 (virus detectado) cuenta como bloqueo de antivirus' ([ClamGuard.ClamAv]::IsBlockedByAntivirus((New-Object IO.IOException('x', -2147024671))))
+Check 'Error 226 (virus eliminado) cuenta como bloqueo de antivirus' ([ClamGuard.ClamAv]::IsBlockedByAntivirus((New-Object IO.IOException('x', -2147024670))))
+Check 'Un archivo en uso no es bloqueo de antivirus' (-not [ClamGuard.ClamAv]::IsBlockedByAntivirus((New-Object IO.IOException('x', -2147024864))))
+Check 'Acceso denegado no es bloqueo de antivirus' (-not [ClamGuard.ClamAv]::IsBlockedByAntivirus((New-Object UnauthorizedAccessException('x'))))
+$applyLog = New-Object System.Collections.Generic.List[string]
+$logger = [Action[ClamGuard.LogLevel, string]]{ param($l, $m) $applyLog.Add("$l|$m") }
+[ClamGuard.ThreatActions]::Apply((New-Object ClamGuard.AppSettings), (Join-Path $work 'no-existe.exe'), 'Win.Test.X', $logger)
+Check 'Si otro antivirus ya borro el archivo no es un error' ((@($applyLog | Where-Object { $_ -like 'Error|*' }).Count -eq 0) -and (@($applyLog | Where-Object { $_ -like '*Windows Defender*' }).Count -eq 1)) ($applyLog -join ' / ')
+
 # --- Analisis programado --------------------------------------------------------
 Section 'Analisis programado'
 $s = New-Object ClamGuard.AppSettings
@@ -700,8 +725,13 @@ Check 'System32 es de confianza' ($CF::IsTrustedImage((Join-Path $env:WINDIR 'Sy
 Check 'Program Files es de confianza' ($CF::IsTrustedImage((Join-Path $env:ProgramFiles 'X\y.exe'), $null))
 $unsigned = Join-Path $work 'malo.exe'; [IO.File]::WriteAllBytes($unsigned, [byte[]](77,90,0,0))
 Check 'Un exe sin firma en carpeta de usuario no es de confianza' (-not $CF::IsTrustedImage($unsigned, $null))
-$signedCopy = Join-Path $work 'firmado.exe'; Copy-Item (Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe') $signedCopy
-Check 'Un exe con firma valida fuera de Windows es de confianza' ($CF::IsTrustedImage($signedCopy, $null))
+$mpcmd = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+if (Test-Path $mpcmd) {
+    $signedCopy = Join-Path $work 'firmado.exe'; Copy-Item $mpcmd $signedCopy
+    Check 'Un exe con firma valida fuera de Windows es de confianza' ($CF::IsTrustedImage($signedCopy, $null))
+}
+Check 'Defender ejecutandose desde ProgramData\...\Platform es de confianza' ($CF::IsTrustedImage((Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform\4.18.99999.9-0\MsMpEng.exe'), $null))
+Check 'Un MsMpEng.exe en carpeta de usuario no es de Defender' (-not [ClamGuard.DefenderPaths]::IsDefenderImage((Join-Path $work 'MsMpEng.exe')))
 Check 'Ruta vacia cuenta como de confianza' ($CF::IsTrustedImage($null, $null))
 $sdt = [System.Collections.Generic.Dictionary`2].MakeGenericType([int], [ClamGuard.IoSample])
 $tb = [Activator]::CreateInstance($sdt); $ta = [Activator]::CreateInstance($sdt)

@@ -791,6 +791,9 @@ namespace ClamGuard
                 if (AppPaths.IsUnder(image, Deployment.InstallDir)) return true;
                 if (AppPaths.IsUnder(image, AppPaths.AppDir)) return true;
                 if (!string.IsNullOrEmpty(clamAvDir) && AppPaths.IsUnder(image, clamAvDir)) return true;
+                // Defender escribe mucho al actualizar definiciones o analizar: si
+                // contara, taparía al proceso que de verdad está cifrando archivos.
+                if (DefenderPaths.IsDefenderImage(image)) return true;
             }
             catch
             {

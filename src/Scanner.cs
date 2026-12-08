@@ -460,6 +460,7 @@ namespace ClamGuard
         {
             if (string.IsNullOrEmpty(path)) return true;
             if (AppPaths.IsUnder(path, AppPaths.DataDir)) return true;
+            if (DefenderPaths.IsDefenderPath(path)) return true;
             if (path.IndexOf(@"\System Volume Information", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             if (path.IndexOf(@"\$Recycle.Bin", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             return false;

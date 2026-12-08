@@ -94,6 +94,13 @@ Para que no se estorben, cuando arranca el servicio residente ClamGuard:
    `defender-state.json`. La interfaz hace lo mismo al arrancar si el servicio
    no está en marcha.
 
+Además, ClamGuard **no toca nunca los archivos de Defender**: no analiza, no pone
+en cuarentena ni borra nada de sus carpetas (definiciones, cuarentena, historial).
+Si Defender bloquea o elimina un archivo antes que ClamGuard, se registra como
+«gestionado por Windows Defender» en el historial en lugar de como error. El
+anti-ransomware tampoco corta nunca a Defender ni cuenta su escritura en disco al
+buscar al culpable.
+
 ClamGuard no se registra como antivirus en el Centro de seguridad de Windows, así
 que Windows nunca apaga Defender por tenerlo instalado.
 

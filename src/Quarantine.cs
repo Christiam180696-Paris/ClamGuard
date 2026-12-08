@@ -126,6 +126,11 @@ namespace ClamGuard
                 result.Error = "No se puede poner en cuarentena un archivo interno de ClamGuard.";
                 return result;
             }
+            if (DefenderPaths.IsDefenderPath(filePath))
+            {
+                result.Error = "No se actúa sobre archivos de Windows Defender.";
+                return result;
+            }
 
             string payloadTemp = null;
             string payload = null;
@@ -420,6 +425,11 @@ namespace ClamGuard
                 if (AppPaths.IsUnder(path, AppPaths.DataDir))
                 {
                     error = "No se elimina un archivo interno de ClamGuard.";
+                    return false;
+                }
+                if (DefenderPaths.IsDefenderPath(path))
+                {
+                    error = "No se actúa sobre archivos de Windows Defender.";
                     return false;
                 }
                 bool canDelete;

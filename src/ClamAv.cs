@@ -53,6 +53,8 @@ namespace ClamGuard
         public string Signature = string.Empty;
         public string Raw = string.Empty;
         public string Error = string.Empty;
+        /// <summary>Otro antivirus (Windows Defender) impidió abrir el archivo.</summary>
+        public bool BlockedByAntivirus;
 
         public static ClamdScanResult CleanResult()
         {
@@ -442,8 +444,21 @@ namespace ClamGuard
             }
             catch (Exception ex)
             {
-                return ClamdScanResult.ErrorResult(ex.Message);
+                ClamdScanResult error = ClamdScanResult.ErrorResult(ex.Message);
+                error.BlockedByAntivirus = IsBlockedByAntivirus(ex);
+                return error;
             }
+        }
+
+        /// <summary>
+        /// Errores 225 (ERROR_VIRUS_INFECTED) y 226 (ERROR_VIRUS_DELETED): Windows
+        /// Defender bloqueó o eliminó el archivo al intentar abrirlo.
+        /// </summary>
+        public static bool IsBlockedByAntivirus(Exception ex)
+        {
+            if (!(ex is IOException)) return false;
+            int code = System.Runtime.InteropServices.Marshal.GetHRForException(ex) & 0xFFFF;
+            return code == 225 || code == 226;
         }
 
         public static ClamdScanResult ScanBytes(byte[] data, int port, int timeoutMs)

@@ -646,3 +646,81 @@ namespace ClamGuard
         }
     }
 }
+
+namespace ClamGuard
+{
+    /// <summary>
+    /// Carpetas y programas de Windows Defender. ClamGuard no analiza ni toca
+    /// sus archivos (definiciones, cuarentena, historial): un falso positivo
+    /// sobre ellos llevaría a mover o borrar archivos de otro antivirus.
+    /// </summary>
+    public static class DefenderPaths
+    {
+        public static List<string> Roots()
+        {
+            List<string> roots = new List<string>();
+            string data = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            string pf64 = Environment.GetEnvironmentVariable("ProgramW6432");
+            if (!string.IsNullOrEmpty(data))
+            {
+                roots.Add(Path.Combine(data, @"Microsoft\Windows Defender"));
+                roots.Add(Path.Combine(data, @"Microsoft\Windows Defender Advanced Threat Protection"));
+                roots.Add(Path.Combine(data, @"Microsoft\Windows Security Health"));
+            }
+            foreach (string p in new string[] { pf, pf64, pf86 })
+            {
+                if (string.IsNullOrEmpty(p)) continue;
+                roots.Add(Path.Combine(p, "Windows Defender"));
+                roots.Add(Path.Combine(p, "Windows Defender Advanced Threat Protection"));
+            }
+            return roots;
+        }
+
+        public static bool IsDefenderPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                foreach (string root in Roots())
+                    if (AppPaths.IsUnder(path, root)) return true;
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Ejecutables de Defender. Además de Archivos de programa, Defender suele
+        /// ejecutarse desde %ProgramData%\Microsoft\Windows Defender\Platform\&lt;versión&gt;,
+        /// una carpeta que solo pueden modificar el sistema y Defender.
+        /// </summary>
+        public static bool IsDefenderImage(string image)
+        {
+            if (string.IsNullOrEmpty(image)) return false;
+            try
+            {
+                string data = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+                if (!string.IsNullOrEmpty(data) &&
+                    AppPaths.IsUnder(image, Path.Combine(data, @"Microsoft\Windows Defender\Platform")))
+                    return true;
+                foreach (string p in new string[]
+                {
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    Environment.GetEnvironmentVariable("ProgramW6432")
+                })
+                {
+                    if (string.IsNullOrEmpty(p)) continue;
+                    if (AppPaths.IsUnder(image, Path.Combine(p, "Windows Defender"))) return true;
+                    if (AppPaths.IsUnder(image, Path.Combine(p, "Windows Defender Advanced Threat Protection"))) return true;
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+    }
+}

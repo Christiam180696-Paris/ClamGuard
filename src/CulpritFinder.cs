@@ -492,6 +492,8 @@ namespace ClamGuard
                     return true;
                 if (AppPaths.IsUnder(imagePath, Deployment.InstallDir)) return true;
                 if (!string.IsNullOrEmpty(clamAvDir) && AppPaths.IsUnder(imagePath, clamAvDir)) return true;
+                // Windows Defender, también desde ProgramData\...\Platform: nunca se corta.
+                if (DefenderPaths.IsDefenderImage(imagePath)) return true;
                 if (IsQuietTrusted(imagePath)) return true;
                 if (Authenticode.Verify(imagePath) == 0) return true;
                 string sha;

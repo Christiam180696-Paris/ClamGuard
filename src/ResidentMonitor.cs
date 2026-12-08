@@ -265,6 +265,7 @@ namespace ClamGuard
         private static bool IsIgnoredPath(string path)
         {
             if (AppPaths.IsUnder(path, AppPaths.DataDir)) return true;
+            if (DefenderPaths.IsDefenderPath(path)) return true;
             if (CanaryStore.IsCanaryName(Path.GetFileName(path))) return true;
             if (path.IndexOf(@"\System Volume Information", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             if (path.IndexOf(@"\$Recycle.Bin", StringComparison.OrdinalIgnoreCase) >= 0) return true;
@@ -594,6 +595,15 @@ namespace ClamGuard
             if (IsCachedClean(path, info, stamp)) return true;
 
             ClamdScanResult scan = ClamAv.ScanStream(path, settings.ClamdPort, 180000);
+            if (scan.BlockedByAntivirus)
+            {
+                // Windows Defender ya lo bloqueó al abrirlo: está gestionado, no hay
+                // que reintentar ni dar el motor por caído.
+                AppLog.Info("Windows Defender ya ha bloqueado este archivo: " + path);
+                ThreatHistory.Add(path, "Bloqueado por Windows Defender", "gestionado por Windows Defender", string.Empty);
+                NoteScanned(path);
+                return true;
+            }
             if (scan.Infected || scan.Clean) NoteScanned(path);
             if (scan.Infected)
             {
@@ -775,6 +785,12 @@ namespace ClamGuard
         {
             if (settings == null) settings = AppSettings.Load();
             if (FileMonitor.IsLimitsExceeded(signature)) return;
+            if (DefenderPaths.IsDefenderPath(path))
+            {
+                if (log != null) log(LogLevel.Info, "Archivo de Windows Defender; no se actúa sobre él: " + path);
+                ThreatHistory.Add(path, signature, "ignorada (archivo de Windows Defender)", string.Empty);
+                return;
+            }
             if (settings.IsUserExcluded(path))
             {
                 if (log != null) log(LogLevel.Info, "Amenaza en ruta excluida; no se actúa sobre ella: " + path);
@@ -798,6 +814,10 @@ namespace ClamGuard
                 {
                     if (log != null) log(LogLevel.Ok, "Archivo eliminado: " + path);
                 }
+                else if (!File.Exists(path))
+                {
+                    NoteRemovedByOther(path, signature, log);
+                }
                 else if (log != null)
                 {
                     log(LogLevel.Error, "No se pudo eliminar " + path + ": " + error);
@@ -806,13 +826,29 @@ namespace ClamGuard
             }
 
             QuarantineResult result = QuarantineStore.QuarantineFile(path, signature);
-            if (log != null)
+            if (result.Success)
             {
-                if (result.Success)
-                    log(LogLevel.Ok, "Puesto en cuarentena: " + path);
-                else
-                    log(LogLevel.Error, "No se pudo poner en cuarentena " + path + ": " + result.Error);
+                if (log != null) log(LogLevel.Ok, "Puesto en cuarentena: " + path);
             }
+            else if (!File.Exists(path))
+            {
+                NoteRemovedByOther(path, signature, log);
+            }
+            else if (log != null)
+            {
+                log(LogLevel.Error, "No se pudo poner en cuarentena " + path + ": " + result.Error);
+            }
+        }
+
+        /// <summary>
+        /// El archivo desapareció antes de poder actuar: lo normal es que Windows
+        /// Defender lo detectara a la vez y lo eliminara. No es un error.
+        /// </summary>
+        private static void NoteRemovedByOther(string path, string signature, Action<LogLevel, string> log)
+        {
+            if (log != null)
+                log(LogLevel.Info, "El archivo ya no existe; probablemente lo eliminó Windows Defender: " + path);
+            ThreatHistory.Add(path, signature, "eliminada por otro programa", string.Empty);
         }
     }
 }
