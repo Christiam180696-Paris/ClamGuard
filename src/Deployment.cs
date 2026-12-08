@@ -188,6 +188,11 @@ namespace ClamGuard
                 {
                     try { File.Delete(files[i]); } catch { }
                 }
+                // XML de la tarea de inicio que quedó si el proceso murió al registrarla.
+                foreach (string xml in Directory.GetFiles(InstallDir, "tray-task-*.xml"))
+                {
+                    try { File.Delete(xml); } catch { }
+                }
             }
             catch
             {
@@ -398,7 +403,7 @@ namespace ClamGuard
                 "    <StartWhenAvailable>true</StartWhenAvailable>\r\n" +
                 "    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>\r\n" +
                 "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
-                "    <Priority>7</Priority>\r\n" +
+                "    <Priority>4</Priority>\r\n" +
                 "    <Enabled>true</Enabled>\r\n" +
                 "  </Settings>\r\n" +
                 "  <Actions Context=\"Author\"><Exec><Command>" + e + "</Command><Arguments>--tray</Arguments></Exec></Actions>\r\n" +
@@ -410,7 +415,7 @@ namespace ClamGuard
             error = string.Empty;
             // El XML se escribe en la carpeta de instalación (solo administradores),
             // nunca en %TEMP%, para que nadie lo cambie entre escribirlo y registrarlo.
-            string xmlPath = Path.Combine(InstallDir, "tray-task-" + Guid.NewGuid().ToString("N") + ".xml");
+            string xmlPath = Path.Combine(InstallDir, "tray-task-" + sid + ".xml");
             try
             {
                 File.WriteAllText(xmlPath, BuildTrayTaskXml(exe, sid), System.Text.Encoding.Unicode);
@@ -445,6 +450,15 @@ namespace ClamGuard
                     System.Threading.CancellationToken.None);
                 System.Collections.Generic.List<string> names = new System.Collections.Generic.List<string>();
                 names.Add(LegacyTrayTaskName);
+                // La del usuario actual se borra aunque falle el listado.
+                try
+                {
+                    using (System.Security.Principal.WindowsIdentity id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                        if (id.User != null) names.Add(TrayTaskNameFor(id.User.Value));
+                }
+                catch
+                {
+                }
                 foreach (string line in (list.Output ?? string.Empty).Split('\n'))
                 {
                     string l = line.Trim();

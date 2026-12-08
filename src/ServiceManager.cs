@@ -90,6 +90,20 @@ namespace ClamGuard
 
         public static bool Install(out string error)
         {
+            // Un solo alta a la vez (el arranque automático y el botón pueden coincidir).
+            lock (EnsureSync)
+            {
+                if (Suppressed)
+                {
+                    error = "Se está desinstalando ClamGuard.";
+                    return false;
+                }
+                return InstallCore(out error);
+            }
+        }
+
+        private static bool InstallCore(out string error)
+        {
             error = string.Empty;
             try
             {
@@ -154,7 +168,16 @@ namespace ClamGuard
 
         public static bool Start(out string error)
         {
+            bool retryable;
+            return StartCore(out error, out retryable);
+        }
+
+        /// <param name="retryable">true si Windows se rindió esperando a que el
+        /// proceso del servicio respondiera (error 1053): merece otro intento.</param>
+        private static bool StartCore(out string error, out bool retryable)
+        {
             error = string.Empty;
+            retryable = false;
             ServiceController controller = null;
             try
             {
@@ -167,28 +190,36 @@ namespace ClamGuard
                 if (controller.Status == ServiceControllerStatus.Running) return true;
                 if (controller.Status != ServiceControllerStatus.StartPending) controller.Start();
                 // Al iniciar sesión el servicio puede tardar más de 30 s en arrancar.
-                controller.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(120));
-                AppLog.Ok("Servicio residente iniciado.");
-                return true;
-            }
-            catch (System.ServiceProcess.TimeoutException)
-            {
-                // Sigue arrancando: no es un fallo, terminará por su cuenta.
-                try
+                // Se sondea en lugar de WaitForStatus para salir en cuanto se detenga.
+                DateTime deadline = DateTime.UtcNow.AddSeconds(120);
+                while (true)
                 {
                     controller.Refresh();
-                    if (controller.Status == ServiceControllerStatus.StartPending ||
-                        controller.Status == ServiceControllerStatus.Running)
+                    ServiceControllerStatus status = controller.Status;
+                    if (status == ServiceControllerStatus.Running)
                     {
-                        AppLog.Info("El servicio residente sigue arrancando.");
+                        AppLog.Ok("Servicio residente iniciado.");
                         return true;
                     }
+                    if (status == ServiceControllerStatus.Stopped)
+                    {
+                        error = "El servicio residente se detuvo nada más arrancar. Revisa resident.log.";
+                        AppLog.Error(error);
+                        return false;
+                    }
+                    if (DateTime.UtcNow > deadline) break;
+                    System.Threading.Thread.Sleep(250);
                 }
-                catch
-                {
-                }
-                error = "El servicio residente no terminó de arrancar en 2 minutos.";
-                AppLog.Error(error);
+                // Sigue arrancando: no es un fallo, terminará por su cuenta.
+                AppLog.Info("El servicio residente sigue arrancando.");
+                return true;
+            }
+            catch (InvalidOperationException ex)
+            {
+                System.ComponentModel.Win32Exception win32 = ex.InnerException as System.ComponentModel.Win32Exception;
+                retryable = win32 != null && win32.NativeErrorCode == 1053;
+                error = "No se pudo iniciar el residente: " + ex.Message;
+                if (retryable) AppLog.Warn(error); else AppLog.Error(error);
                 return false;
             }
             catch (Exception ex)
@@ -280,6 +311,14 @@ namespace ClamGuard
         }
 
         /// <summary>
+        /// La desinstalación lo activa para que nada vuelva a instalar o arrancar
+        /// el residente mientras se está quitando.
+        /// </summary>
+        public static volatile bool Suppressed;
+
+        private static readonly object EnsureSync = new object();
+
+        /// <summary>
         /// La protección residente se activa sola: al abrir ClamGuard se instala
         /// el servicio si falta y se arranca si está detenido. Solo cuando ClamAV
         /// ya está instalado (instalarlo es una descarga grande que se ofrece aparte).
@@ -288,36 +327,44 @@ namespace ClamGuard
         public static string EnsureActive(out bool ok)
         {
             ok = true;
-            if (!IsAdministrator() || Deployment.IsTestBuild) return null;
+            if (Suppressed || !IsAdministrator() || Deployment.IsTestBuild) return null;
             if (!AppPaths.IsValidClamAvDir(AppPaths.FindClamAvDirectory(AppSettings.Load().ClamAvDirectory), true))
                 return null;
-            ResidentState state = GetState();
-            string error;
-            if (state == ResidentState.NotInstalled)
+            lock (EnsureSync)
             {
-                ok = Install(out error);
-                // El servicio puede estar instalado pero no haber arrancado (ver abajo).
-                if (!ok && IsInstalled()) ok = RetryStart(out error);
-                return ok ? "Protección residente instalada y activada." : "No se pudo activar la protección residente: " + error;
+                if (Suppressed) return null;
+                ResidentState state = GetState();
+                string error;
+                if (state == ResidentState.NotInstalled)
+                {
+                    ok = Install(out error);
+                    // El servicio puede haberse creado sin llegar a arrancar (ver abajo).
+                    if (!ok && !Suppressed && GetState() == ResidentState.Stopped) ok = StartWithRetry(out error);
+                    return ok ? "Protección residente instalada y activada." : "No se pudo activar la protección residente: " + error;
+                }
+                if (state == ResidentState.Stopped)
+                {
+                    ok = StartWithRetry(out error);
+                    return ok ? "Protección residente activada." : "No se pudo activar la protección residente: " + error;
+                }
+                return null;
             }
-            if (state == ResidentState.Stopped)
-            {
-                ok = Start(out error) || RetryStart(out error);
-                return ok ? "Protección residente activada." : "No se pudo activar la protección residente: " + error;
-            }
-            return null;
         }
 
         /// <summary>
         /// Justo después de copiar un ClamGuard.exe nuevo, el antivirus lo analiza
-        /// antes de dejarlo arrancar y Windows puede rendirse a los 30 s (eventos
-        /// 7009/7000). El segundo intento suele arrancar enseguida.
+        /// antes de dejarlo arrancar y Windows puede rendirse a los 30 s (error
+        /// 1053, eventos 7009/7000). Solo en ese caso se reintenta una vez.
         /// </summary>
-        private static bool RetryStart(out string error)
+        private static bool StartWithRetry(out string error)
         {
+            bool retryable;
+            if (StartCore(out error, out retryable)) return true;
+            if (!retryable || Suppressed) return false;
             System.Threading.Thread.Sleep(5000);
+            if (Suppressed) return false;
             AppLog.Info("Reintentando arrancar el servicio residente...");
-            return Start(out error);
+            return StartCore(out error, out retryable);
         }
 
         public static bool IsAdministrator()

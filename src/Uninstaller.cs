@@ -400,6 +400,8 @@ namespace ClamGuard
             Action<LogLevel, string> log)
         {
             UninstallReport report = new UninstallReport();
+            // Que el arranque automático no vuelva a instalar el residente mientras se quita.
+            ResidentService.Suppressed = true;
             if (options == null) options = new UninstallOptions();
 
             if (!options.RemovesAnything)

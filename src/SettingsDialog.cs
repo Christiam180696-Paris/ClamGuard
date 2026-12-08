@@ -936,18 +936,37 @@ namespace ClamGuard
             _lblServiceState.ForeColor = state == ResidentState.Running ? Theme.Success : Theme.TextSecondary;
         }
 
-        private void ServiceAction(bool start)
+        // Arrancar el servicio puede tardar hasta 2 minutos: se hace fuera del hilo
+        // de la interfaz para que la ventana no deje de responder.
+        private async void ServiceAction(bool start)
         {
-            Cursor = Cursors.WaitCursor;
-            string error;
-            bool ok = start ? ResidentService.Start(out error) : ResidentService.Stop(out error);
-            Cursor = Cursors.Default;
+            UseWaitCursor = true;
+            Enabled = false;
+            string error = string.Empty;
+            bool ok = false;
+            try
+            {
+                ok = await Task.Run(delegate
+                {
+                    string e;
+                    bool r = start ? ResidentService.Start(out e) : ResidentService.Stop(out e);
+                    error = e;
+                    return r;
+                });
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+            if (IsDisposed) return;
+            Enabled = true;
+            UseWaitCursor = false;
             if (!ok && !string.IsNullOrEmpty(error))
                 Msg.Show(this, error, "Servicio residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
             UpdateServiceState();
         }
 
-        private void Uninstall_Click(object sender, EventArgs e)
+        private async void Uninstall_Click(object sender, EventArgs e)
         {
             if (ResidentService.GetState() == ResidentState.NotInstalled)
             {
@@ -956,15 +975,33 @@ namespace ClamGuard
                 return;
             }
             DialogResult confirm = Msg.Show(this,
-                "Se detendrá y eliminará el servicio residente de ClamGuard.\n\n¿Continuar?",
+                "Se detendrá y eliminará el servicio residente de ClamGuard.\n\n" +
+                "Se volverá a activar automáticamente la próxima vez que se abra ClamGuard o al iniciar sesión.\n\n¿Continuar?",
                 "Desinstalar protección residente", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2);
             if (confirm != DialogResult.Yes) return;
 
-            Cursor = Cursors.WaitCursor;
-            string error;
-            bool ok = ResidentService.Uninstall(out error);
-            Cursor = Cursors.Default;
+            UseWaitCursor = true;
+            Enabled = false;
+            string error = string.Empty;
+            bool ok = false;
+            try
+            {
+                ok = await Task.Run(delegate
+                {
+                    string err;
+                    bool r = ResidentService.Uninstall(out err);
+                    error = err;
+                    return r;
+                });
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+            if (IsDisposed) return;
+            Enabled = true;
+            UseWaitCursor = false;
             if (!ok)
                 Msg.Show(this, error, "Desinstalar", MessageBoxButtons.OK, MessageBoxIcon.Error);
             UpdateServiceState();

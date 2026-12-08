@@ -115,8 +115,11 @@ namespace ClamGuard
                     Defender.RecoverIfNeeded(new Action<LogLevel, string>(LogFromAnyThread));
                 });
                 AppSettings startupSettings = _settings;
+                bool startingForUninstall = _startUninstall;
                 Task.Run(delegate
                 {
+                    // Abierto para desinstalar: no se reinstala nada ni se activa el residente.
+                    if (startingForUninstall) return;
                     // Mueve el servicio de versiones anteriores a Archivos de programa
                     // y actualiza el registro de desinstalación y el menú contextual.
                     Deployment.OnGuiStartup(startupSettings, new Action<LogLevel, string>(LogFromAnyThread));
@@ -164,7 +167,9 @@ namespace ClamGuard
 
                 if (_startUninstall)
                 {
-                    BeginInvoke(new Action(ShowUninstall));
+                    // Con --tray la ventana arranca invisible (Opacity 0): se muestra
+                    // antes para que el diálogo no tenga un dueño invisible.
+                    BeginInvoke(new Action(delegate { ShowFromTray(); ShowUninstall(); }));
                 }
                 else if (!string.IsNullOrEmpty(_initialScanPath))
                 {
@@ -437,7 +442,7 @@ namespace ClamGuard
                 DialogResult answer = Msg.Show(
                     "La protección residente es un servicio de Windows y seguirá activa aunque cierres ClamGuard.\n\n" +
                     "Sí: salir y mantener la protección (recomendado).\n" +
-                    "No: detener la protección residente y salir.\n" +
+                    "No: detener la protección residente y salir (se volverá a activar al abrir ClamGuard o al iniciar sesión).\n" +
                     "Cancelar: no salir.",
                     "Salir de ClamGuard", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question,
                     MessageBoxDefaultButton.Button1);
@@ -1490,7 +1495,7 @@ namespace ClamGuard
         private async void ScanFromShell(string path)
         {
             if (IsDisposed) return;
-            if (!Visible) ShowFromTray();
+            if (!Visible || Opacity < 1) ShowFromTray();
             Activate();
             if (_busy)
             {
@@ -1830,7 +1835,8 @@ namespace ClamGuard
             if (state == ResidentState.Running)
             {
                 DialogResult answer = Msg.Show(this,
-                    "Si detienes la protección residente, los archivos nuevos dejarán de analizarse en segundo plano.\n\n¿Detenerla?",
+                    "Si detienes la protección residente, los archivos nuevos dejarán de analizarse en segundo plano.\n\n" +
+                    "Se volverá a activar automáticamente la próxima vez que se abra ClamGuard o al iniciar sesión.\n\n¿Detenerla?",
                     "Detener protección", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (answer != DialogResult.Yes) return;
 
@@ -1976,6 +1982,10 @@ namespace ClamGuard
                     // La protección residente se activa sola, sin preguntar.
                     bool residentOk = true;
                     string residentMessage = null;
+                    // Ocupado mientras tanto: el botón del residente no debe lanzar
+                    // otra instalación a la vez.
+                    SetBusy(true, "Activando la protección residente…", false);
+                    _progress.IsIndeterminate = true;
                     try
                     {
                         residentMessage = await Task.Run(delegate { return ResidentService.EnsureActive(out residentOk); });
@@ -1986,6 +1996,9 @@ namespace ClamGuard
                         residentMessage = "No se pudo activar la protección residente: " + ex.Message;
                     }
                     if (IsDisposed) return;
+                    _operation = null;
+                    SetBusy(false, "Listo.", false);
+                    _progress.IsIndeterminate = false;
                     if (residentMessage != null) AppendLog(residentOk ? LogLevel.Ok : LogLevel.Warn, residentMessage);
                     RefreshStatusAsync();
                 }

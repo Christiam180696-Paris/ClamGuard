@@ -70,8 +70,18 @@ namespace ClamGuard
         /// </summary>
         public static DefenderStatus Query()
         {
-            DefenderStatus wmi = QueryWmi();
-            if (wmi != null) return wmi;
+            // WMI no tiene un tiempo límite fiable para la propia consulta: si el
+            // proveedor de Defender se cuelga (típico al iniciar sesión) se deja de
+            // esperar a los 20 s y se usa PowerShell, que sí lo tiene.
+            System.Threading.Tasks.Task<DefenderStatus> wmi =
+                System.Threading.Tasks.Task.Run(delegate { return QueryWmi(); });
+            try
+            {
+                if (wmi.Wait(TimeSpan.FromSeconds(20)) && wmi.Result != null) return wmi.Result;
+            }
+            catch
+            {
+            }
             return QueryPowerShell();
         }
 
@@ -84,10 +94,11 @@ namespace ClamGuard
                 System.Management.ManagementScope scope = new System.Management.ManagementScope(DefenderWmiNamespace);
                 scope.Options.Timeout = TimeSpan.FromSeconds(30);
                 System.Management.ObjectQuery query = new System.Management.ObjectQuery(
-                    "SELECT RealTimeProtectionEnabled, AntivirusEnabled, IsTamperProtected FROM MSFT_MpComputerStatus");
+                    "SELECT * FROM MSFT_MpComputerStatus");
                 System.Management.EnumerationOptions options = new System.Management.EnumerationOptions();
                 options.Timeout = TimeSpan.FromSeconds(30);
-                options.ReturnImmediately = false;
+                options.ReturnImmediately = true;
+                options.Rewindable = false;
                 using (System.Management.ManagementObjectSearcher searcher =
                     new System.Management.ManagementObjectSearcher(scope, query, options))
                 using (System.Management.ManagementObjectCollection results = searcher.Get())
