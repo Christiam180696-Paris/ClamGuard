@@ -322,6 +322,7 @@ namespace ClamGuard
             }
             Uninstaller.Register();
             ExplorerMenu.Refresh(settings);
+            EnsureTrayAtLogon(log);
         }
 
         private static string ScExePath()
@@ -336,21 +337,34 @@ namespace ClamGuard
         private const string TrayTaskName = "ClamGuard Bandeja";
 
         /// <summary>
-        /// Indica si existe la tarea programada que abre ClamGuard en la bandeja
-        /// al iniciar sesión.
+        /// ClamGuard arranca siempre con Windows: en cada apertura se vuelve a
+        /// registrar la tarea de inicio de sesión apuntando al mismo ejecutable
+        /// instalado (con --tray), por si se borró o cambió la ruta.
         /// </summary>
-        public static bool IsTrayAtLogonEnabled()
+        public static void EnsureTrayAtLogon(Action<LogLevel, string> log)
         {
-            try
+            if (!Elevation.IsElevated || IsTestBuild) return;
+            string exe = PreferredExe;
+            if (exe == null) return;
+            string error;
+            if (!CreateTrayTask(exe, out error))
+                Emit(log, LogLevel.Warn, "No se pudo configurar el arranque automático con Windows: " + error);
+        }
+
+        private static bool CreateTrayTask(string exe, out string error)
+        {
+            error = string.Empty;
+            string user = Environment.UserDomainName + "\\" + Environment.UserName;
+            string arguments = "/Create /TN " + Cmd.Quote(TrayTaskName) +
+                " /TR " + Cmd.Quote("\"" + exe + "\" --tray") +
+                " /SC ONLOGON /RL HIGHEST /IT /F /RU " + Cmd.Quote(user);
+            ProcessResult r = Proc.Run("schtasks.exe", arguments, null, 30000, System.Threading.CancellationToken.None);
+            if (r.ExitCode != 0)
             {
-                ProcessResult r = Proc.Run("schtasks.exe", "/Query /TN " + Cmd.Quote(TrayTaskName), null, 20000,
-                    System.Threading.CancellationToken.None);
-                return r.ExitCode == 0;
-            }
-            catch
-            {
+                error = (r.Error + " " + r.Output).Trim();
                 return false;
             }
+            return true;
         }
 
         /// <summary>
@@ -372,17 +386,7 @@ namespace ClamGuard
                 }
                 string exe;
                 if (!Deploy(out exe, out error)) return false;
-                string user = Environment.UserDomainName + "\\" + Environment.UserName;
-                string arguments = "/Create /TN " + Cmd.Quote(TrayTaskName) +
-                    " /TR " + Cmd.Quote("\"" + exe + "\" --tray") +
-                    " /SC ONLOGON /RL HIGHEST /IT /F /RU " + Cmd.Quote(user);
-                ProcessResult r = Proc.Run("schtasks.exe", arguments, null, 30000, System.Threading.CancellationToken.None);
-                if (r.ExitCode != 0)
-                {
-                    error = (r.Error + " " + r.Output).Trim();
-                    return false;
-                }
-                return true;
+                return CreateTrayTask(exe, out error);
             }
             catch (Exception ex)
             {

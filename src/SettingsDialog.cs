@@ -468,8 +468,6 @@ namespace ClamGuard
         private NumericUpDown _numThreads;
         private CheckBox _chkLowPrivilege;
         private CheckBox _chkAllProfiles;
-        private CheckBox _chkTrayLogon;
-        private bool _trayLogonInitial;
         private ListBox _lstCustomSignatures;
 
         private CheckBox MakeOption(string text, bool value, int top)
@@ -683,10 +681,12 @@ namespace ClamGuard
             _chkLowPrivilege = MakeOption("Ejecutar el motor con una cuenta de pocos privilegios (LocalService) en lugar de SYSTEM (recomendado).",
                 _settings.ClamdLowPrivilege, 806);
             page.Controls.Add(_chkLowPrivilege);
-            _trayLogonInitial = Deployment.IsTrayAtLogonEnabled();
-            _chkTrayLogon = MakeOption("Mostrar el icono de ClamGuard en la bandeja al iniciar sesión (sin aviso de UAC).",
-                _trayLogonInitial, 832);
-            page.Controls.Add(_chkTrayLogon);
+            // El arranque con Windows es obligatorio: se muestra marcado y sin
+            // poder desactivarlo (ClamGuard lo vuelve a registrar en cada apertura).
+            CheckBox trayLogon = MakeOption("Iniciar ClamGuard automáticamente con Windows, en la bandeja (sin aviso de UAC).",
+                true, 832);
+            trayLogon.Enabled = false;
+            page.Controls.Add(trayLogon);
 
             _numThreads = AddNumber(page, "Hilos de análisis del residente:", 1, 8, _settings.ScanThreads, 866, string.Empty);
             _numQuarantineDays = AddNumber(page, "Borrar de la cuarentena tras:", 0, 3650, _settings.QuarantineMaxDays, 898,
@@ -1074,13 +1074,6 @@ namespace ClamGuard
             _settings.ScanThreads = (int)_numThreads.Value;
             _settings.QuarantineMaxDays = (int)_numQuarantineDays.Value;
             _settings.QuarantineMaxTotalMB = (int)_numQuarantineMB.Value;
-            if (_chkTrayLogon.Checked != _trayLogonInitial)
-            {
-                string trayError;
-                if (!Deployment.SetTrayAtLogon(_chkTrayLogon.Checked, out trayError))
-                    Msg.Show(this, "No se pudo cambiar el inicio en la bandeja: " + trayError, "Configuración",
-                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
 
             string newLanguage = _cboLanguage.SelectedIndex == 1 ? L10n.English : L10n.Spanish;
             bool languageChanged = !string.Equals(_settings.Language, newLanguage, StringComparison.OrdinalIgnoreCase);

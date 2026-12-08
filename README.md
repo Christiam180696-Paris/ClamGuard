@@ -348,8 +348,12 @@ En **Configuración → Protección avanzada**:
   hace en esa ventana.
 - **Residente y cuarentena**: vigilar las carpetas de todos los usuarios del
   equipo (activado por defecto), motor con pocos privilegios (recomendado), hilos
-  de análisis, días y espacio máximo de la cuarentena, icono en la bandeja al
-  iniciar sesión y la lista de **archivos marcados como seguros**.
+  de análisis, días y espacio máximo de la cuarentena y la lista de **archivos
+  marcados como seguros**.
+- **Arranque con Windows**: ClamGuard se inicia siempre solo al iniciar sesión,
+  minimizado en la bandeja y sin aviso de UAC. Lo hace el mismo `ClamGuard.exe`
+  instalado en Archivos de programa (con `--tray`), mediante la tarea programada
+  «ClamGuard Bandeja», que se vuelve a registrar cada vez que se abre.
 
 El residente analiza con varios hilos, recuerda los archivos limpios hasta que
 cambian las firmas, reintenta los archivos bloqueados y, si pierde eventos (por
