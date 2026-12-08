@@ -120,6 +120,21 @@ namespace ClamGuard
                     // Mueve el servicio de versiones anteriores a Archivos de programa
                     // y actualiza el registro de desinstalación y el menú contextual.
                     Deployment.OnGuiStartup(startupSettings, new Action<LogLevel, string>(LogFromAnyThread));
+                    // La protección residente debe estar siempre activa.
+                    try
+                    {
+                        bool residentOk;
+                        string residentMessage = ResidentService.EnsureActive(out residentOk);
+                        if (residentMessage != null)
+                        {
+                            LogFromAnyThread(residentOk ? LogLevel.Ok : LogLevel.Warn, residentMessage);
+                            try { BeginInvoke(new Action(RefreshStatusAsync)); } catch { }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Warn("Protección residente: " + ex.Message);
+                    }
                 });
                 Task.Run(delegate
                 {
@@ -1964,12 +1979,23 @@ namespace ClamGuard
                 AppendLog(LogLevel.Ok, result.Message);
                 _progress.Value = 100;
                 RefreshStatusAsync();
-                if (result.SignaturesReady && ResidentService.GetState() == ResidentState.NotInstalled)
+                if (result.SignaturesReady)
                 {
-                    DialogResult activate = Msg.Show(this,
-                        "ClamAV está listo.\n\n¿Quieres activar ahora la protección residente?",
-                        "Protección residente", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                    if (activate == DialogResult.Yes) Resident_Click(null, EventArgs.Empty);
+                    // La protección residente se activa sola, sin preguntar.
+                    bool residentOk = true;
+                    string residentMessage = null;
+                    try
+                    {
+                        residentMessage = await Task.Run(delegate { return ResidentService.EnsureActive(out residentOk); });
+                    }
+                    catch (Exception ex)
+                    {
+                        residentOk = false;
+                        residentMessage = "No se pudo activar la protección residente: " + ex.Message;
+                    }
+                    if (IsDisposed) return;
+                    if (residentMessage != null) AppendLog(residentOk ? LogLevel.Ok : LogLevel.Warn, residentMessage);
+                    RefreshStatusAsync();
                 }
             }
             else

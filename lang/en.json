@@ -678,6 +678,8 @@
   "Protección residente": "Resident protection",
   "Protección residente activa.": "Resident protection on.",
   "Protección residente activada.": "Resident protection turned on.",
+  "Protección residente instalada y activada.": "Resident protection installed and turned on.",
+  "No se pudo activar la protección residente: ": "Could not turn on resident protection: ",
   "Protección residente detenida.": "Resident protection stopped.",
   "Protección residente: ": "Resident protection: ",
   "Protección residente: carpetas vigiladas": "Resident protection: monitored folders",

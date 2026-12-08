@@ -263,6 +263,33 @@ namespace ClamGuard
             return code;
         }
 
+        /// <summary>
+        /// La protección residente se activa sola: al abrir ClamGuard se instala
+        /// el servicio si falta y se arranca si está detenido. Solo cuando ClamAV
+        /// ya está instalado (instalarlo es una descarga grande que se ofrece aparte).
+        /// Devuelve null si no hizo nada, o el mensaje de lo que hizo o del error.
+        /// </summary>
+        public static string EnsureActive(out bool ok)
+        {
+            ok = true;
+            if (!IsAdministrator() || Deployment.IsTestBuild) return null;
+            if (!AppPaths.IsValidClamAvDir(AppPaths.FindClamAvDirectory(AppSettings.Load().ClamAvDirectory), true))
+                return null;
+            ResidentState state = GetState();
+            string error;
+            if (state == ResidentState.NotInstalled)
+            {
+                ok = Install(out error);
+                return ok ? "Protección residente instalada y activada." : "No se pudo activar la protección residente: " + error;
+            }
+            if (state == ResidentState.Stopped)
+            {
+                ok = Start(out error);
+                return ok ? "Protección residente activada." : "No se pudo activar la protección residente: " + error;
+            }
+            return null;
+        }
+
         public static bool IsAdministrator()
         {
             try
