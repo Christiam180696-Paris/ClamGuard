@@ -186,6 +186,24 @@ Check 'Exclusion por carpeta' ($s.IsUserExcluded('C:\Temp\vm\a.exe'))
 Check 'Una carpeta con nombre parecido no queda excluida' (-not $s.IsUserExcluded('C:\Temp\vmx\a.exe'))
 Check 'Extension no valida descartada' ($s.ExcludedExtensions.Count -eq 2)
 
+Section 'Arranque con Windows'
+$sid = 'S-1-5-21-1-2-3-1001'
+$xmlText = [ClamGuard.Deployment]::BuildTrayTaskXml('C:\Program Files\ClamGuard & Co\ClamGuard.exe', $sid)
+$xmlOk = $true
+try { $tx = [xml]$xmlText } catch { $xmlOk = $false }
+Check 'El XML de la tarea de inicio es valido' $xmlOk
+if ($xmlOk) {
+    $ns = New-Object System.Xml.XmlNamespaceManager($tx.NameTable)
+    $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+    Check 'La tarea arranca con bateria' ($tx.SelectSingleNode('//t:DisallowStartIfOnBatteries', $ns).InnerText -eq 'false')
+    Check 'La tarea no se detiene al desenchufar' ($tx.SelectSingleNode('//t:StopIfGoingOnBatteries', $ns).InnerText -eq 'false')
+    Check 'La tarea no tiene limite de tiempo' ($tx.SelectSingleNode('//t:ExecutionTimeLimit', $ns).InnerText -eq 'PT0S')
+    Check 'La tarea se dispara al iniciar sesion el usuario' ($tx.SelectSingleNode('//t:LogonTrigger/t:UserId', $ns).InnerText -eq $sid)
+    Check 'La tarea abre el mismo ejecutable en la bandeja' (($tx.SelectSingleNode('//t:Exec/t:Command', $ns).InnerText -eq 'C:\Program Files\ClamGuard & Co\ClamGuard.exe') -and ($tx.SelectSingleNode('//t:Exec/t:Arguments', $ns).InnerText -eq '--tray'))
+    Check 'La tarea se ejecuta elevada sin UAC' ($tx.SelectSingleNode('//t:RunLevel', $ns).InnerText -eq 'HighestAvailable')
+}
+Check 'Una tarea de inicio por usuario' ([ClamGuard.Deployment]::TrayTaskNameFor($sid) -eq "ClamGuard Bandeja ($sid)")
+
 # --- Analisis programado --------------------------------------------------------
 Section 'Analisis programado'
 $s = New-Object ClamGuard.AppSettings

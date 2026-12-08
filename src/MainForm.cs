@@ -98,6 +98,13 @@ namespace ClamGuard
             BuildUi();
             TrySetIcon();
             CreateTray();
+            if (startInTray)
+            {
+                // Al iniciar sesión: sin parpadeo de la ventana ni globo de aviso.
+                Opacity = 0;
+                ShowInTaskbar = false;
+                _trayHintShown = true;
+            }
             Shown += delegate
             {
                 AppendLog(LogLevel.Info, L10n.T("ClamGuard {0} iniciado.", AppPaths.ProductVersion));
@@ -351,6 +358,7 @@ namespace ClamGuard
         {
             try
             {
+                Opacity = 1;
                 ShowInTaskbar = true;
                 if (!Visible) Show();
                 if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;

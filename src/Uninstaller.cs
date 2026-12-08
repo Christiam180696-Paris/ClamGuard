@@ -221,7 +221,7 @@ namespace ClamGuard
             {
                 string menuError;
                 ExplorerMenu.Apply(false, out menuError);
-                Deployment.SetTrayAtLogon(false, out menuError);
+                Deployment.RemoveTrayTasks();
             }
             catch
             {

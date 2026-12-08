@@ -320,9 +320,11 @@ namespace ClamGuard
             {
                 AppLog.Warn("Comprobación de la instalación: " + ex.Message);
             }
-            Uninstaller.Register();
-            ExplorerMenu.Refresh(settings);
             EnsureTrayAtLogon(log);
+            try { Uninstaller.Register(); }
+            catch (Exception ex) { AppLog.Warn("Registro de desinstalación: " + ex.Message); }
+            try { ExplorerMenu.Refresh(settings); }
+            catch (Exception ex) { AppLog.Warn("Menú contextual: " + ex.Message); }
         }
 
         private static string ScExePath()
@@ -331,67 +333,131 @@ namespace ClamGuard
         }
 
         // ------------------------------------------------------------------
-        // Icono de la bandeja al iniciar sesión
+        // Arranque con Windows (icono de la bandeja al iniciar sesión)
         // ------------------------------------------------------------------
 
-        private const string TrayTaskName = "ClamGuard Bandeja";
+        // Nombre de las versiones anteriores: una sola tarea para todo el equipo.
+        private const string LegacyTrayTaskName = "ClamGuard Bandeja";
+        private const string TrayTaskPrefix = "ClamGuard Bandeja (";
+
+        /// <summary>Una tarea por usuario: si no, el último que abre ClamGuard pisa al anterior.</summary>
+        public static string TrayTaskNameFor(string sid)
+        {
+            return TrayTaskPrefix + sid + ")";
+        }
 
         /// <summary>
         /// ClamGuard arranca siempre con Windows: en cada apertura se vuelve a
-        /// registrar la tarea de inicio de sesión apuntando al mismo ejecutable
-        /// instalado (con --tray), por si se borró o cambió la ruta.
+        /// registrar la tarea de inicio de sesión del usuario actual apuntando al
+        /// mismo ejecutable instalado (con --tray), por si se borró o cambió la ruta.
         /// </summary>
         public static void EnsureTrayAtLogon(Action<LogLevel, string> log)
         {
-            if (!Elevation.IsElevated || IsTestBuild) return;
-            string exe = PreferredExe;
-            if (exe == null) return;
-            string error;
-            if (!CreateTrayTask(exe, out error))
-                Emit(log, LogLevel.Warn, "No se pudo configurar el arranque automático con Windows: " + error);
-        }
-
-        private static bool CreateTrayTask(string exe, out string error)
-        {
-            error = string.Empty;
-            string user = Environment.UserDomainName + "\\" + Environment.UserName;
-            string arguments = "/Create /TN " + Cmd.Quote(TrayTaskName) +
-                " /TR " + Cmd.Quote("\"" + exe + "\" --tray") +
-                " /SC ONLOGON /RL HIGHEST /IT /F /RU " + Cmd.Quote(user);
-            ProcessResult r = Proc.Run("schtasks.exe", arguments, null, 30000, System.Threading.CancellationToken.None);
-            if (r.ExitCode != 0)
+            try
             {
-                error = (r.Error + " " + r.Output).Trim();
-                return false;
+                if (!Elevation.IsElevated || IsTestBuild) return;
+                string exe = PreferredExe;
+                if (exe == null) return;
+                string sid;
+                using (System.Security.Principal.WindowsIdentity id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                    sid = id.User == null ? null : id.User.Value;
+                if (string.IsNullOrEmpty(sid)) return;
+                string error;
+                if (!CreateTrayTask(exe, sid, out error))
+                    Emit(log, LogLevel.Warn, "No se pudo configurar el arranque automático con Windows: " + error);
+                else
+                    Proc.Run("schtasks.exe", "/Delete /TN " + Cmd.Quote(LegacyTrayTaskName) + " /F", null, 20000,
+                        System.Threading.CancellationToken.None);
             }
-            return true;
+            catch (Exception ex)
+            {
+                AppLog.Warn("Arranque automático con Windows: " + ex.Message);
+            }
         }
 
         /// <summary>
-        /// Crea o quita la tarea programada que abre ClamGuard en la bandeja al
-        /// iniciar sesión el usuario actual, con privilegios elevados y sin
-        /// aviso de UAC (así la interfaz no pide permiso en cada arranque).
-        /// Solo se usa la copia de Archivos de programa.
+        /// XML de la tarea. Se usa XML y no las opciones de schtasks porque estas
+        /// dejan los valores por defecto que impiden arrancar con batería, cierran
+        /// ClamGuard al desenchufar el portátil y lo matan a las 72 horas.
         /// </summary>
-        public static bool SetTrayAtLogon(bool enable, out string error)
+        public static string BuildTrayTaskXml(string exe, string sid)
+        {
+            string e = System.Security.SecurityElement.Escape(exe);
+            string s = System.Security.SecurityElement.Escape(sid);
+            return "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                "  <RegistrationInfo><Description>Inicia ClamGuard en la bandeja al iniciar sesión.</Description></RegistrationInfo>\r\n" +
+                "  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + s + "</UserId></LogonTrigger></Triggers>\r\n" +
+                "  <Principals><Principal id=\"Author\"><UserId>" + s + "</UserId>" +
+                "<LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
+                "  <Settings>\r\n" +
+                "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+                "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
+                "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
+                "    <AllowHardTerminate>false</AllowHardTerminate>\r\n" +
+                "    <StartWhenAvailable>true</StartWhenAvailable>\r\n" +
+                "    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>\r\n" +
+                "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
+                "    <Priority>7</Priority>\r\n" +
+                "    <Enabled>true</Enabled>\r\n" +
+                "  </Settings>\r\n" +
+                "  <Actions Context=\"Author\"><Exec><Command>" + e + "</Command><Arguments>--tray</Arguments></Exec></Actions>\r\n" +
+                "</Task>\r\n";
+        }
+
+        private static bool CreateTrayTask(string exe, string sid, out string error)
         {
             error = string.Empty;
+            // El XML se escribe en la carpeta de instalación (solo administradores),
+            // nunca en %TEMP%, para que nadie lo cambie entre escribirlo y registrarlo.
+            string xmlPath = Path.Combine(InstallDir, "tray-task-" + Guid.NewGuid().ToString("N") + ".xml");
             try
             {
-                if (!enable)
+                File.WriteAllText(xmlPath, BuildTrayTaskXml(exe, sid), System.Text.Encoding.Unicode);
+                string arguments = "/Create /TN " + Cmd.Quote(TrayTaskNameFor(sid)) + " /XML " + Cmd.Quote(xmlPath) + " /F";
+                ProcessResult r = Proc.Run("schtasks.exe", arguments, null, 30000, System.Threading.CancellationToken.None);
+                if (r.ExitCode != 0)
                 {
-                    Proc.Run("schtasks.exe", "/Delete /TN " + Cmd.Quote(TrayTaskName) + " /F", null, 20000,
-                        System.Threading.CancellationToken.None);
-                    return true;
+                    error = (r.Error + " " + r.Output).Trim();
+                    return false;
                 }
-                string exe;
-                if (!Deploy(out exe, out error)) return false;
-                return CreateTrayTask(exe, out error);
+                return true;
             }
             catch (Exception ex)
             {
                 error = ex.Message;
                 return false;
+            }
+            finally
+            {
+                try { File.Delete(xmlPath); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Quita las tareas de arranque de todos los usuarios (desinstalación).
+        /// </summary>
+        public static void RemoveTrayTasks()
+        {
+            try
+            {
+                ProcessResult list = Proc.Run("schtasks.exe", "/Query /FO CSV /NH", null, 30000,
+                    System.Threading.CancellationToken.None);
+                System.Collections.Generic.List<string> names = new System.Collections.Generic.List<string>();
+                names.Add(LegacyTrayTaskName);
+                foreach (string line in (list.Output ?? string.Empty).Split('\n'))
+                {
+                    string l = line.Trim();
+                    if (!l.StartsWith("\"\\" + TrayTaskPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    int end = l.IndexOf('"', 1);
+                    if (end > 2) names.Add(l.Substring(2, end - 2));
+                }
+                foreach (string name in names)
+                    Proc.Run("schtasks.exe", "/Delete /TN " + Cmd.Quote(name) + " /F", null, 20000,
+                        System.Threading.CancellationToken.None);
+            }
+            catch
+            {
             }
         }
 
