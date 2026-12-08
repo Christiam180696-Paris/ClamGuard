@@ -311,6 +311,8 @@ namespace ClamGuard
         /// <summary>Versión de ClamGuard que se intentó instalar y cuántas veces.</summary>
         [DataMember(Order = 20)] public string SelfUpdateTriedVersion;
         [DataMember(Order = 21)] public int SelfUpdateTriedCount;
+        /// <summary>Ya se retiraron las exclusiones amplias de Defender de versiones anteriores.</summary>
+        [DataMember(Order = 22)] public bool LegacyDefenderExclusionsRemoved;
 
         public static DateTime? ParseUtc(string value)
         {

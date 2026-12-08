@@ -400,8 +400,6 @@ namespace ClamGuard
             Action<LogLevel, string> log)
         {
             UninstallReport report = new UninstallReport();
-            // Que el arranque automático no vuelva a instalar el residente mientras se quita.
-            ResidentService.Suppressed = true;
             if (options == null) options = new UninstallOptions();
 
             if (!options.RemovesAnything)
@@ -417,6 +415,8 @@ namespace ClamGuard
             }
 
             bool test = IsTestMode;
+            // Que nada vuelva a instalar o arrancar el residente mientras se quita.
+            ResidentService.BeginUninstall();
             try
             {
                 // Si se elimina el motor, los datos o el programa, el servicio
@@ -500,7 +500,7 @@ namespace ClamGuard
                     }
 
                     // Siempre: no deben quedar exclusiones de un programa que ya no está.
-                    if (Defender.RemoveExclusions(settings, options.RemoveEngine, log))
+                    if (Defender.RemoveExclusions(settings, log))
                         report.AddDone("Exclusiones de ClamGuard retiradas de Windows Defender.");
                     else
                         report.AddWarning("No se pudieron retirar todas las exclusiones de Windows Defender. " +
@@ -584,6 +584,12 @@ namespace ClamGuard
                 report.AddError("Error inesperado durante la desinstalación: " + ex.Message);
                 Emit(log, LogLevel.Error, report.Errors[report.Errors.Count - 1]);
                 return report;
+            }
+            finally
+            {
+                // Si ClamGuard sigue instalado (falló algo o se conservó el programa),
+                // el residente vuelve a poder activarse.
+                if (report.Errors.Count > 0 || !options.RemoveAppFiles) ResidentService.EndUninstall();
             }
         }
 

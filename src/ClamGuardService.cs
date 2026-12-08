@@ -5,6 +5,7 @@ using System.IO;
 using System.ServiceProcess;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace ClamGuard
 {
@@ -107,14 +108,11 @@ namespace ClamGuard
 
             // Convivencia con Windows Defender: exclusiones y reactivarlo si una
             // versión anterior lo dejó en pausa (también tras un cierre inesperado).
-            try
-            {
-                Defender.Prepare(CurrentSettings, null);
-            }
-            catch (Exception ex)
-            {
-                AppLog.Warn("Preparación de Windows Defender: " + ex.Message);
-            }
+            // Va aparte para no retrasar el arranque de clamd si Defender tarda, y
+            // si falla se reintenta una vez a los 10 minutos.
+            Task<bool> defenderTask = PrepareDefenderAsync();
+            int defenderTicks = 0;
+            bool defenderRetried = false;
             try
             {
                 QuarantineStore.EnforceLimits(CurrentSettings);
@@ -132,6 +130,12 @@ namespace ClamGuard
                     {
                         quarantineTicks = 0;
                         QuarantineStore.EnforceLimits(CurrentSettings);
+                    }
+
+                    if (!defenderRetried && defenderTask.IsCompleted && ++defenderTicks >= 30)
+                    {
+                        defenderRetried = true;
+                        if (defenderTask.IsFaulted || !defenderTask.Result) defenderTask = PrepareDefenderAsync();
                     }
 
                     bool running = _clamd.EnsureRunning();
@@ -187,6 +191,22 @@ namespace ClamGuard
         /// cada 10 s. Es independiente de clamd y de la protección al acceder: activar,
         /// desactivar o cambiar carpetas no espera a que clamd arranque.
         /// </summary>
+        private Task<bool> PrepareDefenderAsync()
+        {
+            return Task.Run(delegate
+            {
+                try
+                {
+                    return Defender.Prepare(CurrentSettings, null);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("Preparación de Windows Defender: " + ex.Message);
+                    return false;
+                }
+            });
+        }
+
         private void SuperviseRansomware()
         {
             CancellationToken token = _stop.Token;

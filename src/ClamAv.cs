@@ -464,7 +464,10 @@ namespace ClamGuard
         public static bool IsBlockedByAntivirus(Exception ex)
         {
             if (!(ex is IOException)) return false;
-            int code = System.Runtime.InteropServices.Marshal.GetHRForException(ex) & 0xFFFF;
+            // HRESULT de Win32 (0x8007xxxx) con ERROR_VIRUS_INFECTED o ERROR_VIRUS_DELETED.
+            int hr = ex.HResult;
+            if ((hr & unchecked((int)0xFFFF0000)) != unchecked((int)0x80070000)) return false;
+            int code = hr & 0xFFFF;
             return code == 225 || code == 226;
         }
 

@@ -319,6 +319,20 @@ namespace ClamGuard
         private static readonly object EnsureSync = new object();
 
         /// <summary>
+        /// Se toma el mismo candado que EnsureActive: si estaba instalando o
+        /// arrancando el residente, la desinstalación espera a que termine.
+        /// </summary>
+        public static void BeginUninstall()
+        {
+            lock (EnsureSync) { Suppressed = true; }
+        }
+
+        public static void EndUninstall()
+        {
+            lock (EnsureSync) { Suppressed = false; }
+        }
+
+        /// <summary>
         /// La protección residente se activa sola: al abrir ClamGuard se instala
         /// el servicio si falta y se arranca si está detenido. Solo cuando ClamAV
         /// ya está instalado (instalarlo es una descarga grande que se ofrece aparte).

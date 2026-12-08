@@ -2309,8 +2309,8 @@ namespace ClamGuard
                     "ClamAV es software libre de Cisco Talos. ClamGuard no incluye el motor ni " +
                     "las firmas: los descarga desde sus fuentes oficiales.\n\n" +
                     "Mientras el residente está activo, ClamGuard muestra un icono en el área de " +
-                    "notificación y añade exclusiones para sus carpetas en Windows Defender. Si activas la " +
-                    "opción en Configuración, también lo pausa y lo reactiva al detener el residente.";
+                    "notificación. Windows Defender sigue protegiendo el equipo a la vez: ClamGuard solo " +
+                    "excluye sus carpetas internas y sus programas para no analizarse dos veces.";
                 body.Font = Theme.Ui(9f, FontStyle.Regular);
                 body.ForeColor = Theme.TextSecondary;
                 body.BackColor = Theme.Surface;

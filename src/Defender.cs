@@ -23,7 +23,7 @@ namespace ClamGuard
     }
 
     /// <summary>
-    /// Marca que indica que ClamGuard pausó Windows Defender y debe reactivarlo.
+    /// Marca de versiones anteriores, que podían pausar Windows Defender: si existe, se reactiva.
     /// </summary>
     [DataContract]
     public sealed class DefenderMarker
@@ -238,7 +238,6 @@ namespace ClamGuard
         {
             lock (Sync)
             {
-                AddExclusions(settings, log);
                 DefenderMarker existing = LoadMarker();
                 if (existing != null)
                 {
@@ -247,7 +246,10 @@ namespace ClamGuard
                 }
                 DefenderStatus status = Query();
                 Emit(log, LogLevel.Info, "Windows Defender: " + Describe(status) + ".");
-                return true;
+                // Sin Defender (no instalado o sustituido por otro antivirus) no hay
+                // exclusiones que poner, y no se lanza PowerShell para intentarlo.
+                if (status == null || !status.Present) return true;
+                return AddExclusions(settings, log);
             }
         }
 
@@ -270,10 +272,13 @@ namespace ClamGuard
                 }
 
                 bool set = EnableRealTime();
+                // La marca de una versión anterior se intenta una sola vez: si no
+                // surte efecto (protección contra alteraciones, otro antivirus o el
+                // usuario lo quiere así) no se insiste en cada arranque.
+                DeleteMarker();
                 if (set && WaitForRealTime(true, 4))
                 {
-                    DeleteMarker();
-                    Emit(log, LogLevel.Ok, "Windows Defender reactivado al detener la protección residente.");
+                    Emit(log, LogLevel.Ok, "Windows Defender reactivado.");
                     return true;
                 }
 
@@ -337,13 +342,30 @@ namespace ClamGuard
             };
             foreach (string dir in dirs) AddPath(plan.Paths, dir);
 
+            string[] engineExes = new string[] { "clamd.exe", "clamscan.exe", "clamdscan.exe", "freshclam.exe" };
             string clam = AppPaths.FindClamAvDirectory(settings == null ? null : settings.ClamAvDirectory);
             if (!string.IsNullOrEmpty(clam))
             {
-                foreach (string exe in new string[] { "clamd.exe", "clamscan.exe", "clamdscan.exe", "freshclam.exe" })
+                foreach (string exe in engineExes)
                 {
                     string full = Path.Combine(clam, exe);
                     if (forRemoval || File.Exists(full)) AddPath(plan.Processes, full);
+                }
+            }
+            if (forRemoval)
+            {
+                // Al retirar no quedan exclusiones huérfanas: también las de otras
+                // ubicaciones de ClamAV (una carpeta anterior o un motor ya borrado).
+                List<string> dirs2 = new List<string>();
+                try { dirs2.AddRange(AppPaths.ClamAvCandidates()); } catch { }
+                if (settings != null && !string.IsNullOrEmpty(settings.ClamAvDirectory)) dirs2.Add(settings.ClamAvDirectory);
+                foreach (string dir in dirs2)
+                {
+                    if (string.IsNullOrEmpty(dir)) continue;
+                    foreach (string exe in engineExes)
+                    {
+                        try { AddPath(plan.Processes, Path.Combine(dir, exe)); } catch { }
+                    }
                 }
             }
             if (forRemoval || IsInstalledAppSafeToExclude())
@@ -359,7 +381,7 @@ namespace ClamGuard
             return plan;
         }
 
-        private static void AddExclusions(AppSettings settings, Action<LogLevel, string> log)
+        private static bool AddExclusions(AppSettings settings, Action<LogLevel, string> log)
         {
             try
             {
@@ -371,21 +393,33 @@ namespace ClamGuard
                     try { Directory.CreateDirectory(dir); } catch { }
                 }
                 string error;
-                ApplyPreference("Remove", plan.LegacyPaths, null, out error);
-                if (ApplyPreference("Add", plan.Paths, plan.Processes, out error))
+                // Primero se añaden las nuevas: si Defender no las acepta, se dejan
+                // las antiguas para no quedarse sin ninguna.
+                if (!ApplyPreference("Add", plan.Paths, plan.Processes, out error))
                 {
-                    Emit(log, LogLevel.Info,
-                        "Windows Defender: exclusiones al día (" + plan.Paths.Count + " carpetas internas y " +
-                        plan.Processes.Count + " programas de ClamGuard y ClamAV).");
+                    Emit(log, LogLevel.Warn, "Windows Defender no aceptó las exclusiones: " + error);
+                    return false;
                 }
-                else
+                Emit(log, LogLevel.Info,
+                    "Windows Defender: exclusiones al día (" + plan.Paths.Count + " carpetas internas y " +
+                    plan.Processes.Count + " programas de ClamGuard y ClamAV).");
+
+                // Las exclusiones amplias de versiones anteriores se retiran una sola
+                // vez: si el usuario las vuelve a poner a mano, se respetan.
+                if (!StateStore.Load().LegacyDefenderExclusionsRemoved)
                 {
-                    Emit(log, LogLevel.Info, "Windows Defender no aceptó las exclusiones: " + error);
+                    string legacyError;
+                    if (ApplyPreference("Remove", plan.LegacyPaths, null, out legacyError))
+                        StateStore.Mutate(delegate(AppState s) { s.LegacyDefenderExclusionsRemoved = true; });
+                    else
+                        Emit(log, LogLevel.Warn, "No se pudieron retirar las exclusiones antiguas de Windows Defender: " + legacyError);
                 }
+                return true;
             }
             catch (Exception ex)
             {
-                Emit(log, LogLevel.Info, "No se pudieron añadir exclusiones a Windows Defender: " + ex.Message);
+                Emit(log, LogLevel.Warn, "No se pudieron añadir exclusiones a Windows Defender: " + ex.Message);
+                return false;
             }
         }
 
@@ -394,7 +428,7 @@ namespace ClamGuard
         /// (también las de versiones anteriores). Se usa al desinstalar. Nunca
         /// lanza excepciones.
         /// </summary>
-        public static bool RemoveExclusions(AppSettings settings, bool includeEngineDir, Action<LogLevel, string> log)
+        public static bool RemoveExclusions(AppSettings settings, Action<LogLevel, string> log)
         {
             try
             {
@@ -436,13 +470,25 @@ namespace ClamGuard
                 {
                     if (hasPaths) args["ExclusionPath"] = paths.ToArray();
                     if (hasProcesses) args["ExclusionProcess"] = processes.ToArray();
-                    using (System.Management.ManagementBaseObject result = pref.InvokeMethod(method, args, null))
+                    // El proveedor de Defender puede colgarse al iniciar sesión: sin
+                    // límite, la llamada esperaría para siempre.
+                    System.Management.InvokeMethodOptions options = new System.Management.InvokeMethodOptions();
+                    options.Timeout = TimeSpan.FromSeconds(30);
+                    using (System.Management.ManagementBaseObject result = pref.InvokeMethod(method, args, options))
                     {
                         object rv = result == null ? null : result["ReturnValue"];
                         if (rv == null || Convert.ToInt64(rv, CultureInfo.InvariantCulture) == 0) return true;
                         error = "WMI devolvió " + rv;
                     }
                 }
+            }
+            catch (System.Management.ManagementException ex)
+            {
+                error = ex.Message;
+                // Defender no está instalado: PowerShell tampoco podría hacerlo.
+                if (ex.ErrorCode == System.Management.ManagementStatus.InvalidNamespace ||
+                    ex.ErrorCode == System.Management.ManagementStatus.InvalidClass)
+                    return false;
             }
             catch (Exception ex)
             {
@@ -656,6 +702,19 @@ namespace ClamGuard
     /// </summary>
     public static class DefenderPaths
     {
+        // Se consulta por cada archivo analizado: las raíces se calculan una vez.
+        private static string[] _cachedRoots;
+
+        private static string[] CachedRoots
+        {
+            get
+            {
+                string[] roots = _cachedRoots;
+                if (roots == null) _cachedRoots = roots = Roots().ToArray();
+                return roots;
+            }
+        }
+
         public static List<string> Roots()
         {
             List<string> roots = new List<string>();
@@ -683,7 +742,7 @@ namespace ClamGuard
             if (string.IsNullOrEmpty(path)) return false;
             try
             {
-                foreach (string root in Roots())
+                foreach (string root in CachedRoots)
                     if (AppPaths.IsUnder(path, root)) return true;
             }
             catch

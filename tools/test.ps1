@@ -249,6 +249,17 @@ Check 'Error 225 (virus detectado) cuenta como bloqueo de antivirus' ([ClamGuard
 Check 'Error 226 (virus eliminado) cuenta como bloqueo de antivirus' ([ClamGuard.ClamAv]::IsBlockedByAntivirus((New-Object IO.IOException('x', -2147024670))))
 Check 'Un archivo en uso no es bloqueo de antivirus' (-not [ClamGuard.ClamAv]::IsBlockedByAntivirus((New-Object IO.IOException('x', -2147024864))))
 Check 'Acceso denegado no es bloqueo de antivirus' (-not [ClamGuard.ClamAv]::IsBlockedByAntivirus((New-Object UnauthorizedAccessException('x'))))
+Check 'Un 225 sin HRESULT de Win32 no es bloqueo de antivirus' (-not [ClamGuard.ClamAv]::IsBlockedByAntivirus((New-Object IO.IOException('x', 225))))
+$rmPlan = [ClamGuard.Defender]::BuildExclusionPlan((New-Object ClamGuard.AppSettings), $true)
+$candClamd = @([ClamGuard.AppPaths]::ClamAvCandidates() | ForEach-Object { Join-Path $_ 'clamd.exe' })
+Check 'Al retirar se incluyen los procesos de todas las ubicaciones de ClamAV' (@($candClamd | Where-Object { $rmPlan.Processes -contains $_ }).Count -eq $candClamd.Count)
+[ClamGuard.ResidentService]::BeginUninstall()
+$supOn = [ClamGuard.ResidentService]::Suppressed
+[ClamGuard.ResidentService]::EndUninstall()
+Check 'La desinstalacion bloquea y luego libera el residente' ($supOn -and (-not [ClamGuard.ResidentService]::Suppressed))
+[ClamGuard.StateStore]::Mutate([Action[ClamGuard.AppState]]{ param($s) $s.LegacyDefenderExclusionsRemoved = $true })
+Check 'Las exclusiones antiguas se retiran una sola vez (estado guardado)' ([ClamGuard.StateStore]::Load().LegacyDefenderExclusionsRemoved)
+Check 'Acerca de ya no habla de pausar Defender' (-not ([IO.File]::ReadAllText($Exe, [Text.Encoding]::Unicode) -match 'lo pausa y lo reactiva'))
 $applyLog = New-Object System.Collections.Generic.List[string]
 $logger = [Action[ClamGuard.LogLevel, string]]{ param($l, $m) $applyLog.Add("$l|$m") }
 [ClamGuard.ThreatActions]::Apply((New-Object ClamGuard.AppSettings), (Join-Path $work 'no-existe.exe'), 'Win.Test.X', $logger)

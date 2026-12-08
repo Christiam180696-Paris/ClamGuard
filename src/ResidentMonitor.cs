@@ -536,6 +536,16 @@ namespace ClamGuard
             return (int)Math.Min(MaxQuietMilliseconds, quiet);
         }
 
+        private bool RecentlyScanned(string path)
+        {
+            lock (_sync)
+            {
+                RecentScan recent;
+                return _recentScans.TryGetValue(path, out recent) &&
+                    (DateTime.UtcNow - recent.LastUtc).TotalSeconds <= RecentScanWindowSeconds;
+            }
+        }
+
         private void NoteScanned(string path)
         {
             DateTime now = DateTime.UtcNow;
@@ -599,8 +609,12 @@ namespace ClamGuard
             {
                 // Windows Defender ya lo bloqueó al abrirlo: está gestionado, no hay
                 // que reintentar ni dar el motor por caído.
-                AppLog.Info("Windows Defender ya ha bloqueado este archivo: " + path);
-                ThreatHistory.Add(path, "Bloqueado por Windows Defender", "gestionado por Windows Defender", string.Empty);
+                // Cada evento del mismo archivo no añade otra línea al historial.
+                if (!RecentlyScanned(path))
+                {
+                    AppLog.Info("Windows Defender ya ha bloqueado este archivo: " + path);
+                    ThreatHistory.Add(path, "Bloqueado por Windows Defender", "gestionado por Windows Defender", string.Empty);
+                }
                 NoteScanned(path);
                 return true;
             }
