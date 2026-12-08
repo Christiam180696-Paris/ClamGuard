@@ -77,12 +77,18 @@ añade una segunda opinión con las firmas de ClamAV.
 
 Para que no se estorben, cuando arranca el servicio residente ClamGuard:
 
-1. Añade **exclusiones** en Windows Defender para sus propias carpetas de datos,
-   cuarentena, firmas y para la carpeta de instalación de ClamAV. Así Defender no
-   vuelve a analizar los archivos internos de ClamGuard. La carpeta donde está
-   `ClamGuard.exe` solo se excluye si está dentro de *Archivos de programa*: si
-   lo ejecutas desde Descargas o el Escritorio, esa carpeta **no** se excluye
-   (y se retira la exclusión que añadían versiones anteriores).
+1. Añade **exclusiones** en Windows Defender solo para lo imprescindible:
+   - sus carpetas internas: firmas (`db`), motor (`engine`), temporales (`temp`),
+     cuarentena cifrada (`quarantine`) e IOC (`iocs`);
+   - los programas `clamd.exe`, `clamscan.exe`, `clamdscan.exe` y `freshclam.exe`
+     de ClamAV y el `ClamGuard.exe` instalado en *Archivos de programa*, para que
+     Defender no vuelva a analizar lo que ClamGuard ya está analizando.
+
+   **No** se excluyen la carpeta de descargas ni la del programa: ahí llegan
+   ejecutables que Defender debe revisar. Las exclusiones más amplias de versiones
+   anteriores (toda la carpeta de datos, la de ClamAV o la de ClamGuard) se
+   retiran. Las exclusiones se aplican por WMI, sin PowerShell oculto, y la
+   desinstalación las retira todas.
 2. Si una **versión anterior** de ClamGuard dejó Defender en pausa (la opción
    «Pausar Windows Defender» ya no existe), lo **reactiva** y borra la marca
    `defender-state.json`. La interfaz hace lo mismo al arrancar si el servicio

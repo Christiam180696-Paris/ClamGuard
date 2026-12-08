@@ -499,15 +499,12 @@ namespace ClamGuard
                         report.AddDone("Windows Defender restaurado si estaba en pausa.");
                     }
 
-                    if (options.RemoveEngine || options.RemoveData ||
-                        options.RemoveQuarantine || options.RemoveAppFiles)
-                    {
-                        if (Defender.RemoveExclusions(settings, options.RemoveEngine, log))
-                            report.AddDone("Exclusiones de ClamGuard retiradas de Windows Defender.");
-                        else
-                            report.AddWarning("No se pudieron retirar todas las exclusiones de Windows Defender. " +
-                                "Puedes quitarlas manualmente en Seguridad de Windows.");
-                    }
+                    // Siempre: no deben quedar exclusiones de un programa que ya no está.
+                    if (Defender.RemoveExclusions(settings, options.RemoveEngine, log))
+                        report.AddDone("Exclusiones de ClamGuard retiradas de Windows Defender.");
+                    else
+                        report.AddWarning("No se pudieron retirar todas las exclusiones de Windows Defender. " +
+                            "Puedes quitarlas manualmente en Seguridad de Windows.");
                 }
 
                 if (Abort(report, token)) return report;

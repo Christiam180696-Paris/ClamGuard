@@ -312,49 +312,75 @@ namespace ClamGuard
         // Exclusiones y preferencias
         // ------------------------------------------------------------------
 
+        /// <summary>
+        /// Qué excluye ClamGuard de Windows Defender. Solo carpetas internas que
+        /// Defender no necesita vigilar (firmas, cuarentena cifrada, temporales,
+        /// IOC) y los procesos de ClamAV y ClamGuard de Archivos de programa, para
+        /// que un análisis no se haga dos veces. Nunca la carpeta de descargas ni
+        /// la del programa: ahí llegan ejecutables que Defender debe revisar.
+        /// </summary>
+        public sealed class ExclusionPlan
+        {
+            public List<string> Paths = new List<string>();
+            public List<string> Processes = new List<string>();
+            /// <summary>Exclusiones de versiones anteriores que se retiran.</summary>
+            public List<string> LegacyPaths = new List<string>();
+        }
+
+        public static ExclusionPlan BuildExclusionPlan(AppSettings settings, bool forRemoval)
+        {
+            ExclusionPlan plan = new ExclusionPlan();
+            string[] dirs = new string[]
+            {
+                AppPaths.DatabaseDir, AppPaths.EngineDir, AppPaths.TempDir, AppPaths.QuarantineDir,
+                Path.Combine(AppPaths.DataDir, "iocs")
+            };
+            foreach (string dir in dirs) AddPath(plan.Paths, dir);
+
+            string clam = AppPaths.FindClamAvDirectory(settings == null ? null : settings.ClamAvDirectory);
+            if (!string.IsNullOrEmpty(clam))
+            {
+                foreach (string exe in new string[] { "clamd.exe", "clamscan.exe", "clamdscan.exe", "freshclam.exe" })
+                {
+                    string full = Path.Combine(clam, exe);
+                    if (forRemoval || File.Exists(full)) AddPath(plan.Processes, full);
+                }
+            }
+            if (forRemoval || IsInstalledAppSafeToExclude())
+                AddPath(plan.Processes, Deployment.InstalledExe);
+
+            // Antes se excluían la carpeta de datos entera (con las descargas), la de
+            // ClamAV y la del programa: demasiado amplio, se retira.
+            AddPath(plan.LegacyPaths, AppPaths.DataDir);
+            if (!string.IsNullOrEmpty(clam)) AddPath(plan.LegacyPaths, clam);
+            AddPath(plan.LegacyPaths, Deployment.InstallDir);
+            string legacyApp = LegacyAppDirExclusion();
+            if (legacyApp != null) AddPath(plan.LegacyPaths, legacyApp);
+            return plan;
+        }
+
         private static void AddExclusions(AppSettings settings, Action<LogLevel, string> log)
         {
             try
             {
-                List<string> paths = CollectExclusionPaths(settings, true, false);
-                if (paths.Count == 0) return;
-                string legacy = LegacyAppDirExclusion();
-
-                StringBuilder script = new StringBuilder();
-                script.AppendLine("$ErrorActionPreference = 'Stop'");
-                script.Append("$paths = @(");
-                for (int i = 0; i < paths.Count; i++)
+                ExclusionPlan plan = BuildExclusionPlan(settings, false);
+                // Las carpetas que aún no existen se crean: Defender acepta la ruta
+                // igualmente, pero así se evita excluir rutas que nunca se usarán.
+                foreach (string dir in plan.Paths)
                 {
-                    if (i > 0) script.Append(", ");
-                    script.Append(PsQuote(paths[i]));
+                    try { Directory.CreateDirectory(dir); } catch { }
                 }
-                script.AppendLine(")");
-                if (legacy != null)
-                {
-                    // Versiones anteriores excluían la carpeta del ejecutable (por
-                    // ejemplo, Descargas). Se retira esa exclusión peligrosa.
-                    script.AppendLine("try { Remove-MpPreference -ExclusionPath " + PsQuote(legacy) + " -ErrorAction Stop } catch { }");
-                }
-                script.AppendLine("try {");
-                script.AppendLine("  Add-MpPreference -ExclusionPath $paths -ErrorAction Stop");
-                script.AppendLine("  'EXCLUSIONS=OK'");
-                script.AppendLine("} catch {");
-                script.AppendLine("  'EXCLUSIONS=ERR ' + ($_.Exception.Message -replace \"`r|`n\", ' ')");
-                script.AppendLine("}");
-
-                string output;
                 string error;
-                int code;
-                RunScript(script.ToString(), out output, out error, out code);
-                string result = ParseText(output, "EXCLUSIONS");
-                if (string.Equals(result, "OK", StringComparison.OrdinalIgnoreCase))
+                ApplyPreference("Remove", plan.LegacyPaths, null, out error);
+                if (ApplyPreference("Add", plan.Paths, plan.Processes, out error))
                 {
                     Emit(log, LogLevel.Info,
-                        "Windows Defender: exclusiones añadidas para las carpetas de ClamGuard y ClamAV.");
+                        "Windows Defender: exclusiones al día (" + plan.Paths.Count + " carpetas internas y " +
+                        plan.Processes.Count + " programas de ClamGuard y ClamAV).");
                 }
-                else if (!string.IsNullOrEmpty(result))
+                else
                 {
-                    Emit(log, LogLevel.Info, "Windows Defender no aceptó las exclusiones: " + result);
+                    Emit(log, LogLevel.Info, "Windows Defender no aceptó las exclusiones: " + error);
                 }
             }
             catch (Exception ex)
@@ -364,46 +390,24 @@ namespace ClamGuard
         }
 
         /// <summary>
-        /// Retira las exclusiones que ClamGuard añadió a Windows Defender. Se
-        /// usa al desinstalar para no dejar rastros. Nunca lanza excepciones.
+        /// Retira todas las exclusiones que ClamGuard añadió a Windows Defender
+        /// (también las de versiones anteriores). Se usa al desinstalar. Nunca
+        /// lanza excepciones.
         /// </summary>
         public static bool RemoveExclusions(AppSettings settings, bool includeEngineDir, Action<LogLevel, string> log)
         {
             try
             {
-                List<string> paths = CollectExclusionPaths(settings, includeEngineDir, true);
-                if (paths.Count == 0) return true;
-
-                StringBuilder script = new StringBuilder();
-                script.AppendLine("$ErrorActionPreference = 'Stop'");
-                script.Append("$paths = @(");
-                for (int i = 0; i < paths.Count; i++)
-                {
-                    if (i > 0) script.Append(", ");
-                    script.Append(PsQuote(paths[i]));
-                }
-                script.AppendLine(")");
-                script.AppendLine("try {");
-                script.AppendLine("  Remove-MpPreference -ExclusionPath $paths -ErrorAction Stop");
-                script.AppendLine("  'EXCLUSIONS=OK'");
-                script.AppendLine("} catch {");
-                script.AppendLine("  'EXCLUSIONS=ERR ' + ($_.Exception.Message -replace \"`r|`n\", ' ')");
-                script.AppendLine("}");
-
-                string output;
+                ExclusionPlan plan = BuildExclusionPlan(settings, true);
+                List<string> paths = new List<string>(plan.Paths);
+                foreach (string p in plan.LegacyPaths) AddPath(paths, p);
                 string error;
-                int code;
-                RunScript(script.ToString(), out output, out error, out code);
-                string result = ParseText(output, "EXCLUSIONS");
-                if (string.Equals(result, "OK", StringComparison.OrdinalIgnoreCase))
+                if (ApplyPreference("Remove", paths, plan.Processes, out error))
                 {
                     Emit(log, LogLevel.Info, "Windows Defender: exclusiones de ClamGuard retiradas.");
                     return true;
                 }
-                if (!string.IsNullOrEmpty(result))
-                {
-                    Emit(log, LogLevel.Warn, "Windows Defender no retiró las exclusiones: " + result);
-                }
+                Emit(log, LogLevel.Warn, "Windows Defender no retiró las exclusiones: " + error);
                 return false;
             }
             catch (Exception ex)
@@ -413,18 +417,75 @@ namespace ClamGuard
             }
         }
 
-        private static List<string> CollectExclusionPaths(AppSettings settings, bool includeEngineDir, bool forRemoval)
+        /// <summary>
+        /// Añade o retira exclusiones con los métodos WMI de MSFT_MpPreference, sin
+        /// lanzar PowerShell oculto (un patrón que los antivirus vigilan). Si WMI
+        /// falla se recurre a Add-MpPreference / Remove-MpPreference.
+        /// </summary>
+        private static bool ApplyPreference(string method, List<string> paths, List<string> processes, out string error)
         {
-            List<string> paths = new List<string>();
-            AddDirectory(paths, AppPaths.DataDir);
-            if (includeEngineDir)
-                AddDirectory(paths, AppPaths.FindClamAvDirectory(settings == null ? null : settings.ClamAvDirectory));
-            // La carpeta del programa solo se excluye si está en Archivos de
-            // programa: si ClamGuard.exe está en Descargas o en el Escritorio,
-            // excluirla dejaría esa carpeta sin vigilancia de Defender.
-            if (forRemoval || IsAppDirSafeToExclude())
-                AddDirectory(paths, AppPaths.AppDir);
-            return paths;
+            error = string.Empty;
+            bool hasPaths = paths != null && paths.Count > 0;
+            bool hasProcesses = processes != null && processes.Count > 0;
+            if (!hasPaths && !hasProcesses) return true;
+            try
+            {
+                using (System.Management.ManagementClass pref = new System.Management.ManagementClass(
+                    DefenderWmiNamespace, "MSFT_MpPreference", null))
+                using (System.Management.ManagementBaseObject args = pref.GetMethodParameters(method))
+                {
+                    if (hasPaths) args["ExclusionPath"] = paths.ToArray();
+                    if (hasProcesses) args["ExclusionProcess"] = processes.ToArray();
+                    using (System.Management.ManagementBaseObject result = pref.InvokeMethod(method, args, null))
+                    {
+                        object rv = result == null ? null : result["ReturnValue"];
+                        if (rv == null || Convert.ToInt64(rv, CultureInfo.InvariantCulture) == 0) return true;
+                        error = "WMI devolvió " + rv;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+
+            // Respaldo con PowerShell.
+            StringBuilder script = new StringBuilder();
+            script.AppendLine("$ErrorActionPreference = 'Stop'");
+            script.AppendLine("try {");
+            script.Append("  " + method + "-MpPreference");
+            if (hasPaths) script.Append(" -ExclusionPath @(" + JoinQuoted(paths) + ")");
+            if (hasProcesses) script.Append(" -ExclusionProcess @(" + JoinQuoted(processes) + ")");
+            script.AppendLine(" -ErrorAction Stop");
+            script.AppendLine("  'EXCLUSIONS=OK'");
+            script.AppendLine("} catch {");
+            script.AppendLine("  'EXCLUSIONS=ERR ' + ($_.Exception.Message -replace \"`r|`n\", ' ')");
+            script.AppendLine("}");
+            string output;
+            string psError;
+            int code;
+            RunScript(script.ToString(), out output, out psError, out code);
+            string res = ParseText(output, "EXCLUSIONS");
+            if (string.Equals(res, "OK", StringComparison.OrdinalIgnoreCase)) return true;
+            error = string.IsNullOrEmpty(res) ? (error + " " + psError).Trim() : res;
+            return false;
+        }
+
+        private static string JoinQuoted(List<string> values)
+        {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < values.Count; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append(PsQuote(values[i]));
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsInstalledAppSafeToExclude()
+        {
+            return File.Exists(Deployment.InstalledExe) &&
+                SecureFs.IsTrustedExecutableDirectory(Deployment.InstallDir, "ClamGuard.exe");
         }
 
         private static bool IsAppDirSafeToExclude()
@@ -447,13 +508,12 @@ namespace ClamGuard
             catch { return null; }
         }
 
-        private static void AddDirectory(List<string> list, string path)
+        private static void AddPath(List<string> list, string path)
         {
             if (string.IsNullOrEmpty(path)) return;
             try
             {
                 string full = Path.GetFullPath(path).TrimEnd('\\');
-                if (!Directory.Exists(full)) return;
                 if (!AppPaths.ContainsPath(list, full)) list.Add(full);
             }
             catch

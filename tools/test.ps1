@@ -217,6 +217,18 @@ if (Get-Service WinDefend -ErrorAction SilentlyContinue) {
     Write-Host '  (Windows Defender no esta instalado: se omite)'
 }
 
+Section 'Exclusiones de Windows Defender'
+$plan = [ClamGuard.Defender]::BuildExclusionPlan((New-Object ClamGuard.AppSettings), $false)
+$data = [ClamGuard.AppPaths]::DataDir.TrimEnd('\')
+$expected = @('db', 'engine', 'temp', 'quarantine', 'iocs') | ForEach-Object { Join-Path $data $_ }
+Check 'Se excluyen solo las carpetas internas' (($plan.Paths.Count -eq 5) -and (@($expected | Where-Object { $plan.Paths -notcontains $_ }).Count -eq 0)) ($plan.Paths -join '; ')
+Check 'No se excluye la carpeta de datos entera' ($plan.Paths -notcontains $data)
+Check 'No se excluyen las descargas' (@($plan.Paths | Where-Object { $_ -like '*downloads*' }).Count -eq 0)
+Check 'La exclusion antigua de la carpeta de datos se retira' ($plan.LegacyPaths -contains $data)
+Check 'Sin ClamGuard instalado no se excluye el programa de prueba' (@($plan.Processes | Where-Object { $_ -like '*ClamGuard.Test.exe' }).Count -eq 0)
+$removal = [ClamGuard.Defender]::BuildExclusionPlan((New-Object ClamGuard.AppSettings), $true)
+Check 'Al desinstalar se retira la exclusion del programa instalado' (@($removal.Processes | Where-Object { $_ -like '*\ClamGuard\ClamGuard.exe' }).Count -eq 1)
+
 # --- Analisis programado --------------------------------------------------------
 Section 'Analisis programado'
 $s = New-Object ClamGuard.AppSettings
