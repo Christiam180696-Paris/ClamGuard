@@ -603,7 +603,7 @@ namespace ClamGuard
                             // descarga) no se anotan; sí el resto de mensajes.
                             if (clean.Length > 0 && clean.Length < 500 && !IsFreshclamProgress(clean)) log(clean);
                         }
-                    }, env);
+                    }, env, true);
 
                 result.ExitCode = proc.ExitCode;
                 result.Output = proc.Output + Environment.NewLine + proc.Error;

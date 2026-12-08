@@ -210,7 +210,7 @@ namespace ClamGuard
             env["TEMP"] = AppPaths.TempDir;
 
             ProcessResult proc = Proc.RunStreaming(exe, arguments.ToString(), dir, 0, token,
-                state.HandleLine, env);
+                state.HandleLine, env, true);
             state.Complete(proc, watch.Elapsed);
             FilterThreats(result, log);
 
@@ -675,7 +675,7 @@ namespace ClamGuard
                 Dictionary<string, string> env = new Dictionary<string, string>();
                 env["TMP"] = AppPaths.TempDir;
                 env["TEMP"] = AppPaths.TempDir;
-                ProcessResult proc = Proc.RunStreaming(exe, arguments.ToString(), dir, 0, token, state.HandleLine, env);
+                ProcessResult proc = Proc.RunStreaming(exe, arguments.ToString(), dir, 0, token, state.HandleLine, env, true);
                 state.Complete(proc, watch.Elapsed);
                 FilterThreats(result, log);
                 result.Canceled = proc.Canceled;

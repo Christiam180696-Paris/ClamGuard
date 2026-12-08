@@ -70,6 +70,17 @@ namespace ClamGuard
         }
 
         /// <summary>
+        /// Prioridad por debajo de la normal para los procesos del motor, para que
+        /// los análisis cedan la CPU al trabajo del usuario. Si el proceso ya
+        /// terminó o no se permite cambiarla, se ignora.
+        /// </summary>
+        public static void LowerPriority(Process process)
+        {
+            try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
+            catch { }
+        }
+
+        /// <summary>
         /// Ejecuta un proceso sin ventana y captura la salida línea a línea.
         /// Se consideran fin de línea tanto LF como CR (freshclam usa CR para el progreso).
         /// </summary>
@@ -80,7 +91,8 @@ namespace ClamGuard
             int timeoutMs,
             CancellationToken token,
             Action<string, bool> onLine,
-            IDictionary<string, string> environment)
+            IDictionary<string, string> environment,
+            bool lowPriority = false)
         {
             ProcessResult result = new ProcessResult();
             Stopwatch watch = Stopwatch.StartNew();
@@ -112,6 +124,7 @@ namespace ClamGuard
                 process.StartInfo = psi;
                 if (!process.Start())
                     throw new InvalidOperationException("No se pudo iniciar " + exe);
+                if (lowPriority) LowerPriority(process);
 
                 outThread = new Thread(delegate()
                 {

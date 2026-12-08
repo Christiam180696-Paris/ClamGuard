@@ -77,7 +77,8 @@ namespace ClamGuard
                         // o recargando firmas). No se lanza otro clamd encima: se espera
                         // y solo se reinicia tras varios fallos seguidos.
                         _unresponsiveChecks++;
-                        if (_unresponsiveChecks < 4) return false;
+                        // Con prioridad baja una recarga puede tardar más: margen de ~2 min.
+                        if (_unresponsiveChecks < 6) return false;
                         AppLog.Warn("clamd no responde desde hace rato; se reinicia.");
                         KillProcess();
                     }
@@ -159,6 +160,7 @@ namespace ClamGuard
                         AppLog.Error("No se pudo iniciar clamd.exe.");
                         return false;
                     }
+                    Proc.LowerPriority(process);
                 }
                 _process = process;
                 _owned = true;
@@ -175,7 +177,7 @@ namespace ClamGuard
 
             EngineHealth.Report(EngineHealth.Starting, string.Empty);
             AppLog.Info("Esperando a que clamd cargue la base de firmas...");
-            if (ClamAv.WaitForClamd(port, 180000, _token) && ClamdTrust.IsTrusted(port))
+            if (ClamAv.WaitForClamd(port, 300000, _token) && ClamdTrust.IsTrusted(port))
             {
                 AppLog.Ok("clamd listo en el puerto " + port + ".");
                 _reportedExternal = false;

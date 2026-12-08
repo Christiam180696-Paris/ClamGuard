@@ -132,6 +132,8 @@ namespace ClamGuard
         private const int LOGON32_PROVIDER_DEFAULT = 0;
         private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
         private const uint CREATE_NO_WINDOW = 0x08000000;
+        // El motor nace con prioridad baja: cede la CPU al trabajo del usuario.
+        private const uint BELOW_NORMAL_PRIORITY_CLASS = 0x00004000;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct STARTUPINFO
@@ -186,7 +188,7 @@ namespace ClamGuard
                 StringBuilder cmd = new StringBuilder(Cmd.Quote(exe) + " " + arguments);
                 PROCESS_INFORMATION pi;
                 if (!CreateProcessAsUserW(token, exe, cmd, IntPtr.Zero, IntPtr.Zero, false,
-                    CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, env, workingDirectory, ref si, out pi))
+                    CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, env, workingDirectory, ref si, out pi))
                 {
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "No se pudo iniciar el motor con LocalService");
                 }
