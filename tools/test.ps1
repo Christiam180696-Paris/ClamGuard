@@ -204,6 +204,17 @@ if ($xmlOk) {
 }
 Check 'Una tarea de inicio por usuario' ([ClamGuard.Deployment]::TrayTaskNameFor($sid) -eq "ClamGuard Bandeja ($sid)")
 
+Section 'Deteccion de Windows Defender'
+if (Get-Service WinDefend -ErrorAction SilentlyContinue) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $ds = [ClamGuard.Defender]::Query()
+    $sw.Stop()
+    Check 'Defender instalado se detecta como presente' ($ds.Available -and $ds.Present) ([ClamGuard.Defender]::Describe($ds))
+    Check 'La consulta de Defender tarda menos de 15 s' ($sw.ElapsedMilliseconds -lt 15000) ("$($sw.ElapsedMilliseconds) ms")
+} else {
+    Write-Host '  (Windows Defender no esta instalado: se omite)'
+}
+
 # --- Analisis programado --------------------------------------------------------
 Section 'Analisis programado'
 $s = New-Object ClamGuard.AppSettings

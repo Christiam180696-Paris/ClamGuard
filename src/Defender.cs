@@ -66,7 +66,87 @@ namespace ClamGuard
             return SystemTools.Resolve("powershell.exe");
         }
 
+        /// <summary>
+        /// Consulta el estado de Defender. Primero por WMI, dentro del propio
+        /// proceso (unos segundos), y solo si falla con PowerShell: este puede
+        /// tardar más de 20 s al iniciar sesión y, si se agotaba el tiempo,
+        /// ClamGuard decía que Defender no estaba en el equipo.
+        /// </summary>
         public static DefenderStatus Query()
+        {
+            DefenderStatus wmi = QueryWmi();
+            if (wmi != null) return wmi;
+            return QueryPowerShell();
+        }
+
+        private const string DefenderWmiNamespace = @"root\Microsoft\Windows\Defender";
+
+        private static DefenderStatus QueryWmi()
+        {
+            try
+            {
+                System.Management.ManagementScope scope = new System.Management.ManagementScope(DefenderWmiNamespace);
+                scope.Options.Timeout = TimeSpan.FromSeconds(30);
+                System.Management.ObjectQuery query = new System.Management.ObjectQuery(
+                    "SELECT RealTimeProtectionEnabled, AntivirusEnabled, IsTamperProtected FROM MSFT_MpComputerStatus");
+                System.Management.EnumerationOptions options = new System.Management.EnumerationOptions();
+                options.Timeout = TimeSpan.FromSeconds(30);
+                options.ReturnImmediately = false;
+                using (System.Management.ManagementObjectSearcher searcher =
+                    new System.Management.ManagementObjectSearcher(scope, query, options))
+                using (System.Management.ManagementObjectCollection results = searcher.Get())
+                {
+                    foreach (System.Management.ManagementBaseObject o in results)
+                    {
+                        using (o)
+                        {
+                            DefenderStatus status = new DefenderStatus();
+                            status.Available = true;
+                            status.Present = true;
+                            status.RealTimeEnabled = WmiBool(o, "RealTimeProtectionEnabled");
+                            status.AntivirusEnabled = WmiBool(o, "AntivirusEnabled");
+                            status.TamperProtected = WmiBool(o, "IsTamperProtected");
+                            return status;
+                        }
+                    }
+                }
+                return null;
+            }
+            catch (System.Management.ManagementException ex)
+            {
+                // Sin el espacio de nombres de Defender, de verdad no está instalado.
+                if (ex.ErrorCode == System.Management.ManagementStatus.InvalidNamespace ||
+                    ex.ErrorCode == System.Management.ManagementStatus.InvalidClass)
+                {
+                    DefenderStatus missing = new DefenderStatus();
+                    missing.Available = false;
+                    missing.Present = false;
+                    return missing;
+                }
+                AppLog.Warn("Consulta de Windows Defender por WMI: " + ex.Message);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Consulta de Windows Defender por WMI: " + ex.Message);
+                return null;
+            }
+        }
+
+        private static bool WmiBool(System.Management.ManagementBaseObject o, string name)
+        {
+            try
+            {
+                object value = o[name];
+                return value is bool && (bool)value;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static DefenderStatus QueryPowerShell()
         {
             DefenderStatus status = new DefenderStatus();
             string script =
@@ -100,6 +180,14 @@ namespace ClamGuard
             status.TamperProtected = ParseBool(output, "TAMPER");
             status.Error = ParseText(output, "ERROR");
             if (string.IsNullOrEmpty(status.Error) && code != 0) status.Error = (error ?? string.Empty).Trim();
+            if (output.IndexOf("AVAILABLE=", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                // PowerShell no respondió (tiempo agotado o fallo al arrancar): eso
+                // no significa que Defender falte, solo que no se pudo consultar.
+                status.Available = true;
+                status.Present = false;
+                if (string.IsNullOrEmpty(status.Error)) status.Error = "PowerShell no respondió a tiempo";
+            }
             return status;
         }
 

@@ -30,7 +30,8 @@ $references = @(
     'System.Runtime.Serialization.dll',
     'System.Security.dll',
     'System.Web.Extensions.dll',
-    'System.Configuration.Install.dll'
+    'System.Configuration.Install.dll',
+    'System.Management.dll'
 )
 
 $arguments = @(
