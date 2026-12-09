@@ -657,10 +657,62 @@ namespace ClamGuard
             using (SolidBrush brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, bounds);
             using (Pen pen = new Pen(Theme.Border))
                 e.Graphics.DrawLine(pen, bounds.Left, bounds.Bottom - 1, bounds.Right, bounds.Bottom - 1);
-            Rectangle text = new Rectangle(bounds.X + Px(8), bounds.Y, Math.Max(0, bounds.Width - Px(16)), bounds.Height - 1);
+            int textLeft = bounds.X + Px(8);
+            if (CheckBoxes && e.ColumnIndex == 0) textLeft = PaintCheckBox(e.Graphics, e.Item, e.ItemIndex, bounds) + Px(10);
+            Rectangle text = new Rectangle(textLeft, bounds.Y, Math.Max(0, bounds.Right - Px(8) - textLeft), bounds.Height - 1);
             HorizontalAlignment align = e.Header != null ? e.Header.TextAlign : HorizontalAlignment.Left;
             string value = e.SubItem != null ? e.SubItem.Text : e.Item.Text;
             TextRenderer.DrawText(e.Graphics, value, font ?? Font, text, fore, Align(align));
+        }
+
+        /// <summary>
+        /// Casilla con el estilo de la aplicacion (con CheckBoxes): se dibuja donde
+        /// la lista tiene la suya, a la izquierda del icono, para que el clic y la
+        /// barra espaciadora la marquen como siempre. Devuelve su borde derecho.
+        /// </summary>
+        private int PaintCheckBox(Graphics g, ListViewItem item, int index, Rectangle bounds)
+        {
+            int size = Px(16);
+            int left = bounds.X + Px(8);
+            int right = left + size;
+            try
+            {
+                Rectangle icon = GetItemRect(index, ItemBoundsPortion.Icon);
+                // La casilla nativa ocupa el hueco entre el inicio de la fila y el icono.
+                if (icon.Left - bounds.X >= size)
+                {
+                    left = bounds.X + (icon.Left - bounds.X - size) / 2;
+                    right = Math.Max(left + size, icon.Right);
+                }
+            }
+            catch (ArgumentException) { }
+            Rectangle box = new Rectangle(left, bounds.Y + (bounds.Height - size) / 2, size, size);
+            bool on = item.Checked;
+            Color fill = on ? (Enabled ? Theme.Accent : Theme.TextMuted) : Theme.Surface;
+            Color border = on ? fill : (Enabled ? Theme.BorderStrong : Theme.Border);
+            SmoothingMode smoothing = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath path = Theme.RoundedRect(new Rectangle(box.X, box.Y, box.Width - 1, box.Height - 1), Px(4)))
+            {
+                using (SolidBrush brush = new SolidBrush(fill)) g.FillPath(brush, path);
+                using (Pen pen = new Pen(border, Math.Max(1f, Px(1)))) g.DrawPath(pen, path);
+            }
+            g.SmoothingMode = smoothing;
+            if (on)
+            {
+                using (Font check = new Font(Theme.IconFontName, size * 0.62f, FontStyle.Regular, GraphicsUnit.Pixel))
+                {
+                    TextRenderer.DrawText(g, Theme.GlyphCheck, check, box, Color.White, TextFormatFlags.HorizontalCenter |
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                }
+            }
+            return Math.Max(box.Right, right);
+        }
+
+        protected override void OnItemChecked(ItemCheckedEventArgs e)
+        {
+            base.OnItemChecked(e);
+            if (e.Item != null && e.Item.ListView == this) Invalidate(e.Item.Bounds);
         }
 
         // Con FullRowSelect y dibujo propio, al pasar el raton la lista repinta

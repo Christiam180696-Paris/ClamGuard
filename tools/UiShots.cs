@@ -137,6 +137,7 @@ namespace ClamGuard
                 saved += ShootIoc(form, outDir, suffix);
                 saved += ShootAudit(form, outDir, suffix);
                 saved += ShootHistory(form, outDir, suffix);
+                saved += ShootTools(form, outDir, suffix);
                 saved += ShootAbout(form, outDir, suffix);
             }
             finally
@@ -429,6 +430,66 @@ namespace ClamGuard
             e.Mask = mask;
             e.Process = process;
             return e;
+        }
+
+        /// <summary>
+        /// Pagina Herramientas sin analizar, con un analisis de ejemplo (no se
+        /// analiza ni se limpia el equipo de verdad), con el resultado de una
+        /// limpieza y con otra operacion en curso.
+        /// </summary>
+        private static int ShootTools(MainForm form, string outDir, string suffix)
+        {
+            int saved = 0;
+            try { File.Delete(AppPaths.ToolResultsFile); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            form.NavigateTo("tools", false);
+            ToolsPage page = form.Pages.Current as ToolsPage;
+            if (page == null) throw new InvalidOperationException("No se abrio la pagina Herramientas.");
+            page.OnPageShown();
+            Pump(400);
+            Save(form, outDir, "herramientas-inicial-" + suffix); saved++;
+
+            ToolResultStore.SaveCleanup(DateTime.UtcNow.AddDays(-3), 1288490189L);
+            page.OnPageShown();
+            List<CleanupCategory> categories = new List<CleanupCategory>();
+            categories.Add(SampleCategory(CleanupKind.WindowsTemp, 412316860L, 1834));
+            categories.Add(SampleCategory(CleanupKind.UserTemp, 905969664L, 5210));
+            categories.Add(SampleCategory(CleanupKind.RecycleBin, 2254857830L, 0));
+            categories.Add(SampleCategory(CleanupKind.UpdateCache, 1717986918L, 312));
+            categories.Add(SampleCategory(CleanupKind.Thumbnails, 52428800L, 4));
+            categories.Add(SampleCategory(CleanupKind.ErrorReports, 8912896L, 27));
+            page.ShowCategories(categories);
+            Pump(400);
+            Save(form, outDir, "herramientas-analizado-" + suffix); saved++;
+
+            CleanupSummary summary = new CleanupSummary();
+            summary.BytesFreed = 3072000000L;
+            summary.FilesDeleted = 7350;
+            summary.FilesSkipped = 12;
+            page.ShowCleanupResult(summary);
+            Pump(300);
+            Save(form, outDir, "herramientas-resultado-" + suffix); saved++;
+
+            page.SetAppBusy(true);
+            Pump(300);
+            Save(form, outDir, "herramientas-ocupado-" + suffix); saved++;
+            page.SetAppBusy(false);
+
+            try { File.Delete(AppPaths.ToolResultsFile); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return saved;
+        }
+
+        private static CleanupCategory SampleCategory(CleanupKind kind, long bytes, int files)
+        {
+            CleanupCategory cat = new CleanupCategory();
+            cat.Kind = kind;
+            cat.Title = CleanupEngine.TitleFor(kind);
+            cat.Bytes = bytes;
+            cat.Files = files;
+            return cat;
         }
 
         private static IocMatch SampleMatch(string type, string indicator, string location, string source)

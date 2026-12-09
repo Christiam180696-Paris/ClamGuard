@@ -811,6 +811,7 @@ namespace ClamGuard
             _nav.AddItem("ioc", Theme.GlyphSearch, "IOC", true);
             _nav.AddItem("audit", Theme.GlyphAudit, "Auditoría", true);
             _nav.AddItem("history", Theme.GlyphHistory, "Historial", true);
+            _nav.AddItem("tools", Theme.GlyphTools, "Herramientas", true);
             _nav.AddSeparator();
             _nav.AddItem("settings", Theme.GlyphSettings, "Ajustes", true);
             _nav.AddItem("about", Theme.GlyphInfo, "Acerca de", true);
@@ -840,6 +841,12 @@ namespace ClamGuard
             });
             RegisterPage("audit", delegate { return new AuditPage(); });
             RegisterPage("history", delegate { return new HistoryPage(); });
+            // Las herramientas ejecutan utilidades de Windows y limpian este equipo:
+            // el motor de limpieza se crea al analizar o limpiar, no al abrir la página.
+            RegisterPage("tools", delegate
+            {
+                return new ToolsPage(new RealToolRunner(), delegate { return new CleanupEngine(CleanupRoots.ForThisComputer()); });
+            });
             RegisterPage("about", delegate { return new AboutPage(); });
             RegisterPage("settings", CreateSettingsPage);
 

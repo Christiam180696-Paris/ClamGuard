@@ -2127,7 +2127,7 @@ try {
     $client = $mf.ClientSize
     $saveInside = $saveAt[0] -ge 0 -and $saveAt[1] -ge 0 -and ($saveAt[0] + $sp.SaveButton.Width) -le $client.Width -and ($saveAt[1] + $sp.SaveButton.Height) -le $client.Height
     $saveShown = (Test-OwnVisible $sp.SaveButton) -and (Test-OwnVisible $sp.SaveButton.Parent)
-    Check 'Ventana: en el tamano minimo el menu cabe y Guardar se ve' ($navItems.Count -eq 8 -and $outside.Count -eq 0 -and $last.Key -eq 'about' -and $history.Bottom -le $settingsItem.Top -and $saveInside -and $saveShown) "items=$($navItems.Count) fuera=$($outside.Count) ultimo=$($last.Key) guardar=$($saveAt -join ',') cliente=$client visible=$saveShown"
+    Check 'Ventana: en el tamano minimo el menu cabe y Guardar se ve' ($navItems.Count -eq 9 -and $outside.Count -eq 0 -and $last.Key -eq 'about' -and $history.Bottom -le $settingsItem.Top -and $saveInside -and $saveShown) "items=$($navItems.Count) fuera=$($outside.Count) ultimo=$($last.Key) guardar=$($saveAt -join ',') cliente=$client visible=$saveShown"
 
     # Salir con una tarea en curso: si Ajustes tiene cambios, el aviso dice que se pierden.
     $busyMsg = $mfType.GetMethod('BusyExitMessage', $npi)
@@ -2212,6 +2212,14 @@ try {
     Check 'Ventana: Historial se abre como pagina' ($okH -and $hpm -is [ClamGuard.HistoryPage] -and $mf.Pages.CurrentKey -eq 'history' -and $mf.Nav.SelectedKey -eq 'history') "pagina=$($mf.Pages.CurrentKey)"
     $okA = $mf.NavigateTo('about', $true)
     Check 'Ventana: Acerca de se abre como pagina' ($okA -and $mf.Pages.Current -is [ClamGuard.AboutPage] -and $mf.Nav.SelectedKey -eq 'about')
+    # Herramientas: pagina del menu entre Historial y Ajustes (no se analiza ni se limpia nada real).
+    $tItem = @($mf.Nav.Controls | Where-Object { $_ -is [ClamGuard.NavItem] -and $_.Key -eq 'tools' })[0]
+    $sItem = @($mf.Nav.Controls | Where-Object { $_ -is [ClamGuard.NavItem] -and $_.Key -eq 'settings' })[0]
+    $okT = $mf.NavigateTo('tools', $true)
+    $tpm = $mf.Pages.Current
+    Check 'Ventana: Herramientas se abre como pagina' ($okT -and $tItem -ne $null -and $tItem.IsPage -and $tpm -is [ClamGuard.ToolsPage] -and $mf.Pages.CurrentKey -eq 'tools' -and $mf.Nav.SelectedKey -eq 'tools') "pagina=$($mf.Pages.CurrentKey) menu=$($mf.Nav.SelectedKey)"
+    Check 'Ventana: Herramientas va despues de Historial y antes de Ajustes' ($tItem -ne $null -and $tItem.Top -gt $hItem.Top -and $tItem.Bottom -le $sItem.Top -and $tItem.Text -eq 'Herramientas') "herramientas=$($tItem.Top) historial=$($hItem.Top) ajustes=$($sItem.Top)"
+    Check 'Ventana: Herramientas usa el ejecutor real sin analizar al abrirse' ($tpm.Runner -is [ClamGuard.RealToolRunner] -and -not $tpm.ToolRunning -and $tpm.CleanupList.Items.Count -eq 0)
     $null = $mf.NavigateTo('panel', $true)
     $setBusy.Invoke($mf, @($true, 'Analizando...', $true))
     $okHb = $mf.NavigateTo('history', $true)
@@ -3239,6 +3247,242 @@ try {
     if (Test-Path $v3ro) { [IO.File]::SetAttributes($v3ro, [IO.FileAttributes]::Normal) }
     Remove-Item -Recurse -Force $cgBase -ErrorAction SilentlyContinue
 }
+
+Section 'Interfaz: pagina Herramientas'
+Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Text;
+using System.Threading;
+public class CgFakeToolRunner : ClamGuard.IToolRunner
+{
+    public int Calls;
+    public ClamGuard.ProcessResult Run(string exe, string arguments, Encoding outputEncoding, int timeoutMs,
+        CancellationToken token, Action<string> onLine)
+    {
+        Interlocked.Increment(ref Calls);
+        return new ClamGuard.ProcessResult();
+    }
+}
+public static class CgFakeCleanup
+{
+    public static long BinSize;
+    public static int BinEmptied;
+    public static int Created;
+    public static ClamGuard.CleanupEngine Engine(ClamGuard.CleanupRoots roots)
+    {
+        Interlocked.Increment(ref Created);
+        ClamGuard.CleanupEngine e = new ClamGuard.CleanupEngine(roots);
+        e.RecycleBinSize = delegate { return BinSize; };
+        e.EmptyRecycleBin = delegate { Interlocked.Increment(ref BinEmptied); return true; };
+        e.StopUpdateService = delegate { return false; };
+        e.StartUpdateService = delegate { };
+        return e;
+    }
+    public static Func<ClamGuard.CleanupEngine> Factory(ClamGuard.CleanupRoots roots)
+    {
+        return delegate { return Engine(roots); };
+    }
+}
+"@
+function Wait-ToolsIdle($page) {
+    $w = [Diagnostics.Stopwatch]::StartNew()
+    while (($page.ToolRunning -or $page.ActionRunning) -and $w.ElapsedMilliseconds -lt 60000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+}
+function Get-TpRow($page, $kind) { return @($page.CleanupList.Items | Where-Object { $_.Tag.Kind -eq $kind })[0] }
+$CKt = [ClamGuard.CleanupKind]
+$tpYes = [System.Windows.Forms.DialogResult]::Yes
+$tpNo = [System.Windows.Forms.DialogResult]::No
+$script:tpAsks = New-Object System.Collections.ArrayList
+$script:tpAnswer = $tpNo
+$tpAsk = { param($t, $c, $b, $i) [void]$script:tpAsks.Add([string]$t); if ($b -eq [System.Windows.Forms.MessageBoxButtons]::YesNo) { $script:tpAnswer } else { [System.Windows.Forms.DialogResult]::OK } }
+$tpBase = Join-Path $env:TEMP ('ClamGuardTest-toolspage-' + [Guid]::NewGuid().ToString('N'))
+$tpForm = $null
+Remove-Item ([ClamGuard.AppPaths]::ToolResultsFile) -Force -ErrorAction SilentlyContinue
+try {
+    New-Item -ItemType Directory -Path $tpBase | Out-Null
+    $tpWt = Join-Path $tpBase 'wintemp'; $tpUt = Join-Path $tpBase 'user1'; $tpUc = Join-Path $tpBase 'update'
+    $tpTh = Join-Path $tpBase 'thumbs'; $tpEr = Join-Path $tpBase 'wer'
+    New-CgFile (Join-Path $tpWt 'a.tmp') 1000
+    New-CgFile (Join-Path $tpWt 'b.tmp') 2000
+    New-CgFile (Join-Path $tpUt 'c.tmp') 500
+    New-CgFile (Join-Path $tpUc 'd.bin') 300
+    New-Item -ItemType Directory -Path $tpTh | Out-Null
+    New-CgFile (Join-Path $tpEr 'e.wer') 100
+    $tpRoots = New-CgRoots
+    $tpRoots.WindowsTemp.Add($tpWt); $tpRoots.UserTemp.Add($tpUt); $tpRoots.UpdateCache.Add($tpUc)
+    $tpRoots.Thumbnails.Add($tpTh); $tpRoots.ErrorReports.Add($tpEr)
+    [CgFakeCleanup]::BinSize = 4096
+    [CgFakeCleanup]::BinEmptied = 0
+    [CgFakeCleanup]::Created = 0
+    $tpRunner = New-Object CgFakeToolRunner
+
+    $tpForm = New-Object System.Windows.Forms.Form
+    $tpForm.ClientSize = New-Object System.Drawing.Size 1000, 760
+    $tp = New-Object ClamGuard.ToolsPage -ArgumentList $tpRunner, ([CgFakeCleanup]::Factory($tpRoots))
+    $tp.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $tpForm.Controls.Add($tp)
+    foreach ($c in (Get-Descendants $tp)) { $null = $c.Handle }
+    $tp.Ask = $tpAsk
+    $tp.OnPageShown()
+    $tpCols = @($tp.CleanupList.Columns | ForEach-Object { $_.Text })
+    Check 'Herramientas: pagina con titulo, resumen y lista con casillas' ($tp -is [ClamGuard.PageBase] -and $tp.Title -eq 'Herramientas' -and -not $tp.HostScrolls -and $tp.Summary -is [ClamGuard.SummaryCard] -and $tp.Summary.Title -eq 'Herramientas de Windows' -and $tp.CleanupList -is [ClamGuard.StyledListView] -and $tp.CleanupList.CheckBoxes -and $tp.CleanupList.EmptyText.Length -gt 0 -and $tp.Runner -eq $tpRunner) "titulo=$($tp.Title)"
+    Check 'Herramientas: columnas de la limpieza' ($tpCols.Count -eq 4 -and $tpCols[0] -eq (Es 'Categor{i}a') -and $tpCols[2] -eq 'Archivos' -and $tpCols[3] -eq (Es 'Tama{n}o')) ($tpCols -join ',')
+    Check 'Herramientas: sin limpiezas el resumen lo dice y esta Listo' ($tp.Summary.Detail.Contains((Es 'A{u}n no se ha hecho ninguna limpieza')) -and $tp.Summary.Pill.Text -eq 'Listo') "detalle=$($tp.Summary.Detail) pill=$($tp.Summary.Pill.Text)"
+    Check 'Herramientas: antes de analizar no se limpia' ((-not $tp.CleanButton.Enabled) -and $tp.AnalyzeButton.Enabled -and -not (Test-OwnVisible $tp.CancelButton) -and $tp.CleanupList.Items.Count -eq 0 -and [CgFakeCleanup]::Created -eq 0)
+    Check 'Herramientas: sin herramienta en marcha no hay nada que cancelar' ((-not $tp.ToolRunning) -and -not $tp.CanCancelAction -and -not $tp.CancelAction() -and -not $tp.BlocksExit -and $tp.SafeToRestart)
+
+    # Analizar: en segundo plano, sin ocupar la aplicacion.
+    $script:tpRun = New-Object System.Collections.ArrayList
+    $tp.ActionRunningHandler = [Action[bool, string]]{ param($r, $s) [void]$script:tpRun.Add($r) }
+    Set-UiContext
+    $onClick.Invoke($tp.AnalyzeButton, @([EventArgs]::Empty))
+    $tpWorking = ([string][char]0x2026)
+    Check 'Herramientas: Analizar trabaja sin ocupar la aplicacion' ($tp.ToolRunning -and $tp.IsAnalyzing -and -not $tp.ActionRunning -and $script:tpRun.Count -eq 0 -and $tp.Summary.Pill.Text -eq ('Trabajando' + $tpWorking) -and -not $tp.AnalyzeButton.Enabled -and -not $tp.CleanButton.Enabled -and (Test-OwnVisible $tp.CancelButton) -and $tp.CanCancelAction -and -not $tp.BlocksExit -and -not $tp.SafeToRestart) "pill=$($tp.Summary.Pill.Text)"
+    Wait-ToolsIdle $tp
+    $rowWt = Get-TpRow $tp $CKt::WindowsTemp
+    $rowBin = Get-TpRow $tp $CKt::RecycleBin
+    Check 'Herramientas: Analizar llena la lista' ((-not $tp.ToolRunning) -and $tp.CleanupList.Items.Count -eq 6 -and $rowWt -ne $null -and $rowWt.Text -eq 'Temporales de Windows' -and $rowWt.SubItems[2].Text -eq '2' -and $rowWt.SubItems[3].Text -eq [ClamGuard.ClamAv]::FormatBytes(3000) -and $rowBin.SubItems[3].Text -eq [ClamGuard.ClamAv]::FormatBytes(4096)) ("filas=$($tp.CleanupList.Items.Count) " + ($(if ($rowWt) { $rowWt.SubItems[3].Text } else { '-' })))
+    $tpChecked = @($tp.CleanupList.Items | Where-Object { $_.Checked } | ForEach-Object { $_.Tag.Kind })
+    Check 'Herramientas: todo marcado salvo la papelera' ($tpChecked.Count -eq 5 -and -not $rowBin.Checked) ($tpChecked -join ',')
+    Check 'Herramientas: tras analizar se puede limpiar y el resumen sigue Listo' ($tp.CleanButton.Enabled -and $tp.AnalyzeButton.Enabled -and -not (Test-OwnVisible $tp.CancelButton) -and $tp.Summary.Pill.Text -eq 'Listo' -and $tpRunner.Calls -eq 0)
+
+    # Limpiar con No: no se borra nada.
+    $script:tpAnswer = $tpNo
+    $script:tpAsks.Clear()
+    $onClick.Invoke($tp.CleanButton, @([EventArgs]::Empty))
+    Check 'Herramientas: Limpiar pregunta y con No no borra' ($script:tpAsks.Count -eq 1 -and (-not $tp.ActionRunning) -and -not $tp.ToolRunning -and (Test-Path (Join-Path $tpWt 'a.tmp')) -and (Test-Path (Join-Path $tpUc 'd.bin')) -and $script:tpRun.Count -eq 0) "preguntas=$($script:tpAsks.Count)"
+
+    # Sin categorias marcadas: avisa y no pregunta.
+    foreach ($it in $tp.CleanupList.Items) { $it.Checked = $false }
+    $script:tpAsks.Clear()
+    Check 'Herramientas: sin nada marcado no se puede limpiar' (-not $tp.CleanButton.Enabled)
+    foreach ($it in $tp.CleanupList.Items) { $it.Checked = ($it.Tag.Kind -ne $CKt::RecycleBin) }
+
+    # Con otra operacion en curso: Limpiar desactivado y aviso; Analizar sigue.
+    $tp.SetAppBusy($true)
+    Check 'Herramientas: con AppBusy Limpiar esta desactivado y se ve el aviso' ((-not $tp.CleanButton.Enabled) -and $tp.BusyNoticeShown -and $tp.AnalyzeButton.Enabled)
+    $script:tpAsks.Clear()
+    $onClick.Invoke($tp.CleanButton, @([EventArgs]::Empty))
+    Check 'Herramientas: con AppBusy no se limpia' ($script:tpAsks.Count -eq 0 -and -not $tp.ActionRunning -and (Test-Path (Join-Path $tpWt 'a.tmp')))
+    $tp.SetAppBusy($false)
+    Check 'Herramientas: al terminar la operacion se puede limpiar' ($tp.CleanButton.Enabled -and -not $tp.BusyNoticeShown)
+
+    # Limpiar con Si: RunAction, cancelable, y resultado guardado.
+    $script:tpAnswer = $tpYes
+    $script:tpAsks.Clear()
+    Set-UiContext
+    $onClick.Invoke($tp.CleanButton, @([EventArgs]::Empty))
+    $tpCleaning = $tp.ActionRunning -and $tp.IsCleaning -and $tp.ToolRunning -and $tp.CanCancelAction -and -not $tp.BlocksExit -and -not $tp.SafeToRestart -and -not $tp.CleanButton.Enabled -and -not $tp.AnalyzeButton.Enabled -and (Test-OwnVisible $tp.CancelButton) -and $tp.CancelButton.Enabled -and $tp.Summary.Pill.Text -eq ('Trabajando' + $tpWorking)
+    Check 'Herramientas: Limpiar usa RunAction y se puede cancelar' ($script:tpAsks.Count -eq 1 -and $tpCleaning) "accion=$($tp.ActionRunning) limpiando=$($tp.IsCleaning) cancelable=$($tp.CanCancelAction)"
+    Wait-ToolsIdle $tp
+    Check 'Herramientas: Limpiar borra lo marcado y respeta la papelera' (-not (Test-Path (Join-Path $tpWt 'a.tmp')) -and -not (Test-Path (Join-Path $tpWt 'b.tmp')) -and -not (Test-Path (Join-Path $tpUt 'c.tmp')) -and -not (Test-Path (Join-Path $tpUc 'd.bin')) -and -not (Test-Path (Join-Path $tpEr 'e.wer')) -and [CgFakeCleanup]::BinEmptied -eq 0)
+    Check 'Herramientas: la limpieza libera la aplicacion al terminar' ($script:tpRun.Count -eq 2 -and $script:tpRun[0] -and -not $script:tpRun[1] -and -not $tp.ActionRunning) ($script:tpRun -join ',')
+    $tpFreed = [ClamGuard.ClamAv]::FormatBytes(3900)
+    Check 'Herramientas: el resultado dice lo liberado' ($tp.CleanupResult.Contains((Es 'Se liberaron ') + $tpFreed)) "resultado=$($tp.CleanupResult)"
+    $tpWhen = [DateTime]::MinValue; $tpBytes = [long]0
+    $tpSaved = [ClamGuard.ToolResultStore]::TryGetCleanup([ref]$tpWhen, [ref]$tpBytes)
+    Check 'Herramientas: ToolResultStore guarda los bytes liberados' ($tpSaved -and $tpBytes -eq 3900 -and ([DateTime]::UtcNow - $tpWhen).TotalMinutes -lt 5) "$tpSaved $tpBytes $tpWhen"
+    Check 'Herramientas: el resumen muestra la ultima limpieza' ($tp.Summary.Detail.Contains(([string][char]0xDA) + 'ltima limpieza: ') -and $tp.Summary.Detail.Contains($tpFreed) -and $tp.Summary.Pill.Text -eq 'Listo') "detalle=$($tp.Summary.Detail)"
+    $rowWt = Get-TpRow $tp $CKt::WindowsTemp
+    Check 'Herramientas: tras limpiar se vuelve a analizar' ($tp.CleanupList.Items.Count -eq 6 -and $rowWt -ne $null -and $rowWt.SubItems[3].Text -eq [ClamGuard.ClamAv]::FormatBytes(0) -and $tpRunner.Calls -eq 0)
+
+    # Un resultado con archivos en uso lo dice.
+    $tpSum = New-Object ClamGuard.CleanupSummary
+    $tpSum.BytesFreed = 2048; $tpSum.FilesSkipped = 3
+    $tpMsg = [ClamGuard.ToolsPage]::CleanupResultText($tpSum)
+    Check 'Herramientas: el resultado cuenta los archivos en uso' ($tpMsg -eq ((Es 'Se liberaron ') + [ClamGuard.ClamAv]::FormatBytes(2048) + '. 3 archivos estaban en uso y se saltaron.')) $tpMsg
+
+    # Fecha de la ultima limpieza en palabras.
+    $tpNow = Get-Date -Year 2026 -Month 12 -Day 9 -Hour 12 -Minute 0 -Second 0
+    $tpF0 = [ClamGuard.ToolsPage]::FriendlyDate($tpNow.AddHours(-1).ToUniversalTime(), $tpNow)
+    $tpF1 = [ClamGuard.ToolsPage]::FriendlyDate($tpNow.AddDays(-1).ToUniversalTime(), $tpNow)
+    $tpF3 = [ClamGuard.ToolsPage]::FriendlyDate($tpNow.AddDays(-3).ToUniversalTime(), $tpNow)
+    $tpF9 = [ClamGuard.ToolsPage]::FriendlyDate($tpNow.AddDays(-9).ToUniversalTime(), $tpNow)
+    Check 'Herramientas: fecha de la ultima limpieza en palabras' ($tpF0.StartsWith('hoy a las ') -and $tpF1.StartsWith('ayer a las ') -and $tpF3 -eq (Es 'hace 3 d{i}as') -and $tpF9 -eq $tpNow.AddDays(-9).ToShortDateString()) "$tpF0 | $tpF1 | $tpF3 | $tpF9"
+
+    # CancelAction detiene el analisis.
+    Set-UiContext
+    $onClick.Invoke($tp.AnalyzeButton, @([EventArgs]::Empty))
+    $tpCancelled = $tp.IsAnalyzing -and $tp.CancelAction()
+    Wait-ToolsIdle $tp
+    Check 'Herramientas: CancelAction detiene el analisis' ($tpCancelled -and -not $tp.ToolRunning -and $tp.CleanupStatus.Contains('cancelado') -and $tp.AnalyzeButton.Enabled) "estado=$($tp.CleanupStatus)"
+
+    $tpForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
+    $tpForm.PerformLayout()
+    $tpCards = @(Get-Descendants $tp | Where-Object { $_ -is [ClamGuard.SectionCard] })
+    $tpOverflow = New-Object System.Collections.ArrayList
+    foreach ($card in $tpCards) { foreach ($o in (Get-CardOverflow $card)) { [void]$tpOverflow.Add($card.Title + ': ' + $o) } }
+    Check 'Herramientas: nada se sale de su tarjeta al 150 %' ($tpCards.Count -ge 1 -and $tpOverflow.Count -eq 0) ("tarjetas=$($tpCards.Count) " + (($tpOverflow | Select-Object -First 3) -join ' / '))
+} catch {
+    Check 'Herramientas: las pruebas de la pagina se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($tpForm -ne $null) { $tpForm.Dispose() }
+    Remove-Item -Recurse -Force $tpBase -ErrorAction SilentlyContinue
+}
+
+# Barrido en ingles: ningun texto visible en espanol.
+$tpEnForm = $null
+try {
+    [ClamGuard.L10n]::Load('en')
+    $tpEnForm = New-Object System.Windows.Forms.Form
+    $tpEnForm.ClientSize = New-Object System.Drawing.Size 1000, 760
+    $tpEnRoots = New-CgRoots
+    $tpEn = New-Object ClamGuard.ToolsPage -ArgumentList (New-Object CgFakeToolRunner), ([CgFakeCleanup]::Factory($tpEnRoots))
+    $tpEn.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $tpEnForm.Controls.Add($tpEn)
+    foreach ($c in (Get-Descendants $tpEn)) { $null = $c.Handle }
+    [ClamGuard.L10n]::Apply($tpEnForm)
+    $tpEn.OnPageShown()
+    $tpTexts = New-Object System.Collections.ArrayList
+    function Add-TpTexts($page) {
+        foreach ($c in (Get-Descendants $page)) {
+            if ($c -is [System.Windows.Forms.TextBoxBase]) { continue }
+            [void]$tpTexts.Add([string]$c.Text)
+            if ($c -is [System.Windows.Forms.ListView]) {
+                [void]$tpTexts.Add($c.EmptyText)
+                foreach ($col in $c.Columns) { [void]$tpTexts.Add($col.Text) }
+                foreach ($it in $c.Items) { foreach ($si in $it.SubItems) { [void]$tpTexts.Add($si.Text) } }
+            }
+        }
+        # La cabecera de la ventana traduce el titulo como en las demas paginas.
+        [void]$tpTexts.Add([ClamGuard.L10n]::Tr($page.Title)); [void]$tpTexts.Add($page.Subtitle); [void]$tpTexts.Add($page.Summary.Detail)
+        [void]$tpTexts.Add($page.Summary.Pill.Text); [void]$tpTexts.Add($page.CleanupStatus); [void]$tpTexts.Add($page.CleanupResult)
+    }
+    Add-TpTexts $tpEn
+    $tpEn.SetAppBusy($true)
+    Add-TpTexts $tpEn
+    $tpEn.SetAppBusy($false)
+    $tpEnCats = New-Object 'System.Collections.Generic.List[ClamGuard.CleanupCategory]'
+    foreach ($k in [Enum]::GetValues([ClamGuard.CleanupKind])) {
+        $cat = New-Object ClamGuard.CleanupCategory
+        $cat.Kind = $k; $cat.Title = [ClamGuard.CleanupEngine]::TitleFor($k); $cat.Bytes = 1024 * 1024; $cat.Files = 3
+        $tpEnCats.Add($cat)
+    }
+    $tpEn.ShowCategories($tpEnCats)
+    Add-TpTexts $tpEn
+    $tpEnSum = New-Object ClamGuard.CleanupSummary
+    $tpEnSum.BytesFreed = 2048; $tpEnSum.FilesSkipped = 1; $tpEnSum.RootsSkipped = 1
+    [void]$tpTexts.Add([ClamGuard.ToolsPage]::CleanupResultText($tpEnSum))
+    $tpEnSum.FilesSkipped = 4; $tpEnSum.Canceled = $true
+    [void]$tpTexts.Add([ClamGuard.ToolsPage]::CleanupResultText($tpEnSum))
+    [ClamGuard.ToolResultStore]::SaveCleanup([DateTime]::UtcNow, 5000)
+    $tpEn.OnPageShown()
+    [void]$tpTexts.Add($tpEn.Summary.Detail)
+    $tpSpanish = @('Archivos', 'Listo', 'Herramientas', 'Analizar', 'Cancelar', 'Miniaturas')
+    $tpUntranslated = New-Object System.Collections.ArrayList
+    foreach ($t in $tpTexts) {
+        if ([string]::IsNullOrEmpty($t)) { continue }
+        if ($t.IndexOfAny($accents) -ge 0 -or $tpSpanish -contains $t -or $t.Contains('liberad') -or $t.Contains('limpieza') -or $t.Contains('archivos') -or $t.Contains('Temporales') -or $t.Contains('Papelera')) { [void]$tpUntranslated.Add($t) }
+    }
+    Check 'Herramientas: todo traducido al ingles' ($tpUntranslated.Count -eq 0 -and $tpTexts.Count -gt 30) ("textos=$($tpTexts.Count) sin traducir: " + (($tpUntranslated | Select-Object -First 4) -join ' / '))
+} catch {
+    Check 'Herramientas: la prueba en ingles se ejecuta sin errores' $false $_.Exception.Message
+} finally {
+    if ($tpEnForm -ne $null) { $tpEnForm.Dispose() }
+    [ClamGuard.L10n]::Load('es-ES')
+    Remove-Item ([ClamGuard.AppPaths]::ToolResultsFile) -Force -ErrorAction SilentlyContinue
+}
+
 
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)

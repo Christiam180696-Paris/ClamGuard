@@ -91,6 +91,7 @@ namespace ClamGuard
         public const string GlyphCode = "\uE943";
         public const string GlyphVideo = "\uE714";
         public const string GlyphDocument = "\uE8A5";
+        public const string GlyphTools = "\uE90F";
 
         public static Font Ui(float size, FontStyle style)
         {
