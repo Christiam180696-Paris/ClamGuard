@@ -23,6 +23,8 @@ namespace ClamGuard
         public Action Saved { get; set; }
         public Action CheckUpdates { get; set; }
         public Action RequestUninstall { get; set; }
+        /// <summary>Abrir la pagina Cuarentena.</summary>
+        public Action OpenQuarantine { get; set; }
     }
 
     /// <summary>
@@ -661,7 +663,8 @@ namespace ClamGuard
             quarantine.Height = 34;
             quarantine.Click += delegate
             {
-                using (QuarantineDialog dialog = new QuarantineDialog()) dialog.ShowDialog(FindForm());
+                Action open = _actions.OpenQuarantine;
+                if (open != null) open();
             };
             _openQuarantine = quarantine;
             AddRow(card, new BlockRow("Datos y registros", string.Empty, new ActionsEditor(null, logs, data, quarantine)));

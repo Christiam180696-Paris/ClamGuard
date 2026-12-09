@@ -1215,6 +1215,133 @@ try {
     [ClamGuard.L10n]::Load('es-ES')
 }
 
+Section 'Interfaz: pagina Cuarentena'
+Check 'QuarantineDialog ya no existe' ($asm.GetType('ClamGuard.QuarantineDialog') -eq $null)
+$qpDir = Join-Path $work 'qpage'
+New-Item -ItemType Directory $qpDir | Out-Null
+$script:qpChanged = 0
+$script:qpAsks = New-Object System.Collections.ArrayList
+# Si a todo salvo a marcar el archivo como seguro (la pregunta habla de su huella SHA-256).
+$qpAsk = { param($t, $c, $b, $i)
+    [void]$script:qpAsks.Add([string]$t)
+    if ($b -eq [System.Windows.Forms.MessageBoxButtons]::YesNo) {
+        if (([string]$t).Contains('SHA-256') -and -not ([string]$c).Contains('VirusTotal')) { [System.Windows.Forms.DialogResult]::No } else { [System.Windows.Forms.DialogResult]::Yes }
+    } else { [System.Windows.Forms.DialogResult]::OK }
+}
+function Select-QpItem($page, $threat) {
+    foreach ($it in $page.List.Items) { $it.Selected = $false }
+    $found = @($page.List.Items | Where-Object { $_.SubItems[1].Text -eq $threat })
+    if ($found.Count -gt 0) { $found[0].Selected = $true; $found[0].Focused = $true }
+    return ($found.Count -gt 0)
+}
+$qpForm = $null
+try {
+    $qpForm = New-Object System.Windows.Forms.Form
+    $qpForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+    $qp = New-Object ClamGuard.QuarantinePage
+    $qp.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $qpForm.Controls.Add($qp)
+    # Con identificadores creados la lista avisa de los cambios de seleccion.
+    foreach ($c in (Get-Descendants $qp)) { $null = $c.Handle }
+    $qp.Ask = $qpAsk
+    $qp.QuarantineChanged = [Action]{ $script:qpChanged++ }
+    $qpCols = @($qp.List.Columns | ForEach-Object { $_.Text })
+    Check 'Cuarentena: pagina con titulo, resumen y lista con estilo' ($qp -is [ClamGuard.PageBase] -and $qp.Title -eq 'Cuarentena' -and -not $qp.HostScrolls -and $qp.Summary -is [ClamGuard.SummaryCard] -and $qp.List -is [ClamGuard.StyledListView] -and $qp.List.EmptyText.Length -gt 0) "titulo=$($qp.Title)"
+    Check 'Cuarentena: mismas columnas que el dialogo' ($qpCols.Count -eq 4 -and $qpCols[0] -eq 'Fecha' -and $qpCols[1] -eq 'Amenaza' -and $qpCols[2] -eq 'Archivo original' -and $qp.List.Columns[3].TextAlign -eq [System.Windows.Forms.HorizontalAlignment]::Right) ($qpCols -join ',')
+
+    $qp.OnPageShown()
+    $qpBefore = $qp.List.Items.Count
+    $qpFile = Join-Path $qpDir 'pagina.exe'
+    Set-Content $qpFile 'contenido para la pagina de cuarentena'
+    $qpEntry = [ClamGuard.QuarantineStore]::QuarantineFile($qpFile, 'Test.PaginaCuarentena')
+    Check 'Cuarentena: entrada de prueba creada' $qpEntry.Success $qpEntry.Error
+    Check 'Cuarentena: la lista no cambia sola' ($qp.List.Items.Count -eq $qpBefore)
+    $qp.OnPageHidden()
+    $qp.OnPageShown()
+    $qpRow = @($qp.List.Items | Where-Object { $_.SubItems[1].Text -eq 'Test.PaginaCuarentena' })
+    Check 'Cuarentena: al volver a la pagina aparece la entrada nueva' ($qp.List.Items.Count -eq $qpBefore + 1 -and $qpRow.Count -eq 1 -and $qpRow[0].SubItems[2].Text -eq $qpFile -and $qpRow[0].SubItems[3].Text.Length -gt 0) "antes=$qpBefore despues=$($qp.List.Items.Count)"
+    Check 'Cuarentena: el resumen cuenta los archivos' ($qp.Summary.Pill.Text.Length -gt 0 -and $qp.Summary.Detail.Contains([string]$qp.List.Items.Count)) "pill=$($qp.Summary.Pill.Text) detalle=$($qp.Summary.Detail)"
+
+    foreach ($it in $qp.List.Items) { $it.Selected = $false }
+    Check 'Cuarentena: sin seleccion no se puede restaurar ni eliminar' ($qp.RefreshButton.Enabled -and -not $qp.RestoreButton.Enabled -and -not $qp.DeleteButton.Enabled -and -not $qp.VirusTotalButton.Enabled)
+    $qp.SetAppBusy($true)
+    $null = Select-QpItem $qp 'Test.PaginaCuarentena'
+    Check 'Cuarentena: ocupada la aplicacion, las acciones siguen disponibles' ($qp.RefreshButton.Enabled -and $qp.RestoreButton.Enabled -and $qp.DeleteButton.Enabled -and $qp.VirusTotalButton.Enabled -and $qp.List.Enabled)
+
+    # Eliminar (con la aplicacion ocupada): pregunta, borra y avisa a la ventana.
+    $script:qpAsks.Clear(); $script:qpChanged = 0
+    $onClick.Invoke($qp.DeleteButton, @([EventArgs]::Empty))
+    $qpLeft = @($qp.List.Items | Where-Object { $_.SubItems[1].Text -eq 'Test.PaginaCuarentena' })
+    Check 'Cuarentena: eliminar pregunta, quita la entrada y avisa' ($script:qpAsks.Count -eq 1 -and $qpLeft.Count -eq 0 -and $script:qpChanged -eq 1 -and $qp.List.Items.Count -eq $qpBefore) "preguntas=$($script:qpAsks.Count) cambios=$($script:qpChanged) quedan=$($qpLeft.Count)"
+    $qp.SetAppBusy($false)
+
+    # Restaurar: devuelve el archivo a su sitio.
+    Set-Content $qpFile 'contenido para restaurar desde la pagina'
+    $qpEntry2 = [ClamGuard.QuarantineStore]::QuarantineFile($qpFile, 'Test.PaginaRestaurar')
+    $onClick.Invoke($qp.RefreshButton, @([EventArgs]::Empty))
+    $sel = Select-QpItem $qp 'Test.PaginaRestaurar'
+    $script:qpAsks.Clear(); $script:qpChanged = 0
+    $onClick.Invoke($qp.RestoreButton, @([EventArgs]::Empty))
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($qp.IsWorking -and $watch.ElapsedMilliseconds -lt 15000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+    $qpLeft = @($qp.List.Items | Where-Object { $_.SubItems[1].Text -eq 'Test.PaginaRestaurar' })
+    Check 'Cuarentena: restaurar devuelve el archivo, quita la entrada y avisa' ($qpEntry2.Success -and $sel -and -not $qp.IsWorking -and (Test-Path $qpFile) -and $qpLeft.Count -eq 0 -and $script:qpChanged -eq 1 -and $script:qpAsks.Count -eq 3) "preguntas=$($script:qpAsks.Count) cambios=$($script:qpChanged) archivo=$(Test-Path $qpFile)"
+
+    $qpForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
+    $qpForm.PerformLayout()
+    $qpCards = @(Get-Descendants $qp | Where-Object { $_ -is [ClamGuard.SectionCard] })
+    $qpOverflow = New-Object System.Collections.ArrayList
+    foreach ($card in $qpCards) { foreach ($o in (Get-CardOverflow $card)) { [void]$qpOverflow.Add($card.Title + ': ' + $o) } }
+    Check 'Cuarentena: nada se sale de su tarjeta al 150 %' ($qpCards.Count -eq 1 -and $qpOverflow.Count -eq 0) ("tarjetas=$($qpCards.Count) " + (($qpOverflow | Select-Object -First 3) -join ' / '))
+} catch {
+    Check 'Cuarentena: las pruebas de la pagina se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($qpForm -ne $null) { $qpForm.Dispose() }
+}
+
+# Barrido en ingles: ningun texto visible en espanol.
+$qpEnForm = $null
+try {
+    [ClamGuard.L10n]::Load('en')
+    Set-Content $qpFile 'contenido en ingles'
+    $null = [ClamGuard.QuarantineStore]::QuarantineFile($qpFile, 'Test.PaginaIngles')
+    $qpEnForm = New-Object System.Windows.Forms.Form
+    $qpEnForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+    $qpEn = New-Object ClamGuard.QuarantinePage
+    $qpEn.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $qpEnForm.Controls.Add($qpEn)
+    foreach ($c in (Get-Descendants $qpEn)) { $null = $c.Handle }
+    [ClamGuard.L10n]::Apply($qpEnForm)
+    $qpEn.OnPageShown()
+    # El titulo de la pagina lo traduce la cabecera de la ventana.
+    $spanish = @('Actualizar', 'Restaurar', 'Eliminar', 'Fecha', 'Amenaza', 'Archivo original', 'Archivos aislados', 'Ver en VirusTotal')
+    $qpUntranslated = New-Object System.Collections.ArrayList
+    $qpTexts = New-Object System.Collections.ArrayList
+    foreach ($c in (Get-Descendants $qpEn)) {
+        if ($c -is [System.Windows.Forms.TextBoxBase]) { continue }
+        [void]$qpTexts.Add([string]$c.Text)
+        if ($c -is [System.Windows.Forms.ListView]) {
+            [void]$qpTexts.Add($c.EmptyText)
+            foreach ($col in $c.Columns) { [void]$qpTexts.Add($col.Text) }
+        }
+    }
+    [void]$qpTexts.Add($qpEn.Title); [void]$qpTexts.Add($qpEn.Subtitle)
+    [void]$qpTexts.Add($qpEn.Summary.Detail)
+    foreach ($t in $qpTexts) {
+        if ([string]::IsNullOrEmpty($t)) { continue }
+        if ($t.IndexOfAny($accents) -ge 0 -or $spanish -contains $t) { [void]$qpUntranslated.Add($t) }
+    }
+    $emptyEn = New-Object ClamGuard.QuarantinePage
+    $emptyText = $emptyEn.List.EmptyText
+    $emptyEn.Dispose()
+    Check 'Cuarentena: todo traducido al ingles' ($qpUntranslated.Count -eq 0 -and $qpTexts.Count -gt 10 -and $emptyText.IndexOfAny($accents) -lt 0 -and $emptyText.Contains('quarantine')) ("sin traducir: " + (($qpUntranslated | Select-Object -First 4) -join ' / ') + " vacio=$emptyText")
+} catch {
+    Check 'Cuarentena: la prueba en ingles se ejecuta sin errores' $false $_.Exception.Message
+} finally {
+    if ($qpEnForm -ne $null) { $qpEnForm.Dispose() }
+    [ClamGuard.L10n]::Load('es-ES')
+}
+
 Section 'Interfaz: ventana principal'
 $mfType = $asm.GetType('ClamGuard.MainForm')
 $npi = [Reflection.BindingFlags]'NonPublic,Instance'
@@ -1347,6 +1474,30 @@ try {
     $btnFw = $mfType.GetField('_btnFirewall', $npi).GetValue($mf)
     $onClick.Invoke($btnFw, @([EventArgs]::Empty))
     Check 'Ventana: la tarjeta Abrir cortafuegos del Panel lleva a la pagina' ($mf.Pages.CurrentKey -eq 'firewall' -and $mf.Nav.SelectedKey -eq 'firewall')
+
+    # Cuarentena es una pagina: se visita y funciona tambien con una operacion en curso.
+    $null = $mf.NavigateTo('panel', $true)
+    $qItem = @($mf.Nav.Controls | Where-Object { $_ -is [ClamGuard.NavItem] -and $_.Key -eq 'quarantine' })[0]
+    $mfType.GetMethod('ShowQuarantine', $npi).Invoke($mf, @())
+    $qpm = $mf.Pages.Current
+    Check 'Ventana: Cuarentena se abre como pagina' ($qItem.IsPage -and $qpm -is [ClamGuard.QuarantinePage] -and $mf.Pages.CurrentKey -eq 'quarantine' -and $mf.Nav.SelectedKey -eq 'quarantine' -and $qpm.QuarantineChanged -ne $null) "pagina=$($mf.Pages.CurrentKey) menu=$($mf.Nav.SelectedKey)"
+    $null = $mf.NavigateTo('panel', $true)
+    $setBusy.Invoke($mf, @($true, 'Analizando...', $true))
+    $okQ = $mf.NavigateTo('quarantine', $true)
+    $qBusyOk = $okQ -and $mf.Pages.CurrentKey -eq 'quarantine' -and $qpm.AppBusy -and $qpm.RefreshButton.Enabled -and $qpm.List.Enabled
+    $setBusy.Invoke($mf, @($false, 'Listo.', $false))
+    Check 'Ventana: ocupado se visita Cuarentena con sus acciones disponibles' $qBusyOk
+    # Abrir cuarentena desde Ajustes lleva a la pagina (preguntando si hay cambios sin guardar).
+    $null = $mf.NavigateTo('settings', $true)
+    $onClick.Invoke($sp.OpenQuarantineButton, @([EventArgs]::Empty))
+    Check 'Ventana: Abrir cuarentena de Ajustes lleva a la pagina' ($mf.Pages.CurrentKey -eq 'quarantine' -and $mf.Nav.SelectedKey -eq 'quarantine')
+    $null = $mf.NavigateTo('settings', $true)
+    $sp.RemovableToggle.Toggle()
+    $mf.AskUnsaved = $askCancel
+    $script:unsavedAsks = 0
+    $onClick.Invoke($sp.OpenQuarantineButton, @([EventArgs]::Empty))
+    Check 'Ventana: Abrir cuarentena con cambios en Ajustes pregunta antes' ($mf.Pages.CurrentKey -eq 'settings' -and $script:unsavedAsks -eq 1 -and $sp.IsDirty) "pagina=$($mf.Pages.CurrentKey) preguntas=$($script:unsavedAsks)"
+    $sp.Discard()
 
     $null = $mf.NavigateTo('panel', $true)
     $disk = [ClamGuard.AppSettings]::Load()

@@ -503,6 +503,9 @@ namespace ClamGuard
         private readonly ImageList _rowHeight;
         private readonly Font _headerFont;
         private string _emptyText = string.Empty;
+        private string _emptyGlyph = string.Empty;
+        private Color _emptyGlyphColor = Theme.Success;
+        private Color _emptyGlyphBack = Theme.SuccessSoft;
         private bool _emptyShown;
         private ListViewItem _hot;
         private HeaderSkin _headerSkin;
@@ -530,6 +533,25 @@ namespace ClamGuard
         {
             get { return _emptyText; }
             set { _emptyText = value ?? string.Empty; Invalidate(); }
+        }
+
+        /// <summary>Icono (Segoe MDL2) en un circulo sobre EmptyText; vacio, sin icono.</summary>
+        public string EmptyGlyph
+        {
+            get { return _emptyGlyph; }
+            set { _emptyGlyph = value ?? string.Empty; Invalidate(); }
+        }
+
+        public Color EmptyGlyphColor
+        {
+            get { return _emptyGlyphColor; }
+            set { _emptyGlyphColor = value; Invalidate(); }
+        }
+
+        public Color EmptyGlyphBack
+        {
+            get { return _emptyGlyphBack; }
+            set { _emptyGlyphBack = value; Invalidate(); }
         }
 
         private static int Px(int value)
@@ -689,9 +711,29 @@ namespace ClamGuard
             int top = HeaderHeight();
             Rectangle area = new Rectangle(Px(16), top + Px(16), ClientSize.Width - Px(32), ClientSize.Height - top - Px(32));
             if (area.Width <= 0 || area.Height <= 0) return;
-            TextRenderer.DrawText(g, _emptyText, Font, area, Theme.TextSecondary,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-                TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+            TextFormatFlags flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
+            int circle = Px(56);
+            int gap = Px(14);
+            int textHeight = TextRenderer.MeasureText(g, _emptyText, Font, new Size(area.Width, int.MaxValue), flags).Height;
+            if (_emptyGlyph.Length > 0 && area.Height >= circle + gap + textHeight)
+            {
+                // Icono y texto, centrados juntos.
+                int badgeTop = area.Top + (area.Height - circle - gap - textHeight) / 2;
+                Rectangle badge = new Rectangle(area.Left + (area.Width - circle) / 2, badgeTop, circle, circle);
+                SmoothingMode smoothing = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (SolidBrush brush = new SolidBrush(_emptyGlyphBack)) g.FillEllipse(brush, badge);
+                g.SmoothingMode = smoothing;
+                using (Font icon = new Font(Theme.IconFontName, circle * 0.42f, FontStyle.Regular, GraphicsUnit.Pixel))
+                {
+                    TextRenderer.DrawText(g, _emptyGlyph, icon, badge, _emptyGlyphColor,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                        TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                }
+                area = new Rectangle(area.Left, badge.Bottom + gap, area.Width, textHeight);
+            }
+            TextRenderer.DrawText(g, _emptyText, Font, area, Theme.TextSecondary, flags);
         }
 
         /// <summary>

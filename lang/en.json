@@ -1063,5 +1063,17 @@
   "sin respuesta de Windows.": "no response from Windows.",
   "todo el tráfico permitido (no recomendado).": "all traffic allowed (not recommended).",
   "Elegir un puerto…": "Choose a port…",
-  "Ejecuta ClamGuard como administrador para ver las reglas.": "Run ClamGuard as administrator to see the rules."
+  "Ejecuta ClamGuard como administrador para ver las reglas.": "Run ClamGuard as administrator to see the rules.",
+  "Archivos aislados": "Isolated files",
+  "Selecciona un archivo para restaurarlo si es un falso positivo o para eliminarlo de forma permanente.": "Select a file to restore it if it is a false positive, or to delete it permanently.",
+  "Las amenazas que ClamGuard aísle aparecerán aquí.": "Threats that ClamGuard isolates will appear here.",
+  "Vacía": "Empty",
+  "Cuando ClamGuard aísle una amenaza, la guardará aquí cifrada para que no pueda ejecutarse.": "When ClamGuard isolates a threat, it keeps it here encrypted so that it cannot run.",
+  "1 elemento": "1 item",
+  "{0} elementos": "{0} items",
+  "1 archivo aislado · {0}": "1 isolated file · {0}",
+  "{0} archivos aislados · {1}": "{0} isolated files · {1}",
+  "Ningún archivo seleccionado": "No file selected",
+  "Selecciona un archivo para ver su huella SHA-256.": "Select a file to see its SHA-256 hash.",
+  "Huella SHA-256: -": "SHA-256 hash: -"
 }

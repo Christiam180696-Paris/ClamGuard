@@ -1,5 +1,5 @@
 # Capturas de la interfaz: compila dist\ClamGuard.Shots.Test.exe con src\*.cs y
-# tools\UiShots.cs y guarda PNG del Panel, Ajustes y Cortafuegos (es-ES y en, escala 1.0
+# tools\UiShots.cs y guarda PNG del Panel, Ajustes, Cortafuegos y Cuarentena (es-ES y en, escala 1.0
 # y 1.5, y con el DPI real de la pantalla). Usa una carpeta de datos temporal y
 # no pide permisos de administrador: no despliega, no instala ni arranca servicios.
 param(
@@ -44,7 +44,7 @@ if ($LASTEXITCODE -ne 0) { throw "La compilacion fallo con codigo $LASTEXITCODE.
 
 if (-not (Test-Path $Out)) { New-Item -ItemType Directory -Path $Out | Out-Null }
 # Solo se borran las capturas que genera esta herramienta, no otros PNG de la carpeta.
-foreach ($pattern in @('panel-*.png', 'ajustes-*.png', 'cortafuegos-*.png')) {
+foreach ($pattern in @('panel-*.png', 'ajustes-*.png', 'cortafuegos-*.png', 'cuarentena-*.png')) {
     Get-ChildItem (Join-Path $Out $pattern) -ErrorAction SilentlyContinue | Remove-Item -Force
 }
 
@@ -69,5 +69,5 @@ try {
 }
 if ($code -ne 0) { throw "El arnes de capturas termino con codigo $code." }
 
-$count = @(Get-ChildItem (Join-Path $Out 'panel-*.png')).Count + @(Get-ChildItem (Join-Path $Out 'ajustes-*.png')).Count + @(Get-ChildItem (Join-Path $Out 'cortafuegos-*.png')).Count
+$count = @(Get-ChildItem (Join-Path $Out 'panel-*.png')).Count + @(Get-ChildItem (Join-Path $Out 'ajustes-*.png')).Count + @(Get-ChildItem (Join-Path $Out 'cortafuegos-*.png')).Count + @(Get-ChildItem (Join-Path $Out 'cuarentena-*.png')).Count
 Write-Host "Capturas guardadas en ${Out}: $count PNG"

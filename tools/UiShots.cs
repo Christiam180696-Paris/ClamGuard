@@ -133,6 +133,7 @@ namespace ClamGuard
                 page.Discard();
 
                 saved += ShootFirewall(form, outDir, suffix);
+                saved += ShootQuarantine(form, outDir, suffix);
             }
             finally
             {
@@ -197,6 +198,66 @@ namespace ClamGuard
             page.ShowCard("programas");
             Pump(300);
             Save(form, outDir, "cortafuegos-ejemplo-" + suffix); saved++;
+            return saved;
+        }
+
+        /// <summary>
+        /// Pagina Cuarentena vacia y con archivos de ejemplo, que se ponen en la
+        /// cuarentena de la carpeta de datos temporal y se borran al terminar.
+        /// </summary>
+        private static int ShootQuarantine(MainForm form, string outDir, string suffix)
+        {
+            int saved = 0;
+            foreach (QuarantineEntry old in QuarantineStore.List())
+            {
+                string ignored;
+                QuarantineStore.DeleteEntry(old, out ignored);
+            }
+            form.NavigateTo("quarantine", false);
+            QuarantinePage page = form.Pages.Current as QuarantinePage;
+            if (page == null) throw new InvalidOperationException("No se abrio la pagina Cuarentena.");
+            Pump(400);
+            Save(form, outDir, "cuarentena-vacia-" + suffix); saved++;
+
+            // Fuera de la carpeta de datos (sus archivos no se pueden poner en cuarentena).
+            string samples = Path.Combine(Path.GetTempPath(), "ClamGuardShots-muestras-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(samples);
+            string[][] files = new string[][]
+            {
+                new string[] { "factura_2026.pdf.exe", "Win.Trojan.Agent-1234567" },
+                new string[] { "setup_crack.exe", "Win.Malware.Generic-998877" },
+                new string[] { "macro_pedido.docm", "Doc.Downloader.Emotet-6543" },
+                new string[] { "eicar.com", "Win.Test.EICAR_HDB-1" }
+            };
+            for (int i = 0; i < files.Length; i++)
+            {
+                string path = Path.Combine(samples, files[i][0]);
+                File.WriteAllText(path, new string('x', 1500 * (i + 1) * (i + 1)) + files[i][1]);
+                QuarantineResult result = QuarantineStore.QuarantineFile(path, files[i][1]);
+                if (!result.Success) throw new InvalidOperationException("No se pudo poner en cuarentena la muestra: " + result.Error);
+            }
+            page.RefreshEntries();
+            if (page.List.Items.Count > 1)
+            {
+                page.List.Items[1].Selected = true;
+                page.List.Items[1].Focused = true;
+            }
+            Pump(400);
+            Save(form, outDir, "cuarentena-ejemplo-" + suffix); saved++;
+
+            page.SetAppBusy(true);
+            Pump(200);
+            Save(form, outDir, "cuarentena-ocupado-" + suffix); saved++;
+            page.SetAppBusy(false);
+
+            foreach (QuarantineEntry entry in QuarantineStore.List())
+            {
+                string ignored;
+                QuarantineStore.DeleteEntry(entry, out ignored);
+            }
+            try { Directory.Delete(samples, true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
             return saved;
         }
 

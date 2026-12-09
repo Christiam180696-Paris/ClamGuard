@@ -730,7 +730,7 @@ namespace ClamGuard
             _nav = new NavSidebar();
             _nav.AddItem("panel", Theme.GlyphShield, "Panel", true);
             _nav.AddItem("firewall", Theme.GlyphLock, "Cortafuegos", true);
-            _nav.AddItem("quarantine", Theme.GlyphQuarantine, "Cuarentena", false);
+            _nav.AddItem("quarantine", Theme.GlyphQuarantine, "Cuarentena", true);
             _nav.AddItem("ioc", Theme.GlyphSearch, "IOC", false);
             _nav.AddItem("audit", Theme.GlyphAudit, "Auditoría", false);
             _nav.AddItem("history", Theme.GlyphHistory, "Historial", false);
@@ -747,6 +747,13 @@ namespace ClamGuard
                 return page;
             });
             RegisterPage("firewall", delegate { return new FirewallPage(); });
+            RegisterPage("quarantine", delegate
+            {
+                QuarantinePage page = new QuarantinePage();
+                // Como al cerrar el antiguo dialogo: el estado refleja la cuarentena.
+                page.QuarantineChanged = delegate { RefreshStatusAsync(); };
+                return page;
+            });
             RegisterPage("settings", CreateSettingsPage);
 
             // El que rellena va primero para que el menú se acople a la izquierda.
@@ -766,6 +773,7 @@ namespace ClamGuard
             };
             actions.CheckUpdates = delegate { CheckUpdates(); };
             actions.RequestUninstall = delegate { ShowUninstall(); };
+            actions.OpenQuarantine = delegate { ShowQuarantine(); };
             return new SettingsPage(_settings, actions);
         }
 
@@ -825,7 +833,6 @@ namespace ClamGuard
             // Estas entradas siguen abriendo su ventana (con su comprobación de _busy).
             switch (e.Key)
             {
-                case "quarantine": ShowQuarantine(); break;
                 case "ioc": ShowIoc(); break;
                 case "audit": ShowAudit(); break;
                 case "history": ShowHistory(); break;
@@ -2413,13 +2420,13 @@ namespace ClamGuard
             Close();
         }
 
+        /// <summary>
+        /// Muestra la página Cuarentena (preguntando antes si Ajustes tiene cambios
+        /// sin guardar). Funciona también con una operación en curso.
+        /// </summary>
         private void ShowQuarantine()
         {
-            using (QuarantineDialog dialog = new QuarantineDialog())
-            {
-                dialog.ShowDialog(this);
-            }
-            RefreshStatusAsync();
+            NavigateTo("quarantine", true);
         }
 
         private void ShowIoc()
