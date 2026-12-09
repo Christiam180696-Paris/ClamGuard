@@ -202,6 +202,22 @@ namespace ClamGuard
         public Func<bool> StopUpdateService;
         public Action StartUpdateService;
 
+        private volatile bool inUpdateServiceStep;
+
+        /// <summary>
+        /// La limpieza está en el paso de la caché de Windows Update (parar
+        /// wuauserv, borrar y volver a arrancarlo). Quien cierra la aplicación
+        /// espera más en este paso para no dejar Windows Update detenido.
+        /// </summary>
+        public bool InUpdateServiceStep { get { return inUpdateServiceStep; } }
+
+        /// <summary>
+        /// Lo más que puede tardar ese paso tras una cancelación: parar el
+        /// servicio (hasta ServiceWait), y si no se para, intentar arrancarlo
+        /// (otro ServiceWait), con algo de margen.
+        /// </summary>
+        public static readonly TimeSpan UpdateServiceWorstCase = TimeSpan.FromSeconds(65);
+
         public CleanupEngine(CleanupRoots roots)
         {
             if (roots == null) throw new ArgumentNullException("roots");
@@ -272,9 +288,11 @@ namespace ClamGuard
                 else
                 {
                     Walk walk = new Walk(token, false, null);
-                    List<VerifiedRoot> verified = ResolveRoots(kind, walk);
+                    List<VerifiedRoot> verified = new List<VerifiedRoot>();
                     try
                     {
+                        // Dentro del try: si se cancela a mitad, las raíces ya abiertas se cierran.
+                        ResolveRoots(kind, walk, verified);
                         WalkRoots(kind, verified, walk);
                     }
                     finally
@@ -324,13 +342,16 @@ namespace ClamGuard
                         continue;
                     }
 
-                    List<VerifiedRoot> verified = ResolveRoots(kind, walk);
+                    List<VerifiedRoot> verified = new List<VerifiedRoot>();
                     bool wasRunning = false;
                     try
                     {
+                        // Dentro del try: si se cancela a mitad, las raíces ya abiertas se cierran.
+                        ResolveRoots(kind, walk, verified);
                         if (verified.Count == 0) continue;
                         if (kind == CleanupKind.UpdateCache)
                         {
+                            inUpdateServiceStep = true;
                             try
                             {
                                 wasRunning = StopUpdateService != null && StopUpdateService();
@@ -355,6 +376,7 @@ namespace ClamGuard
                             try { StartUpdateService(); }
                             catch { }
                         }
+                        inUpdateServiceStep = false;
                     }
                 }
             }
@@ -399,11 +421,15 @@ namespace ClamGuard
             }
         }
 
-        private List<VerifiedRoot> ResolveRoots(CleanupKind kind, Walk walk)
+        /// <summary>
+        /// Abre y comprueba las raíces de la categoría y las añade a result a
+        /// medida que se abren: el que llama las cierra en su finally aunque
+        /// se cancele a mitad.
+        /// </summary>
+        private void ResolveRoots(CleanupKind kind, Walk walk, List<VerifiedRoot> result)
         {
-            List<VerifiedRoot> result = new List<VerifiedRoot>();
             List<string> list = RootsFor(kind);
-            if (list == null) return result;
+            if (list == null) return;
             foreach (string root in list.ToArray())
             {
                 walk.Token.ThrowIfCancellationRequested();
@@ -417,7 +443,6 @@ namespace ClamGuard
                 if (dup) v.Handle.Dispose();
                 else result.Add(v);
             }
-            return result;
         }
 
         private static void DisposeRoots(List<VerifiedRoot> list)
@@ -442,8 +467,12 @@ namespace ClamGuard
             if (IsExcluded(expected)) return null;
             if (!Directory.Exists(expected)) return null;
 
-            SafeFileHandle h = Native.Open(expected, Native.FILE_READ_ATTRIBUTES,
-                Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE,
+            // Con FILE_LIST_DIRECTORY el modo de compartir cuenta (con solo
+            // atributos Windows no lo aplica): sin FILE_SHARE_DELETE nadie puede
+            // renombrar ni borrar la raíz mientras está abierta. FILE_SHARE_WRITE
+            // sí hace falta: renombrar algo dentro abre la carpeta para escribir,
+            // y los programas siguen usando sus temporales durante la limpieza.
+            SafeFileHandle h = Native.Open(expected, Native.TraverseAccess, Native.TraverseShare,
                 Native.FILE_FLAG_BACKUP_SEMANTICS | Native.FILE_FLAG_OPEN_REPARSE_POINT);
             if (h == null) { walk.RootsSkipped++; return null; }
             Native.BY_HANDLE_FILE_INFORMATION info;
@@ -544,12 +573,13 @@ namespace ClamGuard
                 if ((attrs & FileAttributes.Directory) != 0)
                 {
                     if (!recurse) continue;
-                    // La carpeta se abre sin seguir reanálisis y sin compartir el
-                    // borrado (no se puede renombrar ni cambiar por una unión
-                    // mientras se recorre); se recorre por su ruta real comprobada.
+                    // La carpeta se abre sin seguir reanálisis, con permiso de
+                    // listar y sin compartir el borrado: mientras se recorre nadie
+                    // puede renombrarla ni cambiarla por una unión. Se recorre por
+                    // su ruta real comprobada.
                     string childReal;
                     SafeFileHandle child = OpenVerified(path, rootReal, true,
-                        Native.FILE_READ_ATTRIBUTES, Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, out childReal);
+                        Native.TraverseAccess, Native.TraverseShare, out childReal);
                     if (child == null)
                     {
                         if (!IsDataPath(path)) walk.Skipped++;
@@ -659,13 +689,25 @@ namespace ClamGuard
         private void TryDeleteDirectory(string dirReal, string rootReal)
         {
             string real;
-            SafeFileHandle h = OpenVerified(dirReal, rootReal, true, Native.DELETE | Native.FILE_READ_ATTRIBUTES,
-                Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE | Native.FILE_SHARE_DELETE, out real);
+            uint share = Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE | Native.FILE_SHARE_DELETE;
+            SafeFileHandle h = OpenVerified(dirReal, rootReal, true,
+                Native.DELETE | Native.FILE_READ_ATTRIBUTES | Native.FILE_WRITE_ATTRIBUTES, share, out real);
+            if (h == null)
+            {
+                h = OpenVerified(dirReal, rootReal, true, Native.DELETE | Native.FILE_READ_ATTRIBUTES, share, out real);
+            }
             if (h == null) return;
             using (h)
             {
+                Native.BY_HANDLE_FILE_INFORMATION info;
+                if (!Native.GetInfo(h, out info)) return;
+                // Una carpeta de solo lectura no se puede borrar: se quita el
+                // atributo en este mismo identificador comprobado y, si al final
+                // no se borra (no está vacía), se vuelve a poner.
+                bool readOnly = (info.dwFileAttributes & Native.FILE_ATTRIBUTE_READONLY) != 0;
+                if (readOnly && !Native.SetAttributes(h, info.dwFileAttributes & ~Native.FILE_ATTRIBUTE_READONLY)) return;
                 // Falla sola si la carpeta no está vacía.
-                Native.MarkForDeletion(h);
+                if (!Native.MarkForDeletion(h) && readOnly) Native.SetAttributes(h, info.dwFileAttributes);
             }
         }
 
@@ -923,7 +965,12 @@ namespace ClamGuard
             public const uint DELETE = 0x00010000;
             public const uint FILE_READ_ATTRIBUTES = 0x0080;
             public const uint FILE_WRITE_ATTRIBUTES = 0x0100;
+            public const uint FILE_LIST_DIRECTORY = 0x0001;
             public const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2, FILE_SHARE_DELETE = 4;
+            /// <summary>Carpetas que se recorren: listar (para que el modo de compartir cuente) y atributos.</summary>
+            public const uint TraverseAccess = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+            /// <summary>Sin FILE_SHARE_DELETE: no se pueden renombrar ni borrar mientras están abiertas.</summary>
+            public const uint TraverseShare = FILE_SHARE_READ | FILE_SHARE_WRITE;
             public const uint OPEN_EXISTING = 3;
             public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
             public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;

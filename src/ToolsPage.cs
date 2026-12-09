@@ -69,6 +69,8 @@ namespace ClamGuard
         private bool _resultShown;
         private CancellationTokenSource _cts;
         private Task _cleanTask;
+        /// <summary>Motor de la limpieza en marcha (para saber si esta en el paso de Windows Update).</summary>
+        private CleanupEngine _cleanEngine;
 
         // Reparacion de Windows
         private readonly SectionCard _repairCard;
@@ -184,8 +186,9 @@ namespace ClamGuard
             _list.Columns.Add("Tamaño", Px(100), HorizontalAlignment.Right);
             _list.ItemCheck += delegate(object sender, ItemCheckEventArgs e)
             {
-                // Mientras trabaja una herramienta la seleccion no cambia.
-                if (!_fillingList && ToolRunning) e.NewValue = e.CurrentValue;
+                // Mientras se analiza o se limpia la seleccion no cambia; con SFC,
+                // DISM o las demas herramientas en marcha si se puede preparar.
+                if (!_fillingList && (CleanupRunning || ActionRunning)) e.NewValue = e.CurrentValue;
             };
             _list.ItemChecked += delegate
             {
@@ -267,6 +270,7 @@ namespace ClamGuard
             {
                 if (_fillingDrives) return;
                 UpdateState();
+                SyncDriveResults();
                 RelayoutTools();
             };
             _chkdsk = new RepairTool(this, ToolResultStore.Chkdsk, "chkdsk.exe", "{0} /scan", true, true, RepairTimeoutMs,
@@ -278,11 +282,13 @@ namespace ClamGuard
             _offlineRepair.Visible = false;
             _offlineRepair.Click += delegate { ScheduleOfflineRepair(); };
             _chkdsk.Extra = _offlineRepair;
+            _chkdsk.NotRunOnDrive = "Aún no se ha comprobado esta unidad.";
             _defrag = new RepairTool(this, ToolResultStore.Defrag, "defrag.exe", "{0} /O", true, true, DefragTimeoutMs,
                 "Optimizar la unidad",
                 "Desfragmenta los discos duros y envía TRIM a los SSD, según el tipo de unidad (defrag /O). En discos grandes puede tardar bastante.",
                 "Optimizar unidad", "Optimizando la unidad {0}…", "Optimizando la unidad {1}… {0} %",
                 ToolParsers.Generic);
+            _defrag.NotRunOnDrive = "Aún no se ha optimizado esta unidad.";
             _diskSeparator1 = NewSeparator();
             _diskSeparator2 = NewSeparator();
             _diskRow.Controls.Add(_driveCaption);
@@ -489,6 +495,7 @@ namespace ClamGuard
         public override void OnPageShown()
         {
             base.OnPageShown();
+            FinishPendingRun();
             UpdateSummary();
             UpdateRepairLast();
         }
@@ -596,6 +603,24 @@ namespace ClamGuard
             }
         }
 
+        /// <summary>
+        /// Windows se esta apagando o cerrando la sesion (lo marca la ventana
+        /// principal): al salir no se espera mas de lo imprescindible.
+        /// </summary>
+        public static volatile bool WindowsShuttingDown;
+
+        /// <summary>
+        /// Cuanto se espera, al cerrar la pagina, a que una limpieza cancelada
+        /// termine: en el paso de Windows Update lo que puede tardar el servicio
+        /// (para dejarlo arrancado); si no, unos segundos; al apagar, casi nada.
+        /// </summary>
+        public static TimeSpan CleanupExitWait(bool updateServiceStep, bool shuttingDown)
+        {
+            if (shuttingDown) return TimeSpan.FromSeconds(2);
+            if (updateServiceStep) return CleanupEngine.UpdateServiceWorstCase;
+            return TimeSpan.FromSeconds(5);
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
@@ -622,14 +647,22 @@ namespace ClamGuard
                     try { repairTask.Wait(TimeSpan.FromSeconds(6)); }
                     catch (Exception) { }
                 }
-                // Una limpieza se detiene en el siguiente archivo y vuelve a arrancar
-                // Windows Update si lo paro: se espera un poco para no dejarlo a medias
-                // al salir de ClamGuard.
+                // Una limpieza se detiene en el siguiente archivo. Si esta en el paso
+                // de Windows Update se espera lo que puede tardar el servicio, para
+                // dejarlo arrancado; si no, poco. Al apagar Windows, casi nada.
                 Task clean = _cleanTask;
+                CleanupEngine engine = _cleanEngine;
                 if (clean != null && !clean.IsCompleted)
                 {
-                    try { clean.Wait(TimeSpan.FromSeconds(15)); }
-                    catch (Exception) { }
+                    System.Diagnostics.Stopwatch waited = System.Diagnostics.Stopwatch.StartNew();
+                    while (!clean.IsCompleted)
+                    {
+                        bool updateStep = engine != null && engine.InUpdateServiceStep;
+                        TimeSpan left = CleanupExitWait(updateStep, WindowsShuttingDown) - waited.Elapsed;
+                        if (left <= TimeSpan.Zero) break;
+                        try { clean.Wait(left < TimeSpan.FromMilliseconds(200) ? left : TimeSpan.FromMilliseconds(200)); }
+                        catch (Exception) { break; }
+                    }
                 }
             }
             base.Dispose(disposing);
@@ -908,7 +941,7 @@ namespace ClamGuard
 
         private void UpdateSelectionText()
         {
-            if (!_analyzed || ToolRunning) return;
+            if (!_analyzed || CleanupRunning) return;
             List<ListViewItem> items = CheckedItems();
             long bytes = 0;
             foreach (ListViewItem item in items) bytes += Math.Max(0, ((CleanupCategory)item.Tag).Bytes);
@@ -1007,8 +1040,17 @@ namespace ClamGuard
         protected override void OnActionFailed(Exception ex)
         {
             base.OnActionFailed(ex);
+            if (_cleaning)
+            {
+                // La limpieza no llego a FinishClean: su token se libera aqui.
+                CancellationTokenSource cts = _cts;
+                _cts = null;
+                if (cts != null) cts.Dispose();
+            }
             _cleaning = false;
+            _cancelRequested = false;
             _cleanTask = null;
+            _cleanEngine = null;
             UpdateState();
         }
 
@@ -1117,7 +1159,7 @@ namespace ClamGuard
                 kinds.Add(cat.Kind);
                 bytes += Math.Max(0, cat.Bytes);
             }
-            string question = L10n.T("Se borrarán {0} de las categorías marcadas. Los archivos borrados no se pueden recuperar.",
+            string question = L10n.T("Se borrarán unos {0} de las categorías marcadas. Los archivos borrados no se pueden recuperar.",
                 ClamAv.FormatBytes(bytes));
             if (kinds.Contains(CleanupKind.RecycleBin)) question += "\n\n" + L10n.T("La papelera de reciclaje se vaciará.");
             if (kinds.Contains(CleanupKind.UpdateCache))
@@ -1138,6 +1180,7 @@ namespace ClamGuard
             CancellationToken token = cts.Token;
             _cts = cts;
             _cleaning = true;
+            _cleanEngine = engine;
             _cancelRequested = false;
             _status.Text = L10n.T("Liberando espacio…");
             _bar.IsIndeterminate = true;
@@ -1168,6 +1211,7 @@ namespace ClamGuard
             {
                 // No se pudo empezar (otra operacion se adelanto).
                 _cleaning = false;
+                _cleanEngine = null;
                 if (_cts == cts) _cts = null;
                 cts.Dispose();
                 UpdateSelectionText();
@@ -1186,6 +1230,7 @@ namespace ClamGuard
             _cleaning = false;
             _cancelRequested = false;
             _cleanTask = null;
+            _cleanEngine = null;
             if (_cts == cts) _cts = null;
             cts.Dispose();
             UpdateState();
@@ -1331,11 +1376,22 @@ namespace ClamGuard
             return string.IsNullOrEmpty(letter) ? string.Empty : letter.TrimEnd(':');
         }
 
-        /// <summary>Letra de la unidad elegida («C:») o null.</summary>
+        /// <summary>Letra de la unidad elegida («C:») o null (tambien si no es una letra valida).</summary>
         private string SelectedLetter()
         {
             ToolDrive drive = SelectedDrive;
-            return drive != null && !string.IsNullOrEmpty(drive.Letter) ? drive.Letter : null;
+            return drive != null && IsDriveLetter(drive.Letter) ? drive.Letter : null;
+        }
+
+        /// <summary>
+        /// Solo «X:» (una letra y dos puntos) llega a los argumentos de chkdsk,
+        /// fsutil y defrag; cualquier otra cosa se rechaza y no se ejecuta nada.
+        /// </summary>
+        public static bool IsDriveLetter(string letter)
+        {
+            if (letter == null || letter.Length != 2 || letter[1] != ':') return false;
+            char c = letter[0];
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
         }
 
         /// <summary>Vuelve a leer las unidades (DriveSource) conservando la elegida.</summary>
@@ -1365,7 +1421,20 @@ namespace ClamGuard
                 else _mediaPending = true;
             }
             UpdateState();
+            SyncDriveResults();
             RelayoutTools();
+        }
+
+        /// <summary>
+        /// chkdsk y defrag muestran el resultado de la unidad elegida: el de esta
+        /// sesion si lo hay; si no, el ultimo guardado de esa unidad.
+        /// </summary>
+        private void SyncDriveResults()
+        {
+            if (_chkdsk == null || _defrag == null) return;
+            string letter = SelectedLetter();
+            _chkdsk.ShowDrive(letter);
+            _defrag.ShowDrive(letter);
         }
 
         private void FillDrives(IList<ToolDrive> drives, string select)
@@ -1399,6 +1468,13 @@ namespace ClamGuard
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            // Una herramienta que termino sin ventana se cierra en cuanto la hay.
+            ToolRun pending = _current;
+            if (pending != null && pending.Done)
+            {
+                try { BeginInvoke((MethodInvoker)FinishPendingRun); }
+                catch (InvalidOperationException) { }
+            }
             if (_mediaPending)
             {
                 _mediaPending = false;
@@ -1492,6 +1568,7 @@ namespace ClamGuard
                 target = SelectedLetter();
                 if (target == null) return;
                 if (tool == _chkdsk && !SelectedDrive.IsNtfs) return;
+                if (!IsDriveLetter(target)) return;
             }
             if (tool == _winsock)
             {
@@ -1521,6 +1598,12 @@ namespace ClamGuard
         private void StartRun(ToolRun run)
         {
             if (run == null || ToolRunning || ActionRunning || IsDisposed || !IsHandleCreated) return;
+            // Una unidad que no es «X:» nunca llega a la linea de comandos.
+            if ((run.Target != null || run.Tool.NeedsDrive) && !IsDriveLetter(run.Target))
+            {
+                AppLog.Warn("Herramientas: unidad no valida, no se ejecuta " + run.Exe + ".");
+                return;
+            }
             run.Cts = new CancellationTokenSource();
             CancellationToken token = run.Cts.Token;
             run.Id = ++_repairRun;
@@ -1553,6 +1636,9 @@ namespace ClamGuard
                 {
                     error = ex;
                 }
+                run.Result = result;
+                run.Error = error;
+                run.Done = true;
                 PostRepairDone(run, result, error);
             });
         }
@@ -1568,8 +1654,22 @@ namespace ClamGuard
             catch (InvalidOperationException) { }
         }
 
+        /// <summary>
+        /// Si la herramienta termino cuando la pagina no tenia ventana, el aviso
+        /// del final no llego: se cierra ahora (al volver a la pagina o al
+        /// recrearse la ventana) para que la fila no se quede «en marcha».
+        /// </summary>
+        private void FinishPendingRun()
+        {
+            ToolRun run = _current;
+            if (run != null && run.Done && !IsDisposed) FinishRepair(run, run.Result, run.Error);
+        }
+
         private void FinishRepair(ToolRun run, ProcessResult result, Exception error)
         {
+            // Puede llegar dos veces (BeginInvoke y FinishPendingRun): solo cuenta la primera.
+            if (run.Finished) return;
+            run.Finished = true;
             RepairTool tool = run.Tool;
             string exe = run.Exe;
             // Si el proceso ya habia terminado, un Cancelar tardio no descarta su resultado.
@@ -1609,7 +1709,11 @@ namespace ClamGuard
             }
             // Una cancelacion no dice nada del sistema: se conserva el ultimo resultado.
             if (run.SaveKey != null && report.Outcome != ToolOutcome.Canceled)
+            {
                 ToolResultStore.Save(run.SaveKey, DateTime.UtcNow, report.Summary);
+                // chkdsk y defrag tambien por unidad («chkdsk:C:»).
+                if (run.Target != null) ToolResultStore.Save(RepairTool.DriveKey(run.SaveKey, run.Target), DateTime.UtcNow, report.Summary);
+            }
             AppLog.Info("Herramientas: " + exe + " " + run.Arguments + " terminó (" + report.Outcome + ", código " + report.ExitCode + "): " + report.Summary);
             tool.Finish(report, run.Target);
             tool.UpdateLast();
@@ -1658,6 +1762,12 @@ namespace ClamGuard
             public string StatusText;
             public CancellationTokenSource Cts;
             public int Id;
+            /// <summary>El ejecutor termino (Result/Error ya estan puestos).</summary>
+            public volatile bool Done;
+            public ProcessResult Result;
+            public Exception Error;
+            /// <summary>FinishRepair ya la cerro.</summary>
+            public bool Finished;
         }
 
         private void DefaultShowReport(string title, string text)
@@ -1711,6 +1821,9 @@ namespace ClamGuard
             private bool _runCancellable;
             private string _target;
             private ToolReport _report;
+            /// <summary>Resultado de esta sesion por unidad (chkdsk y defrag).</summary>
+            private readonly Dictionary<string, ToolReport> _driveReports =
+                new Dictionary<string, ToolReport>(StringComparer.OrdinalIgnoreCase);
 
             /// <param name="arguments">Argumentos; con una unidad, «{0}» es su letra («C:»).</param>
             internal RepairTool(ToolsPage page, string key, string exe, string arguments, bool needsDrive,
@@ -1793,6 +1906,15 @@ namespace ClamGuard
             /// <summary>Aviso bajo un resultado correcto (Winsock: reiniciar).</summary>
             public string SuccessHint { get; set; }
 
+            /// <summary>chkdsk y defrag: texto si la unidad elegida no tiene resultado guardado.</summary>
+            public string NotRunOnDrive { get; set; }
+
+            /// <summary>Clave en ToolResultStore del resultado de una unidad («chkdsk:C:»).</summary>
+            public static string DriveKey(string key, string letter)
+            {
+                return key + ":" + (letter ?? string.Empty).ToUpperInvariant();
+            }
+
             /// <summary>Boton extra junto al principal (chkdsk: «Reparar al reiniciar»).</summary>
             internal RoundedButton Extra { get; set; }
 
@@ -1871,9 +1993,48 @@ namespace ClamGuard
             {
                 DateTime when;
                 string summary;
-                _last.Text = ToolResultStore.TryGet(Key, out when, out summary)
+                string key = Key;
+                string none = "Aún no se ha ejecutado en este equipo.";
+                if (NeedsDrive)
+                {
+                    // El ultimo resultado es el de la unidad elegida.
+                    string letter = _page.SelectedLetter();
+                    if (letter != null)
+                    {
+                        key = DriveKey(Key, letter);
+                        if (!string.IsNullOrEmpty(NotRunOnDrive)) none = NotRunOnDrive;
+                    }
+                }
+                _last.Text = ToolResultStore.TryGet(key, out when, out summary)
                     ? L10n.T("Última vez: {0} · {1}", FriendlyDate(when, DateTime.Now), L10n.Tr(summary))
-                    : L10n.T("Aún no se ha ejecutado en este equipo.");
+                    : L10n.T(none);
+            }
+
+            /// <summary>
+            /// Unidad elegida (chkdsk y defrag): su resultado de esta sesion o, si
+            /// no hay, su ultimo resultado guardado. Mientras corre no cambia nada.
+            /// </summary>
+            internal void ShowDrive(string letter)
+            {
+                if (!NeedsDrive || _running) return;
+                ToolReport report;
+                if (letter != null && _driveReports.TryGetValue(letter, out report))
+                {
+                    if (!_resultShown || !string.Equals(_target, letter, StringComparison.OrdinalIgnoreCase))
+                        Display(report, letter);
+                }
+                else if (_resultShown)
+                {
+                    _report = null;
+                    _target = null;
+                    _resultShown = false;
+                    _result.Visible = false;
+                    _details.Visible = false;
+                    _hintShown = false;
+                    _hint.Visible = false;
+                    _last.Visible = true;
+                }
+                UpdateLast();
             }
 
             /// <param name="target">Unidad («C:») o null.</param>
@@ -1917,10 +2078,18 @@ namespace ClamGuard
             {
                 _running = false;
                 _cancelRequested = false;
-                _report = report;
                 _bar.IsIndeterminate = false;
                 _bar.Visible = false;
                 _status.Visible = false;
+                if (NeedsDrive && !string.IsNullOrEmpty(target)) _driveReports[target] = report;
+                Display(report, target);
+            }
+
+            /// <summary>Muestra un resultado (de esta ejecucion o de otra unidad ya comprobada).</summary>
+            private void Display(ToolReport report, string target)
+            {
+                _report = report;
+                _target = target;
 
                 // Siempre el resumen del interprete: «reparacion pendiente» comparte
                 // resultado con «ya hay otra en marcha» pero no el texto.

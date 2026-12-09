@@ -3202,6 +3202,47 @@ try {
     $null = $eng.Clean([ClamGuard.CleanupKind[]]@($CK::UpdateCache), $noToken, $noProgress)
     Check 'Limpieza: sin raices utiles de Update no se toca el servicio' ($script:cgCalls.Count -eq 0) ($script:cgCalls -join ',')
 
+    # Carpetas de solo lectura: vacias (o vaciadas) se borran igual.
+    $rd = Join-Path $cgBase 'rodirs'
+    New-Item -ItemType Directory -Path (Join-Path $rd 'empty-ro') -Force | Out-Null
+    New-CgFile (Join-Path $rd 'full-ro\x.tmp') 10
+    foreach ($n in @('empty-ro', 'full-ro')) { (Get-Item (Join-Path $rd $n)).Attributes = 'Directory, ReadOnly' }
+    $roots = New-CgRoots; $roots.UserTemp.Add($rd)
+    $null = (New-CgEngine $roots).Clean([ClamGuard.CleanupKind[]]@($CK::UserTemp), $noToken, $noProgress)
+    Check 'Limpieza: carpetas de solo lectura vacias se borran' (-not (Test-Path (Join-Path $rd 'empty-ro')) -and -not (Test-Path (Join-Path $rd 'full-ro')) -and (Test-Path $rd)) (@(Get-ChildItem $rd -Force | ForEach-Object { $_.Name }) -join ',')
+
+    # Mientras se recorre, ni la raiz ni la carpeta en curso se pueden renombrar.
+    $rn = Join-Path $cgBase 'renroot'
+    New-CgFile (Join-Path $rn 'sub\a.tmp') 10
+    New-CgFile (Join-Path $rn 'sub\b.tmp') 10
+    $script:cgRename = New-Object System.Collections.ArrayList
+    $renameProgress = [Action[string]]{ param($s)
+        # El primer aviso es el titulo de la categoria (aun no hay nada abierto).
+        if ($script:cgRename.Count -gt 0 -or -not $s.Contains('\')) { return }
+        foreach ($pair in @(@((Join-Path $rn 'sub'), (Join-Path $rn 'sub-moved')), @($rn, ($rn + '-moved')))) {
+            try { [IO.Directory]::Move($pair[0], $pair[1]); [void]$script:cgRename.Add('movida'); [IO.Directory]::Move($pair[1], $pair[0]) } catch { [void]$script:cgRename.Add('bloqueada') }
+        }
+    }
+    $roots = New-CgRoots; $roots.UserTemp.Add($rn)
+    $null = (New-CgEngine $roots).Clean([ClamGuard.CleanupKind[]]@($CK::UserTemp), $noToken, $renameProgress)
+    Check 'Limpieza: la raiz y la carpeta en curso no se pueden renombrar mientras se recorren' ((($script:cgRename -join ',') -eq 'bloqueada,bloqueada') -and -not (Test-Path (Join-Path $rn 'sub'))) ($script:cgRename -join ',')
+
+    # El motor dice cuando esta en el paso de la cache de Update (parar, borrar, arrancar).
+    $uf = Join-Path $cgBase 'updflag'
+    New-CgFile (Join-Path $uf 'pkg.cab') 10
+    $roots = New-CgRoots; $roots.UpdateCache.Add($uf); $roots.WindowsTemp.Add($wt)
+    $script:cgFlagEng = New-CgEngine $roots
+    $script:cgCalls.Clear()
+    $script:cgFlagEng.StopUpdateService = [Func[bool]]{ [void]$script:cgCalls.Add('stop:' + $script:cgFlagEng.InUpdateServiceStep); $true }
+    $script:cgFlagEng.StartUpdateService = [Action]{ [void]$script:cgCalls.Add('start:' + $script:cgFlagEng.InUpdateServiceStep) }
+    $flagProgress = [Action[string]]{ param($s) [void]$script:cgCalls.Add('p:' + $script:cgFlagEng.InUpdateServiceStep) }
+    $null = $script:cgFlagEng.Clean([ClamGuard.CleanupKind[]]@($CK::WindowsTemp, $CK::UpdateCache), $noToken, $flagProgress)
+    $cgFlagSeq = $script:cgCalls -join ','
+    Check 'Limpieza: InUpdateServiceStep solo durante el paso de la cache de Update' ($cgFlagSeq.StartsWith('p:False') -and $cgFlagSeq.Contains('stop:True') -and $cgFlagSeq.Contains('start:True') -and -not $script:cgFlagEng.InUpdateServiceStep) $cgFlagSeq
+    $wu = [ClamGuard.ToolsPage]::CleanupExitWait($true, $false); $wn = [ClamGuard.ToolsPage]::CleanupExitWait($false, $false)
+    $ws = [ClamGuard.ToolsPage]::CleanupExitWait($true, $true)
+    Check 'Limpieza: al salir se espera lo que tarda Update solo en su paso, poco si no y casi nada al apagar' ($wu -ge [ClamGuard.CleanupEngine]::UpdateServiceWorstCase -and $wu.TotalSeconds -ge 60 -and $wn.TotalSeconds -le 5 -and $ws.TotalSeconds -le 3) "$wu $wn $ws"
+
     # Comprobaciones puras: ruta real dentro de la raiz y raices aceptables
     $CE = [ClamGuard.CleanupEngine]
     Check 'IsPathUnder: \\?\C:\a\b\c dentro de C:\a\b' ($CE::IsPathUnder('\\?\C:\a\b\c', 'C:\a\b'))
@@ -3264,6 +3305,7 @@ public class CgFakeToolRunner : ClamGuard.IToolRunner
     public ManualResetEvent Gate;
     public volatile bool Started;
     public volatile bool SawCancel;
+    public volatile bool Done;
     public string LastExe;
     public string LastArguments;
     public Encoding LastEncoding;
@@ -3289,6 +3331,7 @@ public class CgFakeToolRunner : ClamGuard.IToolRunner
         r.Output = Output;
         r.Canceled = token.IsCancellationRequested;
         SawCancel = r.Canceled;
+        Done = true;
         return r;
     }
 }
@@ -4039,6 +4082,117 @@ try {
     if ($dkEnForm -ne $null) { $dkEnForm.Dispose() }
     [ClamGuard.L10n]::Load('es-ES')
     Remove-Item ([ClamGuard.AppPaths]::ToolResultsFile) -Force -ErrorAction SilentlyContinue
+}
+
+# Ajustes finales: letra de unidad, confirmacion, seleccion durante SFC, resultado por unidad y fila atascada.
+$fxForm = $null
+$fxGate = $null
+Remove-Item ([ClamGuard.AppPaths]::ToolResultsFile) -Force -ErrorAction SilentlyContinue
+try {
+    $TPk = [ClamGuard.ToolParsers]
+    $TPg = [ClamGuard.ToolsPage]
+    Check 'Herramientas: IsDriveLetter solo acepta X:' ($TPg::IsDriveLetter('C:') -and $TPg::IsDriveLetter('d:') -and -not $TPg::IsDriveLetter('C:\') -and -not $TPg::IsDriveLetter('C: /f') -and -not $TPg::IsDriveLetter('CC:') -and -not $TPg::IsDriveLetter('1:') -and -not $TPg::IsDriveLetter('') -and -not $TPg::IsDriveLetter($null) -and -not $TPg::IsDriveLetter("C:`n"))
+    $fxRunner = New-Object CgFakeToolRunner
+    $fxForm = New-Object System.Windows.Forms.Form
+    $fxForm.ClientSize = New-Object System.Drawing.Size 1000, 760
+    $fx = New-Object ClamGuard.ToolsPage -ArgumentList $fxRunner, ([CgFakeCleanup]::Factory((New-CgRoots)))
+    $fx.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $fxForm.Controls.Add($fx)
+    $null = $fx.Handle
+    foreach ($c in (Get-Descendants $fx)) { $null = $c.Handle }
+    $fx.Ask = $tpAsk
+    $fx.ShowReport = [Action[string, string]]{ param($t, $x) }
+    $fx.MediaTypeSource = $null
+
+    # Una letra que no es X: no llega nunca a chkdsk, fsutil ni defrag.
+    $fx.DriveSource = [CgDiskFakes]::Drives(([CgDiskFakes]::Drive('C: /f', 'Mala', 'NTFS', 1000, 'SSD')))
+    $fx.OnPageShown()
+    Set-UiContext
+    $onClick.Invoke($fx.Chkdsk.Button, @([EventArgs]::Empty))
+    $onClick.Invoke($fx.Defrag.Button, @([EventArgs]::Empty))
+    Wait-ToolsIdle $fx
+    Check 'Herramientas: con una letra de unidad no valida no se ejecuta nada' ($fxRunner.Calls -eq 0 -and -not $fx.ToolRunning) ($fxRunner.History -join ' | ')
+
+    # Resultado de chkdsk por unidad: otra unidad no muestra el de C.
+    $fx.DriveSource = [CgDiskFakes]::Drives(([CgDiskFakes]::Drive('C:', 'Windows', 'NTFS', 1000, 'SSD')), ([CgDiskFakes]::Drive('E:', '', 'NTFS', 2000, 'HDD')))
+    $null = $fx.SelectDrive('C:')
+    $fxRunner.Output = "Windows has scanned the file system and found no problems.`r`nNo further action is required."
+    $fxRunner.ExitCode = 0
+    Set-UiContext
+    $onClick.Invoke($fx.Chkdsk.Button, @([EventArgs]::Empty))
+    Wait-ToolsIdle $fx
+    $fxC = $fx.Chkdsk.ResultText
+    $null = $fx.SelectDrive('E:')
+    $fxE = $fx.Chkdsk.ResultText; $fxELast = $fx.Chkdsk.LastText
+    $null = $fx.SelectDrive('C:')
+    Check 'Herramientas: el resultado de chkdsk es de su unidad' ($fxC.StartsWith('Unidad C ') -and $fxE -eq '' -and $fxELast -eq (Es 'A{u}n no se ha comprobado esta unidad.') -and $fx.Chkdsk.ResultText -eq $fxC) "C=$fxC E=$fxE ultimo=$fxELast"
+    $fx.Dispose(); $fxForm.Controls.Clear()
+    $fx = New-Object ClamGuard.ToolsPage -ArgumentList $fxRunner, ([CgFakeCleanup]::Factory((New-CgRoots)))
+    $fx.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $fxForm.Controls.Add($fx)
+    $null = $fx.Handle
+    foreach ($c in (Get-Descendants $fx)) { $null = $c.Handle }
+    $fx.Ask = $tpAsk
+    $fx.ShowReport = [Action[string, string]]{ param($t, $x) }
+    $fx.MediaTypeSource = $null
+    $fx.DriveSource = [CgDiskFakes]::Drives(([CgDiskFakes]::Drive('C:', 'Windows', 'NTFS', 1000, 'SSD')), ([CgDiskFakes]::Drive('E:', '', 'NTFS', 2000, 'HDD')))
+    $fx.OnPageShown()
+    $fxCLast = $fx.Chkdsk.LastText
+    $null = $fx.SelectDrive('E:')
+    Check 'Herramientas: la ultima vez de chkdsk se guarda por unidad' ($fxCLast.Contains($TPk::ChkdskOk) -and $fx.Chkdsk.LastText -eq (Es 'A{u}n no se ha comprobado esta unidad.') -and $fx.Defrag.LastText -eq (Es 'A{u}n no se ha optimizado esta unidad.')) "C=$fxCLast E=$($fx.Chkdsk.LastText) defrag=$($fx.Defrag.LastText)"
+    $null = $fx.SelectDrive('C:')
+
+    # La confirmacion de la limpieza da una cantidad aproximada.
+    $fxCats = New-Object 'System.Collections.Generic.List[ClamGuard.CleanupCategory]'
+    foreach ($k in @([ClamGuard.CleanupKind]::WindowsTemp, [ClamGuard.CleanupKind]::UserTemp)) {
+        $cat = New-Object ClamGuard.CleanupCategory
+        $cat.Kind = $k; $cat.Title = [ClamGuard.CleanupEngine]::TitleFor($k); $cat.Bytes = 2048; $cat.Files = 1
+        $fxCats.Add($cat)
+    }
+    $fx.ShowCategories($fxCats)
+    $script:tpAsks.Clear(); $script:tpAnswer = $tpNo
+    $onClick.Invoke($fx.CleanButton, @([EventArgs]::Empty))
+    Check 'Herramientas: la confirmacion dice unos X' ($script:tpAsks.Count -eq 1 -and $script:tpAsks[0].StartsWith((Es 'Se borrar{a}n unos ') + [ClamGuard.ClamAv]::FormatBytes(4096))) ($script:tpAsks -join ' | ')
+
+    # Con SFC en marcha la seleccion de la limpieza se puede cambiar.
+    $fxGate = New-Object System.Threading.ManualResetEvent $false
+    $fxRunner.Gate = $fxGate
+    $fxRunner.Lines = @('Verification 10% complete.'); $fxRunner.LinesAfter = @()
+    $fxRunner.Output = 'Windows Resource Protection did not find any integrity violations.'
+    Set-UiContext
+    $onClick.Invoke($fx.Sfc.Button, @([EventArgs]::Empty))
+    [void](Wait-TpUntil { $fx.Sfc.Percent -eq 10 })
+    $fxItem = $fx.CleanupList.Items[0]
+    $fxItem.Checked = $false
+    Check 'Herramientas: con SFC en marcha se puede cambiar la seleccion de la limpieza' ($fx.Sfc.Running -and -not $fxItem.Checked -and $fx.CleanupStatus.Contains('1 ') -and -not $fx.CleanButton.Enabled) "estado=$($fx.CleanupStatus)"
+    $fxItem.Checked = $true
+
+    # Si la ventana de la pagina no existe cuando SFC termina, la fila no se queda en marcha.
+    $fxRunner.Done = $false
+    $fx.GetType().GetMethod('DestroyHandle', $npi).Invoke($fx, @())
+    [void]$fxGate.Set()
+    [void](Wait-TpUntil { $fxRunner.Done })
+    Start-Sleep -Milliseconds 300
+    $fxStuck = $fx.Sfc.Running
+    $null = $fx.Handle
+    $fx.OnPageShown()
+    [void](Wait-TpUntil { -not $fx.ToolRunning })
+    Check 'Herramientas: una herramienta que termina sin ventana se cierra al volver a la pagina' ($fxStuck -and -not $fx.Sfc.Running -and -not $fx.ToolRunning -and $fx.Sfc.ResultText -eq $TPk::SfcOk -and $fx.Chkdsk.Button.Enabled) "atascada=$fxStuck res=$($fx.Sfc.ResultText)"
+} catch {
+    Check 'Herramientas: las pruebas de ajustes finales se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($fxGate -ne $null) { [void]$fxGate.Set() }
+    if ($fxForm -ne $null) { $fxForm.Dispose() }
+    Remove-Item ([ClamGuard.AppPaths]::ToolResultsFile) -Force -ErrorAction SilentlyContinue
+}
+
+# Descripcion de la papelera en ingles.
+try {
+    [ClamGuard.L10n]::Load('en')
+    $fxBin = [ClamGuard.ToolsPage]::DescriptionFor([ClamGuard.CleanupKind]::RecycleBin)
+    Check 'Herramientas: descripcion de la papelera en ingles' ($fxBin -eq 'Items you have deleted. Review the Recycle Bin first: they cannot be recovered.') $fxBin
+} finally {
+    [ClamGuard.L10n]::Load('es-ES')
 }
 
 # Cancelar con killChildren tambien termina los hijos (como DISM.exe -> DismHost.exe); sin el, el hijo queda vivo.

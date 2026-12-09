@@ -2729,6 +2729,8 @@ namespace ClamGuard
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
+            // Al apagar Windows, la pagina Herramientas no espera a Windows Update al cerrarse.
+            if (e.CloseReason == CloseReason.WindowsShutDown) ToolsPage.WindowsShuttingDown = true;
             // Cerrar a mitad de la actualización del motor dejaría el residente
             // detenido: se espera (salvo al apagar Windows).
             if (DailyUpdate.IsRunning && e.CloseReason != CloseReason.WindowsShutDown &&
