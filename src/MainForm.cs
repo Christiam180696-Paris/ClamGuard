@@ -487,8 +487,9 @@ namespace ClamGuard
 
         private void HideToTray()
         {
-            // Con cambios sin guardar se pregunta antes; Cancelar deja la ventana abierta.
-            if (!ConfirmLeave()) return;
+            // Con cambios sin guardar en Ajustes (aunque no sea la página actual) se
+            // pregunta antes; Cancelar deja la ventana abierta.
+            if (!ConfirmPendingSettings()) return;
             Hide();
             ShowInTaskbar = false;
             if (!_trayHintShown)
@@ -524,8 +525,7 @@ namespace ClamGuard
         {
             if (_busy)
             {
-                DialogResult busyAnswer = Msg.Show(
-                    "Hay una tarea en curso. Si sales ahora, la tarea se cancelará.\n\n¿Salir de todos modos?",
+                DialogResult busyAnswer = Msg.Show(BusyExitMessage(true),
                     "Salir de ClamGuard", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (busyAnswer != DialogResult.Yes) return;
                 if (_operation != null)
@@ -533,7 +533,7 @@ namespace ClamGuard
                     try { _operation.Cancel(); } catch { }
                 }
             }
-            else if (!ConfirmUnsavedBeforeExit())
+            else if (!ConfirmPendingSettings())
             {
                 return;
             }
@@ -608,8 +608,8 @@ namespace ClamGuard
             SuspendLayout();
             Text = L10n.T("ClamGuard — Antivirus ClamAV");
             BackColor = Theme.Background;
-            ClientSize = new Size(1240, 800);
-            MinimumSize = new Size(1100, 640);
+            ClientSize = new Size(1320, 800);
+            MinimumSize = new Size(1200, 640);
             StartPosition = FormStartPosition.CenterScreen;
             // En pantallas pequeñas (por ejemplo, 1366x768) la ventana no se sale:
             // se ajusta al área de trabajo y el registro de actividad se encoge.
@@ -687,7 +687,8 @@ namespace ClamGuard
 
             KeyDown += delegate(object sender, KeyEventArgs e)
             {
-                if (e.KeyCode == Keys.Escape && _btnStop.Visible) StopOperation();
+                // Escape detiene la operación en curso desde cualquier página.
+                if (e.KeyCode == Keys.Escape && _operation != null) StopOperation();
             };
             FormClosing += OnFormClosing;
 
@@ -810,17 +811,72 @@ namespace ClamGuard
             return false;
         }
 
-        /// <summary>
-        /// Antes de cerrar ClamGuard: si Ajustes tiene cambios sin guardar (aunque
-        /// no sea la página actual), se muestra y se pregunta.
-        /// </summary>
-        private bool ConfirmUnsavedBeforeExit()
+        /// <summary>Ajustes tiene cambios sin guardar (sea o no la página actual).</summary>
+        private bool SettingsHavePendingChanges()
         {
             PageBase settings = _pages == null ? null : _pages.Get("settings");
-            if (settings == null || !settings.IsDirty || _busy) return true;
+            return settings != null && settings.IsDirty;
+        }
+
+        /// <summary>
+        /// Antes de ocultar, desinstalar o cerrar ClamGuard: si Ajustes tiene cambios
+        /// sin guardar (aunque no sea la página actual), se muestra y se pregunta.
+        /// Con una operación en curso no se pregunta (los cambios siguen pendientes).
+        /// </summary>
+        private bool ConfirmPendingSettings()
+        {
+            PageBase settings = _pages == null ? null : _pages.Get("settings");
+            if (settings == null || !settings.IsDirty || _busy || settings.AppBusy) return true;
             if (!Visible || Opacity < 1) ShowFromTray();
-            NavigateTo("settings", false);
+            if (_pages.Current != settings) NavigateTo("settings", false);
             return ConfirmLeave();
+        }
+
+        /// <summary>
+        /// Aviso al salir con una tarea en curso; si se va a salir de verdad y
+        /// Ajustes tiene cambios sin guardar, dice también que se perderán.
+        /// </summary>
+        private string BusyExitMessage(bool exiting)
+        {
+            if (exiting && SettingsHavePendingChanges())
+                return "Hay una tarea en curso. Si sales ahora, la tarea se cancelará y se perderán los cambios sin guardar de Ajustes.\n\n¿Salir de todos modos?";
+            return "Hay una tarea en curso. Si sales ahora, la tarea se cancelará.\n\n¿Salir de todos modos?";
+        }
+
+        private void FitToWorkingArea()
+        {
+            // Tras escalar por DPI la ventana (y su tamaño mínimo) puede no caber en
+            // pantallas pequeñas, por ejemplo 1366x768 al 125 %: se limita al área de trabajo.
+            try
+            {
+                Rectangle area = Screen.FromControl(this).WorkingArea;
+                Size min = MinimumSize;
+                if (min.Width > area.Width || min.Height > area.Height)
+                    MinimumSize = new Size(Math.Min(min.Width, area.Width), Math.Min(min.Height, area.Height));
+                if (Width > area.Width || Height > area.Height)
+                    Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
+                if (WindowState == FormWindowState.Normal && !area.Contains(Bounds))
+                {
+                    int x = Math.Max(area.Left, Math.Min(Left, area.Right - Width));
+                    int y = Math.Max(area.Top, Math.Min(Top, area.Bottom - Height));
+                    Location = new Point(x, y);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            FitToWorkingArea();
+        }
+
+        protected override void OnDpiChanged(DpiChangedEventArgs e)
+        {
+            base.OnDpiChanged(e);
+            FitToWorkingArea();
         }
 
         /// <summary>Se puede reiniciar tras una actualización sin perder nada.</summary>
@@ -906,13 +962,19 @@ namespace ClamGuard
             lblTitle.AutoSize = false;
             lblTitle.Location = new Point(74, 16);
             lblTitle.Height = 24;
+            // Si no cabe (ventana estrecha o traducción larga) termina en «…» en vez de cortarse.
+            lblTitle.AutoEllipsis = true;
+            lblTitle.Name = "CardTitle";
             card.Controls.Add(lblTitle);
 
             Label lblDescription = MakeLabel(description, 8.75f, FontStyle.Regular, Theme.TextSecondary);
             lblDescription.BackColor = Theme.Surface;
             lblDescription.AutoSize = false;
             lblDescription.Location = new Point(74, 42);
-            lblDescription.Height = 36;
+            // Hasta la línea de estado: caben tres líneas.
+            lblDescription.Height = CardStatusTop - 42;
+            lblDescription.AutoEllipsis = true;
+            lblDescription.Name = "CardDescription";
             card.Controls.Add(lblDescription);
 
             status = MakeLabel(string.Empty, 8.5f, FontStyle.Regular, Theme.TextMuted);
@@ -2224,7 +2286,7 @@ namespace ClamGuard
                     "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            if (!ConfirmLeave()) return;
+            if (!ConfirmPendingSettings()) return;
             bool completed = false;
             // Durante la desinstalación no se actualiza nada.
             if (_dailyTimer != null) _dailyTimer.Stop();
@@ -2524,8 +2586,9 @@ namespace ClamGuard
 
             if (_busy)
             {
-                DialogResult answer = Msg.Show(this,
-                    "Hay una tarea en curso. Si sales ahora, la tarea se cancelará.\n\n¿Salir de todos modos?",
+                // Con el residente activo la ventana solo se oculta: Ajustes conserva sus cambios.
+                bool residentRunning = ResidentService.IsRunning();
+                DialogResult answer = Msg.Show(this, BusyExitMessage(!residentRunning),
                     "Salir de ClamGuard", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (answer != DialogResult.Yes)
                 {
@@ -2533,7 +2596,7 @@ namespace ClamGuard
                     return;
                 }
                 StopOperation();
-                if (ResidentService.IsRunning())
+                if (residentRunning)
                 {
                     e.Cancel = true;
                     HideToTray();
@@ -2555,7 +2618,7 @@ namespace ClamGuard
             }
 
             // Se cierra de verdad: antes se pregunta por los cambios sin guardar.
-            if (!ConfirmUnsavedBeforeExit()) e.Cancel = true;
+            if (!ConfirmPendingSettings()) e.Cancel = true;
         }
 
         protected override void Dispose(bool disposing)

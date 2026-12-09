@@ -980,12 +980,63 @@ try {
     $saveShown = (Test-OwnVisible $sp.SaveButton) -and (Test-OwnVisible $sp.SaveButton.Parent)
     Check 'Ventana: en el tamano minimo el menu cabe y Guardar se ve' ($navItems.Count -eq 8 -and $outside.Count -eq 0 -and $last.Key -eq 'about' -and $history.Bottom -le $settingsItem.Top -and $saveInside -and $saveShown) "items=$($navItems.Count) fuera=$($outside.Count) ultimo=$($last.Key) guardar=$($saveAt -join ',') cliente=$client visible=$saveShown"
 
+    # Salir con una tarea en curso: si Ajustes tiene cambios, el aviso dice que se pierden.
+    $busyMsg = $mfType.GetMethod('BusyExitMessage', $npi)
+    $msgDirty = [string]$busyMsg.Invoke($mf, @($true))
+    $msgHide = [string]$busyMsg.Invoke($mf, @($false))
+    $sp.Discard()
+    $msgClean = [string]$busyMsg.Invoke($mf, @($true))
+    Check 'Ventana: salir ocupado avisa de que se pierden los cambios de Ajustes' ($msgDirty.Contains('Ajustes') -and -not $msgHide.Contains('Ajustes') -and -not $msgClean.Contains('Ajustes')) "$msgDirty | $msgHide | $msgClean"
+
+    $opField = $mfType.GetField('_operation', $npi)
+    $cts = New-Object System.Threading.CancellationTokenSource
+    $opField.SetValue($mf, $cts)
+    $escArgs = [System.Windows.Forms.KeyEventArgs]::new([System.Windows.Forms.Keys]::Escape)
+    $mfType.GetMethod('OnKeyDown', $npi).Invoke($mf, [object[]]@($escArgs))
+    Check 'Ventana: Escape detiene la operacion desde Ajustes' ($mf.Pages.CurrentKey -eq 'settings' -and $cts.IsCancellationRequested)
+    $opField.SetValue($mf, $null)
+
+    $null = $mf.NavigateTo('panel', $true)
+    $disk = [ClamGuard.AppSettings]::Load()
+    $disk.ScanRemovableDrives = -not $disk.ScanRemovableDrives
+    $disk.Save()
+    $null = $mf.NavigateTo('settings', $true)
+    Check 'Ventana: Ajustes sin cambios relee la configuracion al mostrarse' ($sp.RemovableToggle.Checked -eq $disk.ScanRemovableDrives -and -not $sp.IsDirty) "toggle=$($sp.RemovableToggle.Checked) disco=$($disk.ScanRemovableDrives)"
+    $disk.ScanRemovableDrives = $origRemovable
+    $disk.Save()
+    $sp.Discard()
+
+    $mf.ClientSize = New-Object System.Drawing.Size 1320, 800
+    $null = $mf.NavigateTo('panel', $true)
+    $mf.PerformLayout()
+    $dash = $mf.Pages.Get('panel')
+    $titles = @(Get-Descendants $dash | Where-Object { $_.Name -eq 'CardTitle' })
+    $descs = @(Get-Descendants $dash | Where-Object { $_.Name -eq 'CardDescription' })
+    $wrap = [System.Windows.Forms.TextFormatFlags]'WordBreak, TextBoxControl'
+    $cut = New-Object System.Collections.ArrayList
+    foreach ($l in $titles) { if ([System.Windows.Forms.TextRenderer]::MeasureText($l.Text, $l.Font).Width -gt $l.Width) { [void]$cut.Add($l.Text) } }
+    foreach ($l in $descs) { if ([System.Windows.Forms.TextRenderer]::MeasureText($l.Text, $l.Font, (New-Object System.Drawing.Size $l.Width, 10000), $wrap).Height -gt $l.Height) { [void]$cut.Add($l.Text) } }
+    Check 'Ventana: en el tamano por defecto los textos de las tarjetas caben' ($titles.Count -eq 6 -and $descs.Count -eq 6 -and $cut.Count -eq 0) "titulos=$($titles.Count) cortados: $($cut -join ' / ')"
+    $mf.Size = $mf.MinimumSize
+    $mf.PerformLayout()
+    $noEllipsis = @(@($titles) + @($descs) | Where-Object { -not $_.AutoEllipsis })
+    Check 'Ventana: en el tamano minimo los textos de las tarjetas acaban en puntos suspensivos' ($titles.Count -eq 6 -and $noEllipsis.Count -eq 0)
+
+    $null = $mf.NavigateTo('settings', $true)
+    $sp.RemovableToggle.Toggle()
     $mf.AskUnsaved = $askCancel
     $script:unsavedAsks = 0
     $mf.Show()
     $mfType.GetMethod('HideToTray', $npi).Invoke($mf, @())
     Check 'Ventana: ocultar a la bandeja con cambios pregunta' ($mf.Visible -and $script:unsavedAsks -eq 1) "visible=$($mf.Visible) preguntas=$($script:unsavedAsks)"
     Check 'Ventana: HideToTray sigue siendo privado' ($mfType.GetMethod('HideToTray') -eq $null)
+    $sp.Discard()
+    # Ajustes con cambios aunque la pagina actual sea Panel: se muestra Ajustes y se pregunta.
+    $sp.RemovableToggle.Toggle()
+    $null = $mf.NavigateTo('panel', $false)
+    $script:unsavedAsks = 0
+    $mfType.GetMethod('HideToTray', $npi).Invoke($mf, @())
+    Check 'Ventana: ocultar con cambios en Ajustes desde otra pagina pregunta en Ajustes' ($mf.Visible -and $script:unsavedAsks -eq 1 -and $mf.Pages.CurrentKey -eq 'settings') "visible=$($mf.Visible) preguntas=$($script:unsavedAsks) pagina=$($mf.Pages.CurrentKey)"
     $sp.Discard()
 } catch {
     Check 'Ventana: las pruebas se ejecutan sin errores' $false $_.Exception.Message

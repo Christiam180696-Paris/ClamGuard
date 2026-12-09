@@ -998,5 +998,6 @@
   "Reinicia ClamGuard para aplicar el nuevo idioma.\n\nRestart ClamGuard to apply the new language.": "Reinicia ClamGuard para aplicar el nuevo idioma.\n\nRestart ClamGuard to apply the new language.",
   "Panel": "Dashboard",
   "IOC": "IOC",
-  "Hay cambios sin guardar en Ajustes.\n\n¿Quieres guardarlos?": "There are unsaved changes in Settings.\n\nDo you want to save them?"
+  "Hay cambios sin guardar en Ajustes.\n\n¿Quieres guardarlos?": "There are unsaved changes in Settings.\n\nDo you want to save them?",
+  "Hay una tarea en curso. Si sales ahora, la tarea se cancelará y se perderán los cambios sin guardar de Ajustes.\n\n¿Salir de todos modos?": "A task is in progress. If you exit now, the task will be canceled and the unsaved changes in Settings will be lost.\n\nExit anyway?"
 }

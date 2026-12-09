@@ -34,7 +34,8 @@ namespace ClamGuard
         private const int MaxColumnWidth = 860;
         private const int CardGap = 16;
 
-        private readonly AppSettings _settings;
+        private AppSettings _settings;
+        private string _engineDir;
         private readonly SettingsPageActions _actions;
         private readonly Panel _scroll;
         private readonly Panel _saveBar;
@@ -182,6 +183,21 @@ namespace ClamGuard
         public RoundedButton CheckUpdatesButton { get { return _checkUpdates; } }
 
         public override bool HostScrolls { get { return false; } }
+
+        /// <summary>
+        /// Sin cambios pendientes, al volver a la pagina se relee la configuracion
+        /// de disco (y la informacion del motor si cambio la carpeta de ClamAV),
+        /// para no mostrar valores antiguos.
+        /// </summary>
+        public override void OnPageShown()
+        {
+            base.OnPageShown();
+            if (_snapshot == null || IsDirty) return;
+            Discard();
+            if (!string.Equals(_engineDir ?? string.Empty, AppPaths.FindClamAvDirectory(_txtClamDir.Text) ?? string.Empty,
+                StringComparison.OrdinalIgnoreCase))
+                UpdateEngineInfo();
+        }
 
         public override bool IsDirty
         {
@@ -856,6 +872,7 @@ namespace ClamGuard
         private void UpdateEngineInfo()
         {
             string dir = AppPaths.FindClamAvDirectory(_txtClamDir.Text);
+            _engineDir = dir;
             if (dir == null)
             {
                 _lblEngineInfo.Text = "No se detecta una instalación válida de ClamAV.";
@@ -1012,7 +1029,10 @@ namespace ClamGuard
         /// <summary>Vuelve a los valores guardados en disco.</summary>
         public override void Discard()
         {
-            LoadValues(AppSettings.Load());
+            // La configuracion pudo cambiar fuera de la pagina (por ejemplo, al
+            // instalar ClamAV desde la ventana principal): se guarda sobre la de disco.
+            _settings = AppSettings.Load();
+            LoadValues(_settings);
             _snapshot = CaptureState();
             UpdateSaveBar();
         }
