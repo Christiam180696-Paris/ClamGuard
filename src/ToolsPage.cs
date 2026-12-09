@@ -68,6 +68,7 @@ namespace ClamGuard
         private RepairTool _repairing;
         private CancellationTokenSource _repairCts;
         private int _repairRun;
+        private Task _repairTask;
 
         /// <summary>
         /// Preguntas y avisos de la pagina (por defecto, Msg.Show; las preguntas
@@ -293,6 +294,24 @@ namespace ClamGuard
             return true;
         }
 
+        /// <summary>
+        /// Escape: SFC y DISM tardan mucho, asi que antes de cancelarlos se
+        /// pregunta (por defecto «No»). El analisis y la limpieza se cancelan sin mas.
+        /// </summary>
+        public override bool CancelActionByUser()
+        {
+            RepairTool tool = _repairing;
+            if (tool != null && _repairCts != null)
+            {
+                DialogResult answer = AskUser(L10n.T("¿Cancelar «{0}»? Tendrás que volver a empezar desde el principio.", tool.Title),
+                    tool.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (answer != DialogResult.Yes) return false;
+                // Mientras se preguntaba pudo terminar.
+                if (_repairing != tool) return false;
+            }
+            return CancelAction();
+        }
+
         public override void OnPageShown()
         {
             base.OnPageShown();
@@ -419,6 +438,14 @@ namespace ClamGuard
                 {
                     try { repair.Cancel(); }
                     catch (ObjectDisposedException) { }
+                }
+                // Se espera a que el ejecutor termine el proceso (Kill espera hasta 5 s)
+                // para no dejar sfc.exe o DISM.exe huerfanos al salir.
+                Task repairTask = _repairTask;
+                if (repairTask != null && !repairTask.IsCompleted)
+                {
+                    try { repairTask.Wait(TimeSpan.FromSeconds(6)); }
+                    catch (Exception) { }
                 }
                 // Una limpieza se detiene en el siguiente archivo y vuelve a arrancar
                 // Windows Update si lo paro: se espera un poco para no dejarlo a medias
@@ -1040,8 +1067,16 @@ namespace ClamGuard
             IToolRunner runner = _runner;
             string exe = tool.Exe;
             string arguments = tool.Arguments;
-            Action<string> onLine = delegate(string line) { PostRepairLine(run, line); };
-            Task.Run(delegate
+            // El porcentaje se lee en el hilo del ejecutor y solo se avisa a la
+            // interfaz cuando cambia (DISM repite su linea de progreso muchas veces).
+            int[] lastPercent = new int[] { -1 };
+            Action<string> onLine = delegate(string line)
+            {
+                int percent = ToolParsers.ParsePercent(line);
+                if (percent < 0 || Interlocked.Exchange(ref lastPercent[0], percent) == percent) return;
+                PostRepairPercent(run, percent);
+            };
+            _repairTask = Task.Run(delegate
             {
                 ProcessResult result = null;
                 Exception error = null;
@@ -1071,7 +1106,9 @@ namespace ClamGuard
         private void FinishRepair(RepairTool tool, CancellationTokenSource cts, ProcessResult result, Exception error)
         {
             string exe = tool.Exe;
-            bool canceled = cts.IsCancellationRequested || (result != null && result.Canceled);
+            // Si el proceso ya habia terminado, un Cancelar tardio no descarta su resultado.
+            bool canceled = result != null ? result.Canceled : cts.IsCancellationRequested;
+            _repairTask = null;
             if (_repairing == tool) _repairing = null;
             if (_repairCts == cts) _repairCts = null;
             cts.Dispose();
@@ -1104,23 +1141,22 @@ namespace ClamGuard
         /// Llega desde el hilo del ejecutor: se pasa a la interfaz sin esperar
         /// (BeginInvoke) para no frenar la lectura de la salida.
         /// </summary>
-        private void PostRepairLine(int run, string line)
+        private void PostRepairPercent(int run, int percent)
         {
-            if (string.IsNullOrEmpty(line) || IsDisposed || !IsHandleCreated) return;
+            if (IsDisposed || !IsHandleCreated) return;
             try
             {
-                BeginInvoke((MethodInvoker)delegate { OnRepairLine(run, line); });
+                BeginInvoke((MethodInvoker)delegate { OnRepairPercent(run, percent); });
             }
             // Tambien ObjectDisposedException: la pagina se cerro mientras tanto.
             catch (InvalidOperationException) { }
         }
 
-        private void OnRepairLine(int run, string line)
+        private void OnRepairPercent(int run, int percent)
         {
             RepairTool tool = _repairing;
             if (IsDisposed || tool == null || run != _repairRun) return;
-            int percent = ToolParsers.ParsePercent(line);
-            if (percent >= 0) tool.ShowPercent(percent);
+            tool.ShowPercent(percent);
         }
 
         private void DefaultShowReport(string title, string text)

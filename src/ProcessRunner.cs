@@ -95,7 +95,8 @@ namespace ClamGuard
             Action<string, bool> onLine,
             IDictionary<string, string> environment,
             bool lowPriority = false,
-            Encoding outputEncoding = null)
+            Encoding outputEncoding = null,
+            bool killChildren = false)
         {
             ProcessResult result = new ProcessResult();
             Stopwatch watch = Stopwatch.StartNew();
@@ -148,12 +149,14 @@ namespace ClamGuard
                     if (token.IsCancellationRequested)
                     {
                         result.Canceled = true;
+                        if (killChildren) KillChildren(process);
                         Kill(process);
                         break;
                     }
                     if (timeoutMs > 0 && watch.ElapsedMilliseconds > timeoutMs)
                     {
                         result.TimedOut = true;
+                        if (killChildren) KillChildren(process);
                         Kill(process);
                         break;
                     }
@@ -302,6 +305,63 @@ namespace ClamGuard
             if (onLine != null)
             {
                 try { onLine(text, isError); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Termina los procesos hijos directos (DISM.exe lanza DismHost.exe), antes
+        /// que el padre: si no, quedarían trabajando sin nadie que los espere. Solo
+        /// los que empezaron después que el padre, por si se reutilizó un PID.
+        /// </summary>
+        public static void KillChildren(Process process)
+        {
+            if (process == null) return;
+            int pid;
+            DateTime started;
+            try
+            {
+                if (process.HasExited) return;
+                pid = process.Id;
+                started = process.StartTime;
+            }
+            catch
+            {
+                return;
+            }
+            List<int> children = new List<int>();
+            try
+            {
+                using (System.Management.ManagementObjectSearcher searcher = new System.Management.ManagementObjectSearcher(
+                    "SELECT ProcessId FROM Win32_Process WHERE ParentProcessId = " + pid))
+                using (System.Management.ManagementObjectCollection found = searcher.Get())
+                {
+                    foreach (System.Management.ManagementBaseObject item in found)
+                    {
+                        using (item)
+                        {
+                            try { children.Add(Convert.ToInt32(item["ProcessId"])); }
+                            catch { }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                return;
+            }
+            foreach (int id in children)
+            {
+                try
+                {
+                    using (Process child = Process.GetProcessById(id))
+                    {
+                        if (child.StartTime < started) continue;
+                        child.Kill();
+                    }
+                }
+                catch
+                {
+                }
             }
         }
 

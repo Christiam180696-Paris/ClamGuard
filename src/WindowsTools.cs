@@ -32,8 +32,9 @@ namespace ClamGuard
                 callback = delegate(string line, bool isError) { onLine(line); };
             }
             // Proc.RunStreaming resuelve el nombre a su ruta completa en System32.
+            // Al cancelar se terminan también los hijos (DISM.exe -> DismHost.exe).
             return Proc.RunStreaming(exe, arguments, null, timeoutMs, token, callback, null, false,
-                outputEncoding ?? EncodingFor(exe));
+                outputEncoding ?? EncodingFor(exe), true);
         }
 
         /// <summary>

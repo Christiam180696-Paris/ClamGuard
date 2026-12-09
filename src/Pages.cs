@@ -67,6 +67,12 @@ namespace ClamGuard
         public virtual bool CancelAction() { return false; }
 
         /// <summary>
+        /// Cancelar a peticion del usuario con Escape: por defecto igual que
+        /// CancelAction; una pagina puede preguntar antes (SFC, DISM).
+        /// </summary>
+        public virtual bool CancelActionByUser() { return CancelAction(); }
+
+        /// <summary>
         /// Hay trabajo en marcha que no se puede cancelar: no se sale de ClamGuard
         /// hasta que termine.
         /// </summary>

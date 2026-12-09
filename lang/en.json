@@ -1275,5 +1275,6 @@
   "Ver detalles": "View details",
   "Última vez: {0} · {1}": "Last run: {0} · {1}",
   "Aún no se ha ejecutado en este equipo.": "Not run on this computer yet.",
-  "Ejecuta «Reparar la imagen de Windows» y vuelve a comprobar.": "Run “Repair the Windows image” and then check again."
+  "Ejecuta «Reparar la imagen de Windows» y vuelve a comprobar.": "Run “Repair the Windows image” and then check again.",
+  "¿Cancelar «{0}»? Tendrás que volver a empezar desde el principio.": "Cancel “{0}”? You will have to start again from the beginning."
 }

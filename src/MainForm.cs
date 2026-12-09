@@ -587,7 +587,9 @@ namespace ClamGuard
                 AskUser(null, WaitForActionMessage, "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
-            if (_busy)
+            // Tambien con trabajo de pagina que se puede cancelar sin ocupar la
+            // aplicacion (SFC, DISM): se pregunta y se cancela.
+            if (_busy || PageWorkCancellable())
             {
                 DialogResult busyAnswer = AskUser(null, BusyExitMessage(true),
                     "Salir de ClamGuard", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
@@ -778,7 +780,7 @@ namespace ClamGuard
                 // hay, la acción cancelable de la página actual (búsqueda de IOC).
                 if (e.KeyCode != Keys.Escape) return;
                 if (_operation != null) StopOperation();
-                else if (_pages != null && _pages.Current != null) _pages.Current.CancelAction();
+                else if (_pages != null && _pages.Current != null) _pages.Current.CancelActionByUser();
             };
             FormClosing += OnFormClosing;
 
@@ -1007,6 +1009,18 @@ namespace ClamGuard
             if (_pages == null) return false;
             foreach (PageBase page in _pages.CreatedPages)
                 if (page.BlocksExit) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Alguna página tiene trabajo en marcha que se puede cancelar (aunque no
+        /// ocupe la aplicación, como SFC o DISM): al salir se pregunta y se cancela.
+        /// </summary>
+        public bool PageWorkCancellable()
+        {
+            if (_pages == null) return false;
+            foreach (PageBase page in _pages.CreatedPages)
+                if (page.CanCancelAction) return true;
             return false;
         }
 
@@ -2750,7 +2764,7 @@ namespace ClamGuard
                 return;
             }
 
-            if (_busy)
+            if (_busy || PageWorkCancellable())
             {
                 // Con el residente activo la ventana solo se oculta: Ajustes conserva sus cambios.
                 bool residentRunning = IsResidentRunning();

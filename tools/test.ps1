@@ -3705,6 +3705,102 @@ try {
     Remove-Item ([ClamGuard.AppPaths]::ToolResultsFile) -Force -ErrorAction SilentlyContinue
 }
 
+# Salir de ClamGuard o pulsar Escape con SFC en marcha.
+$rxMf = $null
+$rxGate = $null
+try {
+    $rxRunner = New-Object CgFakeToolRunner
+    $rxGate = New-Object System.Threading.ManualResetEvent $false
+    $rxRunner.Gate = $rxGate
+    $rxRunner.Lines = @('Verification 10% complete.')
+    $rxMf = [ClamGuard.MainForm]::new($false, $null, $true)
+    $rxMf.Pages.Register('tools', [Func[ClamGuard.PageBase]]{ New-Object ClamGuard.ToolsPage -ArgumentList $rxRunner, ([CgFakeCleanup]::Factory((New-CgRoots))) })
+    $null = $rxMf.NavigateTo('tools', $true)
+    $rxTp = $rxMf.Pages.Current
+    $null = $rxMf.Handle; $null = $rxTp.Handle
+    $mfType.GetField('_trayHintShown', $npi).SetValue($rxMf, $true)
+    $script:rxMsgs = New-Object System.Collections.ArrayList
+    $script:rxAnswer = [System.Windows.Forms.DialogResult]::No
+    $rxMf.Ask = [Func[string, string, System.Windows.Forms.MessageBoxButtons, System.Windows.Forms.MessageBoxIcon, System.Windows.Forms.DialogResult]]{ param($t, $c, $b, $i) [void]$script:rxMsgs.Add([string]$t); $script:rxAnswer }
+    $script:rxPageMsgs = New-Object System.Collections.ArrayList
+    $script:rxPageAnswer = [System.Windows.Forms.DialogResult]::No
+    $rxTp.Ask = [Func[string, string, System.Windows.Forms.MessageBoxButtons, System.Windows.Forms.MessageBoxIcon, System.Windows.Forms.DialogResult]]{ param($t, $c, $b, $i) [void]$script:rxPageMsgs.Add([string]$t); $script:rxPageAnswer }
+    $rxClosing = $mfType.GetMethod('OnFormClosing', $npi, $null, [Type[]]@([object], [System.Windows.Forms.FormClosingEventArgs]), $null)
+    $rxAllow = $mfType.GetField('_allowClose', $npi)
+    function Invoke-RxClosing { $ev = [System.Windows.Forms.FormClosingEventArgs]::new([System.Windows.Forms.CloseReason]::UserClosing, $false); $null = $rxClosing.Invoke($rxMf, [object[]]@($rxMf, $ev)); return $ev }
+    function Start-RxSfc { $rxGate.Reset(); $onClick.Invoke($rxTp.Sfc.Button, @([EventArgs]::Empty)); return (Wait-TpUntil { $rxTp.Sfc.Percent -eq 10 }) }
+    $rxEsc = $mfType.GetMethod('OnKeyDown', $npi)
+    $rxMf.ResidentRunningCheck = [Func[bool]]{ $false }
+
+    $rxStarted = Start-RxSfc
+    Check 'Salir con SFC: SFC no ocupa la aplicacion pero su trabajo se puede cancelar' ($rxStarted -and $rxMf.PageWorkCancellable() -and -not $rxMf.PageWorkBlocksExit() -and -not [bool]$mfType.GetField('_busy', $npi).GetValue($rxMf))
+
+    # Cerrar sin residente, respuesta No: pregunta y no cancela.
+    $script:rxMsgs.Clear(); $script:rxAnswer = [System.Windows.Forms.DialogResult]::No
+    $ev = Invoke-RxClosing
+    Check 'Salir con SFC: cerrar sin residente pregunta y con No sigue' ($ev.Cancel -and $script:rxMsgs.Count -eq 1 -and $script:rxMsgs[0].Contains('se cancelar') -and $rxTp.Sfc.Running -and -not $rxRunner.SawCancel) "mensajes=$($script:rxMsgs -join ' | ')"
+
+    # Escape: la pagina pregunta (No por defecto) antes de cancelar SFC.
+    $script:rxPageMsgs.Clear(); $script:rxPageAnswer = [System.Windows.Forms.DialogResult]::No
+    $rxEsc.Invoke($rxMf, [object[]]@([System.Windows.Forms.KeyEventArgs]::new([System.Windows.Forms.Keys]::Escape)))
+    Check 'Salir con SFC: Escape pregunta y con No no cancela' ($script:rxPageMsgs.Count -eq 1 -and $script:rxPageMsgs[0].Contains('Comprobar archivos del sistema') -and $rxTp.Sfc.Running -and $rxTp.Sfc.CancelButton.Enabled) "preguntas=$($script:rxPageMsgs -join ' | ')"
+
+    # Con el residente activo: cerrar oculta la ventana sin preguntar y SFC sigue.
+    $rxMf.ResidentRunningCheck = [Func[bool]]{ $true }
+    $rxMf.Show()
+    $script:rxMsgs.Clear()
+    $ev = Invoke-RxClosing
+    $rxVisible = $rxMf.Visible
+    Check 'Salir con SFC: con el residente activo cerrar oculta y SFC sigue' ($ev.Cancel -and -not $rxVisible -and $script:rxMsgs.Count -eq 0 -and $rxTp.Sfc.Running -and -not $rxRunner.SawCancel -and -not [bool]$rxAllow.GetValue($rxMf)) "visible=$rxVisible mensajes=$($script:rxMsgs.Count)"
+    $rxMf.ResidentRunningCheck = [Func[bool]]{ $false }
+
+    # Cerrar sin residente, respuesta Si: cancela SFC y cierra.
+    $script:rxMsgs.Clear(); $script:rxAnswer = [System.Windows.Forms.DialogResult]::Yes
+    $ev = Invoke-RxClosing
+    $rxCanceled = Wait-TpUntil { $rxRunner.SawCancel }
+    Wait-ToolsIdle $rxTp
+    Check 'Salir con SFC: cerrar sin residente con Si cancela SFC' ((-not $ev.Cancel) -and $script:rxMsgs.Count -eq 1 -and $rxCanceled -and [bool]$rxAllow.GetValue($rxMf) -and $rxTp.Sfc.ResultText -eq [ClamGuard.ToolParsers]::SummaryCanceled) "mensajes=$($script:rxMsgs.Count) cancelado=$rxCanceled"
+    $rxAllow.SetValue($rxMf, $false)
+
+    # Escape con Si: cancela.
+    $rxStarted = Start-RxSfc
+    $script:rxPageMsgs.Clear(); $script:rxPageAnswer = [System.Windows.Forms.DialogResult]::Yes
+    $rxEsc.Invoke($rxMf, [object[]]@([System.Windows.Forms.KeyEventArgs]::new([System.Windows.Forms.Keys]::Escape)))
+    $rxCanceled = Wait-TpUntil { $rxRunner.SawCancel }
+    Wait-ToolsIdle $rxTp
+    Check 'Salir con SFC: Escape con Si cancela SFC' ($rxStarted -and $script:rxPageMsgs.Count -eq 1 -and $rxCanceled -and -not $rxTp.ToolRunning)
+
+    # Salir desde la bandeja sin residente: pregunta y con Si cancela SFC.
+    $rxStarted = Start-RxSfc
+    $script:rxMsgs.Clear(); $script:rxAnswer = [System.Windows.Forms.DialogResult]::Yes
+    $null = $mfType.GetMethod('TrayExit', $npi).Invoke($rxMf, @())
+    $rxCanceled = Wait-TpUntil { $rxRunner.SawCancel }
+    Check 'Salir con SFC: Salir de la bandeja pregunta y con Si cancela SFC' ($rxStarted -and $script:rxMsgs.Count -ge 1 -and $script:rxMsgs[0].Contains('se cancelar') -and $rxCanceled) "mensajes=$($script:rxMsgs -join ' | ')"
+} catch {
+    Check 'Salir con SFC: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($rxGate -ne $null) { [void]$rxGate.Set() }
+    if ($rxMf -ne $null) { $rxMf.Dispose() }
+}
+
+# Cancelar con killChildren tambien termina los hijos (como DISM.exe -> DismHost.exe); sin el, el hijo queda vivo.
+function Invoke-KcRun([bool]$killChildren) {
+    $marker = '-w ' + (Get-Random -Minimum 1500 -Maximum 9000)
+    $cts = New-Object System.Threading.CancellationTokenSource
+    $cts.CancelAfter(2500)
+    $r = [ClamGuard.Proc]::RunStreaming('cmd.exe', "/c ping -n 60 $marker 127.0.0.1 >nul", $null, 120000, $cts.Token, $null, $null, $false, $null, $killChildren)
+    $alive = @(Get-CimInstance -Query "SELECT ProcessId FROM Win32_Process WHERE Name = 'PING.EXE' AND CommandLine LIKE '%$marker%'")
+    foreach ($p in $alive) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    return ,@($r.Canceled, $alive.Count)
+}
+try {
+    $kcWith = Invoke-KcRun $true
+    $kcWithout = Invoke-KcRun $false
+    Check 'RunStreaming con killChildren termina tambien los procesos hijos' ($kcWith[0] -and $kcWith[1] -eq 0 -and $kcWithout[0] -and $kcWithout[1] -eq 1) "con=$($kcWith -join ',') sin=$($kcWithout -join ',')"
+} catch {
+    Check 'RunStreaming con killChildren se prueba sin errores' $false $_.Exception.Message
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }
