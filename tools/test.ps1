@@ -731,6 +731,51 @@ Check 'Select cambia la seleccion' ($nav.SelectedKey -eq 'settings')
 $nav.Select('firewall')
 Check 'Una entrada de ventana no se selecciona' ($nav.SelectedKey -eq 'settings')
 
+Section 'Interfaz: paginas'
+# Add-Type no acepta un .exe como referencia: se usa una copia con extension .dll
+$refDll = Join-Path $work 'ClamGuard.Ref.dll'
+Copy-Item $Exe $refDll -Force
+Add-Type -ReferencedAssemblies $refDll, 'System.Windows.Forms', 'System.Drawing' -TypeDefinition @"
+using System;
+public class TestPage : ClamGuard.PageBase
+{
+    public static int CreatedCount;
+    public int Shown;
+    public int Hidden;
+    public bool Dirty;
+    public bool Scrolls = true;
+    public TestPage() { CreatedCount++; }
+    public override void OnPageShown() { Shown++; }
+    public override void OnPageHidden() { Hidden++; }
+    public override bool IsDirty { get { return Dirty; } }
+    public override bool HostScrolls { get { return Scrolls; } }
+}
+"@
+$pageHost = New-Object ClamGuard.PageHost
+$pageHost.Register('a', { New-Object TestPage })
+$pageHost.Register('b', { New-Object TestPage })
+$pageHost.Register('c', { New-Object TestPage })
+$pageHost.Register('d', { $p = New-Object TestPage; $p.Scrolls = $false; $p })
+Check 'La pagina se crea al mostrarla por primera vez' ([TestPage]::CreatedCount -eq 0 -and $pageHost.Get('a') -eq $null)
+$pa = $pageHost.Show('a')
+Check 'Show crea la pagina y la devuelve' ([TestPage]::CreatedCount -eq 1 -and $pa -ne $null -and $pageHost.CurrentKey -eq 'a')
+$null = $pageHost.Show('b')
+$null = $pageHost.Show('a')
+Check 'Volver a la misma pagina no la recrea' ([TestPage]::CreatedCount -eq 2 -and $pa.Shown -eq 2 -and $pa.Hidden -eq 1) "$([TestPage]::CreatedCount) $($pa.Shown) $($pa.Hidden)"
+Check 'Current y Get devuelven la pagina' ($pageHost.Current -eq $pa -and $pageHost.Get('a') -eq $pa)
+Check 'Una pagina por defecto hace scroll en el anfitrion' ($pageHost.ContentArea.AutoScroll -eq $true)
+$pageHost.SetAppBusy($true)
+$pc = $pageHost.Show('c')
+Check 'Ocupado llega a paginas nuevas' ($pc.AppBusy -eq $true -and $pa.AppBusy -eq $true)
+$pa.Dirty = $true
+Check 'Cambios sin guardar impiden reiniciar' ($pageHost.SafeToRestart -eq $false)
+$pa.Dirty = $false
+Check 'Sin cambios se puede reiniciar' ($pageHost.SafeToRestart -eq $true)
+$pd = $pageHost.Show('d')
+Check 'Pagina que gestiona su scroll: el anfitrion no hace scroll' ($pageHost.ContentArea.AutoScroll -eq $false)
+$null = $pageHost.Show('a')
+Check 'Al volver a una pagina normal se reactiva el scroll' ($pageHost.ContentArea.AutoScroll -eq $true)
+
 Section 'Anti-ransomware: ajustes'
 $s = New-Object ClamGuard.AppSettings
 Check 'Anti-ransomware activado por defecto' ($s.AntiRansomwareEnabled -eq $true)
