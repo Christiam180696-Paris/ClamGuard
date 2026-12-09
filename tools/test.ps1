@@ -776,6 +776,119 @@ Check 'Pagina que gestiona su scroll: el anfitrion no hace scroll' ($pageHost.Co
 $null = $pageHost.Show('a')
 Check 'Al volver a una pagina normal se reactiva el scroll' ($pageHost.ContentArea.AutoScroll -eq $true)
 
+Section 'Interfaz: pagina Ajustes'
+$settingsJson = Join-Path $env:CLAMGUARD_DATA 'settings.json'
+$cgSettings = [ClamGuard.AppSettings]::Load()
+$cgSettings.Save()
+# Ask recibe un scriptblock: PowerShell lo convierte en el delegado.
+$script:askCount = 0
+$askYes = { param($t, $c, $b, $i)
+    $script:askCount++
+    if ($b -eq [System.Windows.Forms.MessageBoxButtons]::YesNo) { [System.Windows.Forms.DialogResult]::Yes } else { [System.Windows.Forms.DialogResult]::OK }
+}
+function New-SettingsTestPage {
+    $f = New-Object System.Windows.Forms.Form
+    $f.ClientSize = New-Object System.Drawing.Size 1000, 800
+    $p = New-Object ClamGuard.SettingsPage -ArgumentList $cgSettings, (New-Object ClamGuard.SettingsPageActions)
+    $p.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $f.Controls.Add($p)
+    $f.PerformLayout()
+    $p.Ask = $askYes
+    return ,@($f, $p)
+}
+$pair = New-SettingsTestPage
+$sForm = $pair[0]; $sPage = $pair[1]
+Check 'Ajustes: titulo de la pagina' ($sPage.Title -eq 'Ajustes')
+Check 'Ajustes: sin cambios al abrir' (-not $sPage.IsDirty)
+$origRemovable = $cgSettings.ScanRemovableDrives
+$sPage.RemovableToggle.Toggle()
+Check 'Ajustes: cambiar un interruptor marca cambios' ($sPage.IsDirty -and -not $sPage.SafeToRestart)
+$sPage.Discard()
+Check 'Ajustes: descartar vuelve al valor guardado' ((-not $sPage.IsDirty) -and $sPage.RemovableToggle.Checked -eq $origRemovable) "dirty=$($sPage.IsDirty) valor=$($sPage.RemovableToggle.Checked)"
+$sPage.RemovableToggle.Toggle()
+$saved = $sPage.TrySave()
+$onDisk = [ClamGuard.AppSettings]::Load()
+Check 'Ajustes: guardar persiste el cambio' ($saved -and $onDisk.ScanRemovableDrives -eq (-not $origRemovable) -and -not $sPage.IsDirty) "saved=$saved disco=$($onDisk.ScanRemovableDrives) dirty=$($sPage.IsDirty)"
+$jsonBefore = [IO.File]::ReadAllText($settingsJson)
+$saved = $sPage.TrySave()
+$jsonAfter = [IO.File]::ReadAllText($settingsJson)
+Check 'Ajustes: guardar sin cambios no altera la configuracion' ($saved -and $jsonBefore -eq $jsonAfter)
+$emptyClam = Join-Path $work 'clamav-vacio'
+New-Item -ItemType Directory -Path $emptyClam -Force | Out-Null
+$sPage.ClamAvPathBox.Text = $emptyClam
+$script:askNoCount = 0
+$sPage.Ask = { param($t, $c, $b, $i) $script:askNoCount++; [System.Windows.Forms.DialogResult]::No }
+$jsonBefore = [IO.File]::ReadAllText($settingsJson)
+$saved = $sPage.TrySave()
+$jsonAfter = [IO.File]::ReadAllText($settingsJson)
+Check 'Ajustes: carpeta de ClamAV invalida y No no guarda' ((-not $saved) -and $sPage.IsDirty -and $jsonBefore -eq $jsonAfter -and $script:askNoCount -eq 1) "saved=$saved dirty=$($sPage.IsDirty) preguntas=$($script:askNoCount)"
+$sPage.Discard()
+$sPage.Ask = $askYes
+$sPage.SetAppBusy($true)
+Check 'Ajustes: ocupado deshabilita Guardar' ($sPage.SaveButton.Enabled -eq $false)
+$sPage.SetAppBusy($false)
+Check 'Ajustes: libre habilita Guardar' ($sPage.SaveButton.Enabled -eq $true)
+
+$getState = [System.Windows.Forms.Control].GetMethod('GetState', [Reflection.BindingFlags]'NonPublic,Instance', $null, [Type[]]@([int]), $null)
+function Test-OwnVisible($c) {
+    # Visible es false en todo control de una ventana sin mostrar: se mira el estado propio.
+    if ($getState -eq $null) { return $true }
+    return [bool]$getState.Invoke($c, @([int]2))
+}
+function Get-Descendants($root) {
+    $all = New-Object System.Collections.ArrayList
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($root)
+    while ($stack.Count -gt 0) {
+        $c = $stack.Pop()
+        foreach ($ch in $c.Controls) { [void]$all.Add($ch); $stack.Push($ch) }
+    }
+    return $all
+}
+function Get-CardOverflow($card) {
+    $bad = New-Object System.Collections.ArrayList
+    $limit = $card.ClientSize.Width
+    $stack = New-Object System.Collections.Stack
+    foreach ($ch in $card.Controls) { $stack.Push(@($ch, 0)) }
+    while ($stack.Count -gt 0) {
+        $item = $stack.Pop(); $c = $item[0]; $offset = [int]$item[1]
+        if (-not (Test-OwnVisible $c)) { continue }
+        $right = $offset + $c.Right
+        if ($right -gt $limit) { [void]$bad.Add("$($c.GetType().Name) '$($c.Text)' $right > $limit") }
+        foreach ($ch in $c.Controls) { $stack.Push(@($ch, ($offset + $c.Left))) }
+    }
+    return ,$bad
+}
+$sForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
+$sForm.PerformLayout()
+$cards = @(Get-Descendants $sPage | Where-Object { $_ -is [ClamGuard.SectionCard] })
+$overflow = New-Object System.Collections.ArrayList
+foreach ($card in $cards) { foreach ($o in (Get-CardOverflow $card)) { [void]$overflow.Add($card.Title + ': ' + $o) } }
+Check 'Ajustes: cinco tarjetas' ($cards.Count -eq 5) "tarjetas: $($cards.Count)"
+Check 'Ajustes: nada se sale de su tarjeta al 150 %' ($cards.Count -gt 0 -and $overflow.Count -eq 0) (($overflow | Select-Object -First 3) -join ' / ')
+$sForm.Dispose()
+
+[ClamGuard.L10n]::Load('en')
+$pair = New-SettingsTestPage
+$eForm = $pair[0]; $ePage = $pair[1]
+# Con ventana real (identificadores creados) las listas desplegables muestran el texto traducido.
+foreach ($c in (Get-Descendants $ePage)) { $null = $c.Handle }
+[ClamGuard.L10n]::Apply($ePage)
+$accents = [char[]]@(0x00E1, 0x00E9, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00BF, 0x00A1)
+$untranslated = New-Object System.Collections.ArrayList
+foreach ($c in (Get-Descendants $ePage)) {
+    if ($c -is [System.Windows.Forms.TextBoxBase] -or $c -is [System.Windows.Forms.ListBox] -or $c -is [System.Windows.Forms.NumericUpDown]) { continue }
+    # El selector de idioma muestra cada idioma en su propio idioma.
+    if ($c -is [System.Windows.Forms.ComboBox] -and $c.Items.Contains('English')) { continue }
+    $text = [string]$c.Text
+    if ($text.IndexOfAny($accents) -ge 0) { [void]$untranslated.Add($text) }
+}
+Check 'Ajustes: todo traducido al ingles' ($untranslated.Count -eq 0) (($untranslated | Select-Object -First 3) -join ' / ')
+$eForm.Dispose()
+[ClamGuard.L10n]::Load('es-ES')
+$cgSettings.ScanRemovableDrives = $origRemovable
+$cgSettings.Save()
+
 Section 'Anti-ransomware: ajustes'
 $s = New-Object ClamGuard.AppSettings
 Check 'Anti-ransomware activado por defecto' ($s.AntiRansomwareEnabled -eq $true)
