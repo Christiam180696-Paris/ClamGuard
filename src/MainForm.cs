@@ -588,17 +588,15 @@ namespace ClamGuard
                 return;
             }
             // Tambien con trabajo de pagina que se puede cancelar sin ocupar la
-            // aplicacion (SFC, DISM): se pregunta y se cancela.
+            // aplicacion (SFC, DISM): se pregunta, y se cancela solo cuando ya es
+            // seguro que se sale (tras la pregunta del residente, si la hay).
+            bool cancelWork = false;
             if (_busy || PageWorkCancellable())
             {
                 DialogResult busyAnswer = AskUser(null, BusyExitMessage(true),
                     "Salir de ClamGuard", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (busyAnswer != DialogResult.Yes) return;
-                if (_operation != null)
-                {
-                    try { _operation.Cancel(); } catch { }
-                }
-                CancelPageActions();
+                cancelWork = true;
             }
             else if (!ConfirmPendingSettings())
             {
@@ -609,13 +607,14 @@ namespace ClamGuard
             {
                 // Salir de la ventana ya no detiene la protección: el residente es
                 // un servicio de Windows y sigue funcionando sin la interfaz.
-                DialogResult answer = Msg.Show(
+                // Por Ask (sustituible en pruebas); Msg.Show propone «Sí» (el primero).
+                DialogResult answer = AskUser(null,
                     "La protección residente es un servicio de Windows y seguirá activa aunque cierres ClamGuard.\n\n" +
                     "Sí: salir y mantener la protección (recomendado).\n" +
                     "No: detener la protección residente y salir (se volverá a activar al abrir ClamGuard o al iniciar sesión).\n" +
                     "Cancelar: no salir.",
-                    "Salir de ClamGuard", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question,
-                    MessageBoxDefaultButton.Button1);
+                    "Salir de ClamGuard", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                // Cancelar: no se sale y SFC, DISM o el análisis siguen en marcha.
                 if (answer == DialogResult.Cancel) return;
                 // Mientras se preguntaba pudo empezar otra acción de página.
                 if (PageWorkBlocksExit())
@@ -623,6 +622,7 @@ namespace ClamGuard
                     AskUser(null, WaitForActionMessage, "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
+                if (cancelWork) CancelExitWork();
                 if (answer == DialogResult.Yes)
                 {
                     _allowClose = true;
@@ -659,9 +659,23 @@ namespace ClamGuard
                 }
                 AppendLog(LogLevel.Ok, "Protección residente detenida.");
             }
+            else if (cancelWork)
+            {
+                CancelExitWork();
+            }
 
             _allowClose = true;
             Close();
+        }
+
+        /// <summary>Se sale de verdad: se cancela la operación y las acciones de las páginas.</summary>
+        private void CancelExitWork()
+        {
+            if (_operation != null)
+            {
+                try { _operation.Cancel(); } catch { }
+            }
+            CancelPageActions();
         }
 
         private async void LogDefenderStatusAsync()

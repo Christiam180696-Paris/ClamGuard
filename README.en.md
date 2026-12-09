@@ -387,8 +387,11 @@ details** to read the full output.
   (`thumbcache_*.db`) and Windows error reports (WER). Everything is checked
   except the Recycle Bin. **Clean selected** asks before deleting, showing the
   approximate amount (the real one may differ), and can be canceled between one
-  file and the next. Files in use are skipped. To delete the Update cache,
-  Windows Update is stopped and started again afterwards.
+  file and the next. Files in use are skipped, and in the temporary folders
+  (Windows' and the users') files and folders created or modified in the last
+  24 hours are kept, since they may belong to an installation in progress. To
+  delete the Update cache, Windows Update is stopped and started again
+  afterwards.
 - **Windows repair**: **Check system files** (`sfc /scannow`) and **Repair the
   Windows image** (`DISM /Online /Cleanup-Image /RestoreHealth`), with their
   percentage. If SFC cannot repair something, it suggests running DISM and

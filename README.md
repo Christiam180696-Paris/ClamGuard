@@ -394,8 +394,10 @@ con **Ver detalles** para leer la salida completa.
   informes de errores de Windows (WER). Todo queda marcado salvo la papelera.
   **Limpiar seleccionado** pregunta antes de borrar, con la cantidad aproximada
   (la real puede variar), y se puede cancelar entre un archivo y el siguiente.
-  Los archivos en uso se saltan. Para borrar la caché de Update se detiene
-  Windows Update y después se vuelve a arrancar.
+  Los archivos en uso se saltan, y en los temporales (de Windows y de los
+  usuarios) se conservan los archivos y carpetas creados o modificados en las
+  últimas 24 horas, que pueden ser de una instalación en curso. Para borrar la
+  caché de Update se detiene Windows Update y después se vuelve a arrancar.
 - **Reparación de Windows**: **Comprobar archivos del sistema** (`sfc /scannow`)
   y **Reparar la imagen de Windows** (`DISM /Online /Cleanup-Image
   /RestoreHealth`), con su porcentaje. Si SFC no puede reparar algo, propone

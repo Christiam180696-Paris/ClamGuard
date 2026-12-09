@@ -34,6 +34,8 @@ namespace ClamGuard
         public const string OfflineRepairScheduled = "La reparación se hará la próxima vez que reinicies el equipo.";
         public const string OfflineRepairFailed = "No se pudo programar la reparación.";
         public const string RestartToComplete = "Reinicia el equipo para completar el cambio.";
+        /// <summary>Resumen de una herramienta que supero su tiempo maximo.</summary>
+        public const string TimedOutSummary = "Se detuvo porque tardó demasiado.";
         private const string OfflineRepairCaption = "Reparar al reiniciar";
 
         private readonly IToolRunner _runner;
@@ -157,7 +159,7 @@ namespace ClamGuard
 
             // --- Liberar espacio -----------------------------------------------
             _cleanupCard = NewCard("Liberar espacio",
-                "Analiza cuánto ocupan los archivos temporales y las cachés de Windows y elige qué borrar. Los archivos que estén en uso se saltan.");
+                "Analiza cuánto ocupan los archivos temporales y las cachés de Windows y elige qué borrar. Los archivos en uso y los temporales de las últimas 24 horas se conservan.");
             _cleanupRow = new LayoutRow(ArrangeCleanup);
             _totalValue = NewLabel(string.Empty, 22f, FontStyle.Bold, Theme.TextPrimary);
             _totalValue.AutoEllipsis = false;
@@ -569,6 +571,8 @@ namespace ClamGuard
                 text += " " + L10n.T("1 archivo estaba en uso y se saltó.");
             else if (summary.FilesSkipped > 1)
                 text += " " + L10n.T("{0} archivos estaban en uso y se saltaron.", summary.FilesSkipped);
+            if (summary.FilesRecent > 0)
+                text += " " + L10n.T("Se conservaron los archivos de las últimas 24 horas.");
             if (summary.RootsSkipped > 0)
                 text += " " + L10n.T("Algunas carpetas no se pudieron comprobar y se saltaron.");
             return text;
@@ -586,7 +590,8 @@ namespace ClamGuard
             if (days <= 0) return L10n.T("hoy a las {0}", time);
             if (days == 1) return L10n.T("ayer a las {0}", time);
             if (days < 7) return L10n.T("hace {0} días", days);
-            return local.ToShortDateString();
+            // La misma fecha completa que el resto de la aplicacion, en los dos idiomas.
+            return local.ToString("dd/MM/yyyy", System.Globalization.CultureInfo.InvariantCulture);
         }
 
         /// <summary>Explicacion corta de cada categoria para la lista.</summary>
@@ -1236,10 +1241,10 @@ namespace ClamGuard
             UpdateState();
             if (error != null || summary == null)
             {
-                string message = error != null ? error.Message : L10n.T("La operación no se pudo completar.");
-                AppLog.Error("Herramientas: limpieza: " + message);
+                // El detalle tecnico va al registro; al usuario, un mensaje claro.
+                AppLog.Error("Herramientas: limpieza: " + (error != null ? error.ToString() : "sin resultado"));
                 ShowResult(L10n.T("No se pudo completar la limpieza."), false);
-                AskUser(message, Caption, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                AskUser("No se pudo completar la limpieza.", Caption, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             else
             {
@@ -1690,8 +1695,13 @@ namespace ClamGuard
             {
                 string output = result.Output ?? string.Empty;
                 if (!string.IsNullOrEmpty(result.Error)) output += Environment.NewLine + result.Error;
-                if (result.TimedOut) AppLog.Warn("Herramientas: " + exe + " superó el tiempo máximo y se detuvo.");
                 report = run.Parser(result.ExitCode, output, canceled);
+                if (result.TimedOut && !canceled)
+                {
+                    AppLog.Warn("Herramientas: " + exe + " superó el tiempo máximo y se detuvo.");
+                    report.Outcome = ToolOutcome.Failed;
+                    report.Summary = TimedOutSummary;
+                }
             }
 
             if (run.ScheduleRepair)

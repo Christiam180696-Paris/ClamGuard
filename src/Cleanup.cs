@@ -28,6 +28,8 @@ namespace ClamGuard
         public int FilesSkipped;
         /// <summary>Raíces que existen pero no se limpiaron porque su ruta real no es la esperada (unión en una carpeta superior, punto de reanálisis…).</summary>
         public int RootsSkipped;
+        /// <summary>Archivos y carpetas de temporales que se conservaron por ser recientes (MinimumAge).</summary>
+        public int FilesRecent;
         public bool Canceled;
     }
 
@@ -203,6 +205,14 @@ namespace ClamGuard
         public Action StartUpdateService;
 
         private volatile bool inUpdateServiceStep;
+
+        /// <summary>
+        /// En los temporales (de Windows y de los usuarios) no se tocan archivos
+        /// ni carpetas creados o modificados hace menos de este tiempo: pueden ser
+        /// de una instalación en curso o de otro usuario con la sesión abierta.
+        /// Las pruebas lo ponen a cero para sus archivos recién creados.
+        /// </summary>
+        public TimeSpan MinimumAge = TimeSpan.FromHours(24);
 
         /// <summary>
         /// La limpieza está en el paso de la caché de Windows Update (parar
@@ -388,6 +398,7 @@ namespace ClamGuard
             summary.FilesDeleted += walk.Files;
             summary.FilesSkipped += walk.Skipped;
             summary.RootsSkipped += walk.RootsSkipped;
+            summary.FilesRecent += walk.Recent;
             return summary;
         }
 
@@ -536,6 +547,10 @@ namespace ClamGuard
                 filter = WildcardToRegex(pattern);
                 recurse = false;
             }
+            // Solo los temporales tienen edad mínima: la caché de Update se borra
+            // con el servicio parado y las miniaturas o informes no son de instalaciones.
+            bool temp = kind == CleanupKind.WindowsTemp || kind == CleanupKind.UserTemp;
+            walk.RecentSince = temp && MinimumAge > TimeSpan.Zero ? DateTime.UtcNow - MinimumAge : (DateTime?)null;
             foreach (VerifiedRoot root in verified)
             {
                 walk.Token.ThrowIfCancellationRequested();
@@ -578,11 +593,20 @@ namespace ClamGuard
                     // puede renombrarla ni cambiarla por una unión. Se recorre por
                     // su ruta real comprobada.
                     string childReal;
+                    Native.BY_HANDLE_FILE_INFORMATION childInfo;
                     SafeFileHandle child = OpenVerified(path, rootReal, true,
-                        Native.TraverseAccess, Native.TraverseShare, out childReal);
+                        Native.TraverseAccess, Native.TraverseShare, out childReal, out childInfo);
                     if (child == null)
                     {
                         if (!IsDataPath(path)) walk.Skipped++;
+                        continue;
+                    }
+                    // Carpeta reciente en un temporal: se conserva entera.
+                    if (IsRecent(walk, Native.ToUtc(childInfo.ftCreationLow, childInfo.ftCreationHigh),
+                        Native.ToUtc(childInfo.ftWriteLow, childInfo.ftWriteHigh)))
+                    {
+                        child.Dispose();
+                        walk.Recent++;
                         continue;
                     }
                     try
@@ -600,6 +624,15 @@ namespace ClamGuard
                 if (filter != null && !filter.IsMatch(entry.Name)) continue;
                 if (!walk.Delete)
                 {
+                    // El análisis usa las fechas de la enumeración (el borrado, las del identificador).
+                    DateTime created, written;
+                    try { created = entry.CreationTimeUtc; written = entry.LastWriteTimeUtc; }
+                    catch { walk.Skipped++; continue; }
+                    if (IsRecent(walk, created, written))
+                    {
+                        walk.Recent++;
+                        continue;
+                    }
                     long length = 0;
                     try { length = ((FileInfo)entry).Length; }
                     catch { length = 0; }
@@ -609,11 +642,16 @@ namespace ClamGuard
                 }
 
                 long freed;
-                if (TryDeleteFile(path, rootReal, out freed))
+                bool recent;
+                if (TryDeleteFile(path, rootReal, walk, out freed, out recent))
                 {
                     walk.Bytes += freed;
                     walk.Files++;
                     Report(walk.Progress, path);
+                }
+                else if (recent)
+                {
+                    walk.Recent++;
                 }
                 else
                 {
@@ -629,11 +667,22 @@ namespace ClamGuard
         /// </summary>
         private SafeFileHandle OpenVerified(string path, string rootReal, bool directory, uint access, uint share, out string real)
         {
+            Native.BY_HANDLE_FILE_INFORMATION info;
+            return OpenVerified(path, rootReal, directory, access, share, out real, out info);
+        }
+
+        /// <summary>Igual, y devuelve la información leída del identificador.</summary>
+        private SafeFileHandle OpenVerified(string path, string rootReal, bool directory, uint access, uint share,
+            out string real, out Native.BY_HANDLE_FILE_INFORMATION info)
+        {
             real = null;
             uint flags = Native.FILE_FLAG_OPEN_REPARSE_POINT | (directory ? Native.FILE_FLAG_BACKUP_SEMANTICS : 0);
             SafeFileHandle h = Native.Open(path, access, share, flags);
-            if (h == null) return null;
-            Native.BY_HANDLE_FILE_INFORMATION info;
+            if (h == null)
+            {
+                info = new Native.BY_HANDLE_FILE_INFORMATION();
+                return null;
+            }
             bool ok = Native.GetInfo(h, out info)
                 && (info.dwFileAttributes & Native.FILE_ATTRIBUTE_REPARSE_POINT) == 0
                 && ((info.dwFileAttributes & Native.FILE_ATTRIBUTE_DIRECTORY) != 0) == directory;
@@ -651,9 +700,18 @@ namespace ClamGuard
             return h;
         }
 
-        private bool TryDeleteFile(string path, string rootReal, out long freed)
+        /// <summary>En un temporal con edad mínima, true si se creó o se modificó hace poco.</summary>
+        private static bool IsRecent(Walk walk, DateTime createdUtc, DateTime writtenUtc)
+        {
+            if (!walk.RecentSince.HasValue) return false;
+            DateTime since = walk.RecentSince.Value;
+            return createdUtc > since || writtenUtc > since;
+        }
+
+        private bool TryDeleteFile(string path, string rootReal, Walk walk, out long freed, out bool recent)
         {
             freed = 0;
+            recent = false;
             string real;
             uint share = Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE | Native.FILE_SHARE_DELETE;
             SafeFileHandle h = OpenVerified(path, rootReal, false,
@@ -667,7 +725,13 @@ namespace ClamGuard
             {
                 Native.BY_HANDLE_FILE_INFORMATION info;
                 if (!Native.GetInfo(h, out info)) return false;
-                long size = ((long)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+                if (IsRecent(walk, Native.ToUtc(info.ftCreationLow, info.ftCreationHigh), Native.ToUtc(info.ftWriteLow, info.ftWriteHigh)))
+                {
+                    recent = true;
+                    return false;
+                }
+                // Con varios enlaces físicos solo se quita un nombre: no se libera espacio.
+                long size = info.nNumberOfLinks <= 1 ? ((long)info.nFileSizeHigh << 32) | info.nFileSizeLow : 0;
                 bool readOnly = (info.dwFileAttributes & Native.FILE_ATTRIBUTE_READONLY) != 0;
                 if (readOnly)
                 {
@@ -830,6 +894,9 @@ namespace ClamGuard
             public int Files;
             public int Skipped;
             public int RootsSkipped;
+            public int Recent;
+            /// <summary>Lo creado o modificado después de esta fecha (UTC) se conserva; null: sin límite.</summary>
+            public DateTime? RecentSince;
 
             public Walk(CancellationToken token, bool delete, Action<string> progress)
             {
@@ -1073,6 +1140,13 @@ namespace ClamGuard
                     return null;
                 }
                 return h;
+            }
+
+            public static DateTime ToUtc(uint low, uint high)
+            {
+                long ft = ((long)high << 32) | low;
+                try { return DateTime.FromFileTimeUtc(ft); }
+                catch (ArgumentOutOfRangeException) { return DateTime.MaxValue; }
             }
 
             public static bool GetInfo(SafeFileHandle h, out BY_HANDLE_FILE_INFORMATION info)

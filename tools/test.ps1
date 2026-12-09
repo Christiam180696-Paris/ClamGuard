@@ -3001,6 +3001,8 @@ function New-CgEngine($roots) {
     $e.EmptyRecycleBin = [Func[bool]]{ $true }
     $e.StopUpdateService = [Func[bool]]{ $false }
     $e.StartUpdateService = [Action]{ }
+    # Los archivos de prueba se acaban de crear: sin edad minima (hay pruebas propias de la edad).
+    $e.MinimumAge = [TimeSpan]::Zero
     return $e
 }
 function Get-CgCat($cats, $kind) { return @($cats | Where-Object { $_.Kind -eq $kind })[0] }
@@ -3179,6 +3181,7 @@ try {
         $roAttr = [IO.File]::GetAttributes((Join-Path $victim3 'orig-ro.tmp'))
         Check 'Limpieza: enlace fisico de solo lectura se salta sin cambiar atributos' ((Test-Path (Join-Path $hl 'link-ro.tmp')) -and ($roAttr -band [IO.FileAttributes]::ReadOnly) -and $sum.FilesSkipped -ge 1) ("$roAttr $($sum.FilesSkipped)")
         Check 'Limpieza: enlace fisico normal: se quita el nombre, el original sigue' (-not (Test-Path (Join-Path $hl 'link-rw.tmp')) -and (Get-Item (Join-Path $victim3 'orig-rw.tmp')).Length -eq 44)
+        Check 'Limpieza: quitar un enlace fisico no cuenta como espacio liberado' ($sum.BytesFreed -eq 0) "$($sum.BytesFreed)"
         [IO.File]::SetAttributes((Join-Path $victim3 'orig-ro.tmp'), [IO.FileAttributes]::Normal)
     } else {
         Check 'Limpieza: mklink /H disponible' $false
@@ -3243,6 +3246,31 @@ try {
     $ws = [ClamGuard.ToolsPage]::CleanupExitWait($true, $true)
     Check 'Limpieza: al salir se espera lo que tarda Update solo en su paso, poco si no y casi nada al apagar' ($wu -ge [ClamGuard.CleanupEngine]::UpdateServiceWorstCase -and $wu.TotalSeconds -ge 60 -and $wn.TotalSeconds -le 5 -and $ws.TotalSeconds -le 3) "$wu $wn $ws"
 
+    # Temporales recientes (ultimas 24 h): se conservan archivos y carpetas; las miniaturas no tienen limite.
+    $agEng = New-Object ClamGuard.CleanupEngine -ArgumentList (,(New-CgRoots))
+    Check 'Limpieza: edad minima por defecto 24 h' ($agEng.MinimumAge -eq [TimeSpan]::FromHours(24)) "$($agEng.MinimumAge)"
+    $ag = Join-Path $cgBase 'age'; $agTh = Join-Path $cgBase 'agethumbs'
+    $agOld = [DateTime]::UtcNow.AddDays(-3)
+    New-CgFile (Join-Path $ag 'old.tmp') 10
+    New-CgFile (Join-Path $ag 'new.tmp') 20
+    New-CgFile (Join-Path $ag 'newcreated.tmp') 25
+    New-CgFile (Join-Path $ag 'oldsub\o.tmp') 30
+    New-CgFile (Join-Path $ag 'newsub\n.tmp') 40
+    New-CgFile (Join-Path $agTh 'thumbcache_1.db') 7
+    foreach ($f in @('old.tmp', 'oldsub\o.tmp', 'newsub\n.tmp')) { [IO.File]::SetCreationTimeUtc((Join-Path $ag $f), $agOld); [IO.File]::SetLastWriteTimeUtc((Join-Path $ag $f), $agOld) }
+    [IO.File]::SetLastWriteTimeUtc((Join-Path $ag 'newcreated.tmp'), $agOld)
+    [IO.Directory]::SetCreationTimeUtc((Join-Path $ag 'oldsub'), $agOld); [IO.Directory]::SetLastWriteTimeUtc((Join-Path $ag 'oldsub'), $agOld)
+    $roots = New-CgRoots; $roots.UserTemp.Add($ag); $roots.Thumbnails.Add($agTh)
+    $eng = New-CgEngine $roots
+    $eng.MinimumAge = [TimeSpan]::FromHours(24)
+    $c = Get-CgCat ($eng.Analyze($noToken)) $CK::UserTemp
+    Check 'Limpieza: Analyze no cuenta temporales recientes' ($c.Files -eq 2 -and $c.Bytes -eq 40) ("$($c.Files) $($c.Bytes)")
+    $sum = $eng.Clean([ClamGuard.CleanupKind[]]@($CK::UserTemp, $CK::Thumbnails), $noToken, $noProgress)
+    Check 'Limpieza: los temporales de las ultimas 24 h se conservan' ((Test-Path (Join-Path $ag 'new.tmp')) -and (Test-Path (Join-Path $ag 'newcreated.tmp')) -and (Test-Path (Join-Path $ag 'newsub\n.tmp')) -and -not (Test-Path (Join-Path $ag 'old.tmp')) -and -not (Test-Path (Join-Path $ag 'oldsub')) -and $sum.FilesRecent -eq 3 -and $sum.FilesDeleted -eq 3 -and $sum.FilesSkipped -eq 0) ("borrados=$($sum.FilesDeleted) recientes=$($sum.FilesRecent) saltados=$($sum.FilesSkipped)")
+    Check 'Limpieza: las miniaturas recientes se borran (sin edad minima)' (-not (Test-Path (Join-Path $agTh 'thumbcache_1.db')))
+    $sum.FilesSkipped = 0; $sum.RootsSkipped = 0
+    Check 'Limpieza: el resultado dice que se conservaron los recientes' ([ClamGuard.ToolsPage]::CleanupResultText($sum).Contains((Es 'Se conservaron los archivos de las {u}ltimas 24 horas.'))) ([ClamGuard.ToolsPage]::CleanupResultText($sum))
+
     # Comprobaciones puras: ruta real dentro de la raiz y raices aceptables
     $CE = [ClamGuard.CleanupEngine]
     Check 'IsPathUnder: \\?\C:\a\b\c dentro de C:\a\b' ($CE::IsPathUnder('\\?\C:\a\b\c', 'C:\a\b'))
@@ -3306,6 +3334,7 @@ public class CgFakeToolRunner : ClamGuard.IToolRunner
     public volatile bool Started;
     public volatile bool SawCancel;
     public volatile bool Done;
+    public bool TimedOut;
     public string LastExe;
     public string LastArguments;
     public Encoding LastEncoding;
@@ -3330,6 +3359,7 @@ public class CgFakeToolRunner : ClamGuard.IToolRunner
         r.ExitCode = ExitCode;
         r.Output = Output;
         r.Canceled = token.IsCancellationRequested;
+        r.TimedOut = TimedOut;
         SawCancel = r.Canceled;
         Done = true;
         return r;
@@ -3348,6 +3378,7 @@ public static class CgFakeCleanup
         e.EmptyRecycleBin = delegate { Interlocked.Increment(ref BinEmptied); return true; };
         e.StopUpdateService = delegate { return false; };
         e.StartUpdateService = delegate { };
+        e.MinimumAge = TimeSpan.Zero;
         return e;
     }
     public static Func<ClamGuard.CleanupEngine> Factory(ClamGuard.CleanupRoots roots)
@@ -3470,7 +3501,7 @@ try {
     $tpF1 = [ClamGuard.ToolsPage]::FriendlyDate($tpNow.AddDays(-1).ToUniversalTime(), $tpNow)
     $tpF3 = [ClamGuard.ToolsPage]::FriendlyDate($tpNow.AddDays(-3).ToUniversalTime(), $tpNow)
     $tpF9 = [ClamGuard.ToolsPage]::FriendlyDate($tpNow.AddDays(-9).ToUniversalTime(), $tpNow)
-    Check 'Herramientas: fecha de la ultima limpieza en palabras' ($tpF0.StartsWith('hoy a las ') -and $tpF1.StartsWith('ayer a las ') -and $tpF3 -eq (Es 'hace 3 d{i}as') -and $tpF9 -eq $tpNow.AddDays(-9).ToShortDateString()) "$tpF0 | $tpF1 | $tpF3 | $tpF9"
+    Check 'Herramientas: fecha de la ultima limpieza en palabras' ($tpF0.StartsWith('hoy a las ') -and $tpF1.StartsWith('ayer a las ') -and $tpF3 -eq (Es 'hace 3 d{i}as') -and $tpF9 -eq $tpNow.AddDays(-9).ToString('dd/MM/yyyy', [Globalization.CultureInfo]::InvariantCulture)) "$tpF0 | $tpF1 | $tpF3 | $tpF9"
 
     # CancelAction detiene el analisis.
     Set-UiContext
@@ -3814,6 +3845,20 @@ try {
     $rxCanceled = Wait-TpUntil { $rxRunner.SawCancel }
     Wait-ToolsIdle $rxTp
     Check 'Salir con SFC: Escape con Si cancela SFC' ($rxStarted -and $script:rxPageMsgs.Count -eq 1 -and $rxCanceled -and -not $rxTp.ToolRunning)
+
+    # Salir desde la bandeja con el residente activo: Si a la tarea y Cancelar al residente no cancela SFC.
+    $rxStarted = Start-RxSfc
+    $rxMf.ResidentRunningCheck = [Func[bool]]{ $true }
+    $script:rxMsgs.Clear()
+    $rxMf.Ask = [Func[string, string, System.Windows.Forms.MessageBoxButtons, System.Windows.Forms.MessageBoxIcon, System.Windows.Forms.DialogResult]]{ param($t, $c, $b, $i) [void]$script:rxMsgs.Add([string]$b); if ($b -eq [System.Windows.Forms.MessageBoxButtons]::YesNoCancel) { [System.Windows.Forms.DialogResult]::Cancel } else { [System.Windows.Forms.DialogResult]::Yes } }
+    $null = $mfType.GetMethod('TrayExit', $npi).Invoke($rxMf, @())
+    $rxStill = Wait-TpUntil { $script:rxMsgs.Count -ge 2 }
+    Start-Sleep -Milliseconds 200; [System.Windows.Forms.Application]::DoEvents()
+    Check 'Salir con SFC: Salir de la bandeja y Cancelar en la pregunta del residente deja SFC en marcha' ($rxStarted -and $rxStill -and $rxTp.Sfc.Running -and -not $rxRunner.SawCancel -and -not [bool]$rxAllow.GetValue($rxMf)) "preguntas=$($script:rxMsgs -join ',') sfc=$($rxTp.Sfc.Running)"
+    $rxMf.ResidentRunningCheck = [Func[bool]]{ $false }
+    $rxMf.Ask = [Func[string, string, System.Windows.Forms.MessageBoxButtons, System.Windows.Forms.MessageBoxIcon, System.Windows.Forms.DialogResult]]{ param($t, $c, $b, $i) [void]$script:rxMsgs.Add([string]$t); $script:rxAnswer }
+    $rxTp.CancelAction() | Out-Null
+    Wait-ToolsIdle $rxTp
 
     # Salir desde la bandeja sin residente: pregunta y con Si cancela SFC.
     $rxStarted = Start-RxSfc
@@ -4178,6 +4223,14 @@ try {
     $fx.OnPageShown()
     [void](Wait-TpUntil { -not $fx.ToolRunning })
     Check 'Herramientas: una herramienta que termina sin ventana se cierra al volver a la pagina' ($fxStuck -and -not $fx.Sfc.Running -and -not $fx.ToolRunning -and $fx.Sfc.ResultText -eq $TPk::SfcOk -and $fx.Chkdsk.Button.Enabled) "atascada=$fxStuck res=$($fx.Sfc.ResultText)"
+
+    # Una herramienta que supera su tiempo maximo lo dice con su propio resumen.
+    $fxRunner.Gate = $null; $fxRunner.Lines = @(); $fxRunner.TimedOut = $true; $fxRunner.ExitCode = -1; $fxRunner.Output = ''
+    Set-UiContext
+    $onClick.Invoke($fx.Dns.Button, @([EventArgs]::Empty))
+    Wait-ToolsIdle $fx
+    $fxRunner.TimedOut = $false
+    Check 'Herramientas: una herramienta que tarda demasiado dice que se detuvo' ($fx.Dns.ResultText -eq (Es 'Se detuvo porque tard{o} demasiado.')) "res=$($fx.Dns.ResultText)"
 } catch {
     Check 'Herramientas: las pruebas de ajustes finales se ejecutan sin errores' $false $_.Exception.Message
 } finally {
