@@ -998,6 +998,15 @@ try {
     $mf = [ClamGuard.MainForm]::new($false, $null, $true)
     Check 'Ventana: empieza en Panel' ($mf.Pages.CurrentKey -eq 'panel' -and $mf.Nav.SelectedKey -eq 'panel')
 
+    # Ventana parcialmente fuera del area de trabajo: se vuelve a meter dentro.
+    $mf.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+    $wa = [System.Windows.Forms.Screen]::FromControl($mf).WorkingArea
+    $mf.Left = $wa.Right - 200
+    $mf.Top = $wa.Bottom - 200
+    $mf.FitToWorkingAreaNow()
+    $wa = [System.Windows.Forms.Screen]::FromControl($mf).WorkingArea
+    Check 'Ventana: fuera del area de trabajo se recoloca dentro' ($wa.Contains($mf.Bounds)) "bounds=$($mf.Bounds) area=$wa"
+
     $ok = $mf.NavigateTo('settings', $true)
     $sp = $mf.Pages.Current
     Check 'Ventana: Ajustes se abre como pagina' ($ok -and $sp -is [ClamGuard.SettingsPage] -and $mf.Nav.SelectedKey -eq 'settings')

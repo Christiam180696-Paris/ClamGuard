@@ -477,6 +477,7 @@ namespace ClamGuard
                 ShowInTaskbar = true;
                 if (!Visible) Show();
                 if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                FitToWorkingArea(false);
                 Activate();
                 BringToFront();
             }
@@ -864,7 +865,20 @@ namespace ClamGuard
             return "Hay una tarea en curso. Si sales ahora, la tarea se cancelará.\n\n¿Salir de todos modos?";
         }
 
+        // Tambien para pruebas
+        public void FitToWorkingAreaNow()
+        {
+            FitToWorkingArea(false);
+        }
+
+        private bool _fitCentered;
+
         private void FitToWorkingArea()
+        {
+            FitToWorkingArea(false);
+        }
+
+        private void FitToWorkingArea(bool center)
         {
             // Tras escalar por DPI la ventana (y su tamaño mínimo) puede no caber en
             // pantallas pequeñas, por ejemplo 1366x768 al 125 %: se limita al área de trabajo.
@@ -876,7 +890,13 @@ namespace ClamGuard
                     MinimumSize = new Size(Math.Min(min.Width, area.Width), Math.Min(min.Height, area.Height));
                 if (Width > area.Width || Height > area.Height)
                     Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
-                if (WindowState == FormWindowState.Normal && !area.Contains(Bounds))
+                if (WindowState != FormWindowState.Normal) return;
+                if (center)
+                {
+                    // CenterScreen se calculo con el tamano sin escalar: se recentra ya escalado.
+                    Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
+                }
+                else if (!area.Contains(Bounds))
                 {
                     int x = Math.Max(area.Left, Math.Min(Left, area.Right - Width));
                     int y = Math.Max(area.Top, Math.Min(Top, area.Bottom - Height));
@@ -891,7 +911,15 @@ namespace ClamGuard
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
-            FitToWorkingArea();
+            FitToWorkingArea(!_fitCentered);
+            _fitCentered = true;
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            // El escalado puede ocurrir despues de Load: se vuelve a comprobar.
+            FitToWorkingArea(false);
         }
 
         protected override void OnDpiChanged(DpiChangedEventArgs e)
