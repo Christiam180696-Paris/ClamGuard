@@ -2971,6 +2971,189 @@ Check 'ToolResultStore: archivo danado, TryGet = false sin excepcion' (-not $thr
 $TRS::Save('sfc', $t1, $sfcSummary)
 Check 'ToolResultStore: tras un archivo danado se puede volver a guardar' ($TRS::TryGet('sfc', [ref]$whenS, [ref]$sumS) -and $sumS -eq $sfcSummary)
 
+Section 'Herramientas: limpieza'
+$CK = [ClamGuard.CleanupKind]
+function New-CgFile([string]$path, [int]$size) {
+    $dir = Split-Path -Parent $path
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    [IO.File]::WriteAllBytes($path, (New-Object byte[] $size))
+}
+function New-CgRoots {
+    $r = New-Object ClamGuard.CleanupRoots
+    $r.WindowsTemp = New-Object 'System.Collections.Generic.List[string]'
+    $r.UserTemp = New-Object 'System.Collections.Generic.List[string]'
+    $r.UpdateCache = New-Object 'System.Collections.Generic.List[string]'
+    $r.Thumbnails = New-Object 'System.Collections.Generic.List[string]'
+    $r.ErrorReports = New-Object 'System.Collections.Generic.List[string]'
+    return $r
+}
+function New-CgEngine($roots) {
+    $e = New-Object ClamGuard.CleanupEngine -ArgumentList (,$roots)
+    $e.RecycleBinSize = [Func[long]]{ [long]0 }
+    $e.EmptyRecycleBin = [Func[bool]]{ $true }
+    $e.StopUpdateService = [Func[bool]]{ $false }
+    $e.StartUpdateService = [Action]{ }
+    return $e
+}
+function Get-CgCat($cats, $kind) { return @($cats | Where-Object { $_.Kind -eq $kind })[0] }
+$noToken = [Threading.CancellationToken]::None
+$noProgress = [Action[string]]{ param($s) }
+
+$cgBase = Join-Path $env:TEMP ('ClamGuardTest-cleanup-' + [Guid]::NewGuid().ToString('N'))
+$cgLink = $null
+$cgLocked = $null
+try {
+    New-Item -ItemType Directory -Path $cgBase | Out-Null
+    $wt = Join-Path $cgBase 'wintemp'; $ut = Join-Path $cgBase 'user1'; $uc = Join-Path $cgBase 'update'
+    $th = Join-Path $cgBase 'thumbs'; $er = Join-Path $cgBase 'wer'
+    New-CgFile (Join-Path $wt 'a.tmp') 100
+    New-CgFile (Join-Path $wt 'sub\deep\b.tmp') 200
+    New-CgFile (Join-Path $ut 'c.tmp') 50
+    New-CgFile (Join-Path $uc 'd.bin') 1000
+    New-CgFile (Join-Path $th 'thumbcache_32.db') 10
+    New-CgFile (Join-Path $th 'iconcache_32.db') 20
+    New-CgFile (Join-Path $th 'sub\thumbcache_64.db') 40
+    New-CgFile (Join-Path $er 'e.wer') 5
+    $roots = New-CgRoots
+    $roots.WindowsTemp.Add($wt); $roots.UserTemp.Add($ut); $roots.UpdateCache.Add($uc)
+    $roots.Thumbnails.Add($th); $roots.ErrorReports.Add($er)
+    $eng = New-CgEngine $roots
+    $eng.RecycleBinSize = [Func[long]]{ [long]12345 }
+    $cats = $eng.Analyze($noToken)
+    Check 'Limpieza: Analyze devuelve las seis categorias' ($cats.Count -eq 6) ($cats.Count)
+    $c = Get-CgCat $cats $CK::WindowsTemp
+    Check 'Limpieza: Analyze suma temporales de Windows' ($c.Bytes -eq 300 -and $c.Files -eq 2) ("$($c.Bytes) $($c.Files)")
+    $c = Get-CgCat $cats $CK::UserTemp
+    Check 'Limpieza: Analyze suma temporales de usuarios' ($c.Bytes -eq 50 -and $c.Files -eq 1) ("$($c.Bytes) $($c.Files)")
+    $c = Get-CgCat $cats $CK::UpdateCache
+    Check 'Limpieza: Analyze suma la cache de Update' ($c.Bytes -eq 1000 -and $c.Files -eq 1) ("$($c.Bytes) $($c.Files)")
+    $c = Get-CgCat $cats $CK::Thumbnails
+    Check 'Limpieza: Analyze de miniaturas solo cuenta thumbcache_*.db de la carpeta' ($c.Bytes -eq 10 -and $c.Files -eq 1) ("$($c.Bytes) $($c.Files)")
+    $c = Get-CgCat $cats $CK::ErrorReports
+    Check 'Limpieza: Analyze suma informes de errores' ($c.Bytes -eq 5 -and $c.Files -eq 1) ("$($c.Bytes) $($c.Files)")
+    $c = Get-CgCat $cats $CK::RecycleBin
+    Check 'Limpieza: Analyze usa RecycleBinSize para la papelera' ($c.Bytes -eq 12345) ("$($c.Bytes)")
+    Check 'Limpieza: cada categoria tiene titulo' (@($cats | Where-Object { [string]::IsNullOrEmpty($_.Title) }).Count -eq 0)
+
+    $sel = [ClamGuard.CleanupKind[]]@($CK::WindowsTemp, $CK::Thumbnails)
+    $sum = $eng.Clean($sel, $noToken, $noProgress)
+    Check 'Limpieza: Clean borra temporales de Windows' (-not (Test-Path (Join-Path $wt 'a.tmp')) -and -not (Test-Path (Join-Path $wt 'sub\deep\b.tmp')))
+    Check 'Limpieza: Clean borra carpetas vacias pero no la raiz' (-not (Test-Path (Join-Path $wt 'sub')) -and (Test-Path $wt))
+    Check 'Limpieza: Clean borra thumbcache_*.db y respeta otros archivos' (-not (Test-Path (Join-Path $th 'thumbcache_32.db')) -and (Test-Path (Join-Path $th 'iconcache_32.db')) -and (Test-Path (Join-Path $th 'sub\thumbcache_64.db')))
+    Check 'Limpieza: Clean no toca lo no seleccionado' ((Test-Path (Join-Path $ut 'c.tmp')) -and (Test-Path (Join-Path $uc 'd.bin')) -and (Test-Path (Join-Path $er 'e.wer')))
+    Check 'Limpieza: resumen de bytes y archivos' ($sum.BytesFreed -eq 310 -and $sum.FilesDeleted -eq 3 -and $sum.FilesSkipped -eq 0 -and -not $sum.Canceled) ("$($sum.BytesFreed) $($sum.FilesDeleted) $($sum.FilesSkipped) $($sum.Canceled)")
+
+    # Archivo bloqueado y archivo de solo lectura
+    $lk = Join-Path $cgBase 'locked'
+    New-CgFile (Join-Path $lk 'busy.tmp') 30
+    New-CgFile (Join-Path $lk 'free.tmp') 40
+    New-CgFile (Join-Path $lk 'ro.tmp') 50
+    [IO.File]::SetAttributes((Join-Path $lk 'ro.tmp'), [IO.FileAttributes]::ReadOnly)
+    $cgLocked = [IO.File]::Open((Join-Path $lk 'busy.tmp'), 'Open', 'ReadWrite', 'None')
+    $roots = New-CgRoots; $roots.UserTemp.Add($lk)
+    $sum = (New-CgEngine $roots).Clean([ClamGuard.CleanupKind[]]@($CK::UserTemp), $noToken, $noProgress)
+    $cgLocked.Dispose(); $cgLocked = $null
+    Check 'Limpieza: archivo en uso se salta' ($sum.FilesSkipped -ge 1 -and (Test-Path (Join-Path $lk 'busy.tmp'))) ("$($sum.FilesSkipped)")
+    Check 'Limpieza: el resto se borra (tambien solo lectura)' (-not (Test-Path (Join-Path $lk 'free.tmp')) -and -not (Test-Path (Join-Path $lk 'ro.tmp')) -and $sum.FilesDeleted -eq 2) ("$($sum.FilesDeleted)")
+
+    # Union que apunta fuera de la raiz
+    $jr = Join-Path $cgBase 'jroot'; $victim = Join-Path $cgBase 'victim'
+    New-CgFile (Join-Path $victim 'keep.txt') 60
+    New-CgFile (Join-Path $jr 'x.tmp') 10
+    $cgLink = Join-Path $jr 'link'
+    New-Junction $cgLink $victim
+    $roots = New-CgRoots; $roots.WindowsTemp.Add($jr)
+    $eng = New-CgEngine $roots
+    $c = Get-CgCat ($eng.Analyze($noToken)) $CK::WindowsTemp
+    Check 'Limpieza: Analyze no entra en uniones' ($c.Bytes -eq 10 -and $c.Files -eq 1) ("$($c.Bytes) $($c.Files)")
+    $sum = $eng.Clean([ClamGuard.CleanupKind[]]@($CK::WindowsTemp), $noToken, $noProgress)
+    Check 'Limpieza: la union no se sigue (la victima sigue intacta)' (Test-Path (Join-Path $victim 'keep.txt'))
+    Check 'Limpieza: la union no se borra y cuenta como saltada' ((Test-Path $cgLink) -and $sum.FilesSkipped -ge 1 -and -not (Test-Path (Join-Path $jr 'x.tmp'))) ("$($sum.FilesSkipped)")
+
+    # Nombres ClamGuard a cualquier profundidad
+    $nr = Join-Path $cgBase 'names'
+    New-CgFile (Join-Path $nr 'ClamGuardUpdate\pkg.bin') 10
+    New-CgFile (Join-Path $nr 'clamguard-x.tmp') 10
+    New-CgFile (Join-Path $nr 'sub\CLAMGUARDfoo.txt') 10
+    New-CgFile (Join-Path $nr 'other.tmp') 10
+    $roots = New-CgRoots; $roots.UserTemp.Add($nr)
+    $eng = New-CgEngine $roots
+    $c = Get-CgCat ($eng.Analyze($noToken)) $CK::UserTemp
+    Check 'Limpieza: Analyze excluye nombres ClamGuard' ($c.Files -eq 1) ("$($c.Files)")
+    $null = $eng.Clean([ClamGuard.CleanupKind[]]@($CK::UserTemp), $noToken, $noProgress)
+    Check 'Limpieza: ClamGuardUpdate y clamguard-x.tmp no se tocan' ((Test-Path (Join-Path $nr 'ClamGuardUpdate\pkg.bin')) -and (Test-Path (Join-Path $nr 'clamguard-x.tmp')) -and (Test-Path (Join-Path $nr 'sub\CLAMGUARDfoo.txt')))
+    Check 'Limpieza: el resto de esa raiz se borra' (-not (Test-Path (Join-Path $nr 'other.tmp')))
+
+    # Raiz bajo la carpeta de datos
+    $dt = Join-Path $env:CLAMGUARD_DATA 'temp'
+    New-CgFile (Join-Path $dt 'data-file.tmp') 10
+    New-CgFile (Join-Path $dt 'sub\data2.tmp') 10
+    $dataSentinel = Join-Path $env:CLAMGUARD_DATA 'cleanup-sentinel.tmp'
+    New-CgFile $dataSentinel 10
+    $roots = New-CgRoots; $roots.WindowsTemp.Add($dt); $roots.UserTemp.Add($env:CLAMGUARD_DATA + '\')
+    $eng = New-CgEngine $roots
+    $cats = $eng.Analyze($noToken)
+    Check 'Limpieza: Analyze ignora la carpeta de datos' ((Get-CgCat $cats $CK::WindowsTemp).Files -eq 0 -and (Get-CgCat $cats $CK::UserTemp).Files -eq 0)
+    $null = $eng.Clean([ClamGuard.CleanupKind[]]@($CK::WindowsTemp, $CK::UserTemp), $noToken, $noProgress)
+    Check 'Limpieza: CLAMGUARD_DATA\temp no se toca' ((Test-Path (Join-Path $dt 'data-file.tmp')) -and (Test-Path (Join-Path $dt 'sub\data2.tmp')) -and (Test-Path $dataSentinel))
+
+    # Papelera y servicio de Update con delegados falsos
+    $ur = Join-Path $cgBase 'upd'
+    New-CgFile (Join-Path $ur 'pkg.cab') 70
+    $roots = New-CgRoots; $roots.UpdateCache.Add($ur)
+    $eng = New-CgEngine $roots
+    $script:cgCalls = New-Object System.Collections.ArrayList
+    $eng.EmptyRecycleBin = [Func[bool]]{ [void]$script:cgCalls.Add('empty'); $true }
+    $eng.RecycleBinSize = [Func[long]]{ [long]500 }
+    $eng.StopUpdateService = [Func[bool]]{ [void]$script:cgCalls.Add('stop:' + (Test-Path (Join-Path $ur 'pkg.cab'))); $true }
+    $eng.StartUpdateService = [Action]{ [void]$script:cgCalls.Add('start:' + (Test-Path (Join-Path $ur 'pkg.cab'))) }
+    $sum = $eng.Clean([ClamGuard.CleanupKind[]]@($CK::UpdateCache), $noToken, $noProgress)
+    Check 'Limpieza: se detiene Update antes de borrar y se arranca despues' (($script:cgCalls -join ',') -eq 'stop:True,start:False') ($script:cgCalls -join ',')
+    Check 'Limpieza: sin papelera seleccionada no se vacia' (-not ($script:cgCalls -contains 'empty'))
+    New-CgFile (Join-Path $ur 'pkg2.cab') 70
+    $script:cgCalls.Clear()
+    $eng.StopUpdateService = [Func[bool]]{ [void]$script:cgCalls.Add('stop'); $false }
+    $eng.StartUpdateService = [Action]{ [void]$script:cgCalls.Add('start') }
+    $sum = $eng.Clean([ClamGuard.CleanupKind[]]@($CK::UpdateCache, $CK::RecycleBin), $noToken, $noProgress)
+    Check 'Limpieza: si Update no estaba en marcha no se arranca' (($script:cgCalls -contains 'stop') -and -not ($script:cgCalls -contains 'start')) ($script:cgCalls -join ',')
+    Check 'Limpieza: papelera vaciada con EmptyRecycleBin y suma su tamano' (($script:cgCalls -contains 'empty') -and $sum.BytesFreed -eq 570) ("$($sum.BytesFreed) " + ($script:cgCalls -join ','))
+    $script:cgCalls.Clear()
+    $sum = $eng.Clean([ClamGuard.CleanupKind[]]@($CK::WindowsTemp), $noToken, $noProgress)
+    Check 'Limpieza: sin cache de Update seleccionada no se toca el servicio' ($script:cgCalls.Count -eq 0) ($script:cgCalls -join ',')
+
+    # Cancelacion a mitad
+    $cr = Join-Path $cgBase 'cancel'
+    for ($i = 0; $i -lt 10; $i++) { New-CgFile (Join-Path $cr ("f$i.tmp")) 10 }
+    $roots = New-CgRoots; $roots.WindowsTemp.Add($cr); $roots.UpdateCache.Add($ur)
+    $eng = New-CgEngine $roots
+    $script:cgCalls.Clear()
+    $eng.StopUpdateService = [Func[bool]]{ [void]$script:cgCalls.Add('stop'); $true }
+    $eng.StartUpdateService = [Action]{ [void]$script:cgCalls.Add('start') }
+    $script:cgCts = New-Object Threading.CancellationTokenSource
+    $script:cgProgress = 0
+    $cancelProgress = [Action[string]]{ param($s) $script:cgProgress++; if ($script:cgProgress -eq 3) { $script:cgCts.Cancel() } }
+    $sum = $eng.Clean([ClamGuard.CleanupKind[]]@($CK::WindowsTemp, $CK::UpdateCache), $script:cgCts.Token, $cancelProgress)
+    $left = @(Get-ChildItem $cr -File).Count
+    Check 'Limpieza: token cancelado a mitad => Canceled' ($sum.Canceled -and $left -ge 1 -and $left -lt 10) ("$($sum.Canceled) quedan $left")
+    Check 'Limpieza: tras cancelar no se detiene el servicio de una categoria pendiente' ($script:cgCalls.Count -eq 0) ($script:cgCalls -join ',')
+    $script:cgCts.Dispose()
+    $pre = New-Object Threading.CancellationTokenSource; $pre.Cancel()
+    $threw = $false
+    try { $null = $eng.Analyze($pre.Token) } catch { $threw = $true }
+    Check 'Limpieza: Analyze con token cancelado lanza' $threw
+    $pre.Dispose()
+
+    # Rutas reales: solo se consultan, nunca se limpian
+    $real = [ClamGuard.CleanupRoots]::ForThisComputer()
+    Check 'ForThisComputer: temporales de Windows' ($real.WindowsTemp -contains (Join-Path $env:WINDIR 'Temp')) ($real.WindowsTemp -join ';')
+    Check 'ForThisComputer: temporales de usuarios sin Default ni Public' ($real.UserTemp.Count -ge 1 -and @($real.UserTemp | Where-Object { $_ -match '\\Users\\(Default|Public|All Users)\\' }).Count -eq 0) ($real.UserTemp -join ';')
+    Check 'ForThisComputer: cache de Update, miniaturas e informes' (($real.UpdateCache -contains (Join-Path $env:WINDIR 'SoftwareDistribution\Download')) -and $real.Thumbnails.Count -eq 1 -and $real.ErrorReports.Count -eq 2) (($real.Thumbnails -join ';') + ' | ' + ($real.ErrorReports -join ';'))
+} finally {
+    if ($cgLocked) { $cgLocked.Dispose() }
+    if ($cgLink -and (Test-Path $cgLink)) { [System.IO.Directory]::Delete($cgLink) }
+    Remove-Item -Recurse -Force $cgBase -ErrorAction SilentlyContinue
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

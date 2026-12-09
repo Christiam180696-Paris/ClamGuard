@@ -1206,5 +1206,11 @@
   "La comprobación del disco terminó sin un resultado claro. Revisa el detalle.": "The disk check finished without a clear result. Check the details.",
   "No se pudo comprobar el disco.": "The disk could not be checked.",
   "La operación terminó correctamente.": "The operation completed successfully.",
-  "La operación no se pudo completar.": "The operation could not be completed."
+  "La operación no se pudo completar.": "The operation could not be completed.",
+  "Temporales de Windows": "Windows temporary files",
+  "Temporales de los usuarios": "Users' temporary files",
+  "Papelera de reciclaje": "Recycle Bin",
+  "Caché de Windows Update": "Windows Update cache",
+  "Miniaturas": "Thumbnails",
+  "Informes de errores de Windows": "Windows error reports"
 }
