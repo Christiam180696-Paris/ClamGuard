@@ -1342,6 +1342,124 @@ try {
     [ClamGuard.L10n]::Load('es-ES')
 }
 
+Section 'Interfaz: pagina IOC'
+Check 'IocDialog ya no existe' ($asm.GetType('ClamGuard.IocDialog') -eq $null)
+$script:ipAsks = New-Object System.Collections.ArrayList
+$ipAsk = { param($t, $c, $b, $i) [void]$script:ipAsks.Add([string]$t); [System.Windows.Forms.DialogResult]::OK }
+function New-IocMatch($type, $indicator, $location, $source) {
+    $m = New-Object ClamGuard.IocMatch
+    $m.Type = $type; $m.Indicator = $indicator; $m.Location = $location; $m.Source = $source
+    return $m
+}
+$ipForm = $null
+try {
+    $ipForm = New-Object System.Windows.Forms.Form
+    $ipForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+    $ip = New-Object ClamGuard.IocPage
+    $ip.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $ipForm.Controls.Add($ip)
+    foreach ($c in (Get-Descendants $ip)) { $null = $c.Handle }
+    $ip.Ask = $ipAsk
+    $ip.OnPageShown()
+    $ipCols = @($ip.ResultsList.Columns | ForEach-Object { $_.Text })
+    Check 'IOC: pagina con titulo, resumen y lista con estilo' ($ip -is [ClamGuard.PageBase] -and $ip.Title -eq 'Indicadores de compromiso (IOC)' -and -not $ip.HostScrolls -and $ip.Summary -is [ClamGuard.SummaryCard] -and $ip.ResultsList -is [ClamGuard.StyledListView] -and $ip.ResultsList.EmptyText.Length -gt 0) "titulo=$($ip.Title)"
+    Check 'IOC: columnas de resultados' ($ipCols.Count -eq 4 -and $ipCols[0] -eq 'Tipo' -and $ipCols[1] -eq 'Indicador' -and $ipCols[3] -eq 'Fuente') ($ipCols -join ',')
+    Check 'IOC: el resumen cuenta los indicadores locales' ($ip.Summary.Pill.Text -eq '2 indicadores') "pill=$($ip.Summary.Pill.Text)"
+
+    Check 'IOC: libre sin aviso, con acciones y sin detener' ((-not $ip.BusyNoticeShown) -and $ip.UpdateButton.Enabled -and $ip.SearchButton.Enabled -and -not $ip.CancelButton.Enabled)
+    $ip.SetAppBusy($true)
+    Check 'IOC: ocupado deshabilita las acciones y muestra el aviso' ($ip.BusyNoticeShown -and -not $ip.UpdateButton.Enabled -and -not $ip.SearchButton.Enabled -and -not $ip.CancelButton.Enabled)
+    $script:ipAsks.Clear()
+    $onClick.Invoke($ip.SearchButton, @([EventArgs]::Empty))
+    Check 'IOC: ocupado no se busca' ((-not $ip.ActionRunning) -and $script:ipAsks.Count -eq 0)
+    $ip.SetAppBusy($false)
+    Check 'IOC: al terminar se habilitan otra vez' ((-not $ip.BusyNoticeShown) -and $ip.UpdateButton.Enabled -and $ip.SearchButton.Enabled)
+
+    # Sin indicadores: avisa como el dialogo y no busca.
+    $ip.IndicatorCount = [Func[int]]{ 0 }
+    $ip.OnPageShown()
+    Check 'IOC: sin indicadores el resumen lo dice' ($ip.Summary.Pill.Text -eq 'Sin indicadores') "pill=$($ip.Summary.Pill.Text)"
+    $script:ipAsks.Clear()
+    $onClick.Invoke($ip.SearchButton, @([EventArgs]::Empty))
+    Check 'IOC: sin indicadores avisa y no busca' ((-not $ip.ActionRunning) -and $script:ipAsks.Count -eq 1 -and $script:ipAsks[0].Contains('Actualizar IOCs')) "avisos=$($script:ipAsks.Count)"
+    $ip.IndicatorCount = $null
+    $ip.OnPageShown()
+
+    # Resultados: una fila por coincidencia y el resumen en rojo con el numero.
+    $ipMatches = New-Object 'System.Collections.Generic.List[ClamGuard.IocMatch]'
+    $ipMatches.Add((New-IocMatch 'file:hashes.sha256' 'abc123' 'C:\x\malo.exe' 'pegasus.stix2'))
+    $ipMatches.Add((New-IocMatch 'domain-name:value' 'malo.example' 'Cach' 'pegasus.stix2'))
+    $ip.ShowResults($ipMatches, $false)
+    Check 'IOC: los resultados se listan y el resumen los cuenta' ($ip.ResultsList.Items.Count -eq 2 -and $ip.ResultsList.Items[0].SubItems[2].Text -eq 'C:\x\malo.exe' -and $ip.Summary.Pill.Text -eq '2 coincidencias') "filas=$($ip.ResultsList.Items.Count) pill=$($ip.Summary.Pill.Text)"
+    $ip.ShowResults((New-Object 'System.Collections.Generic.List[ClamGuard.IocMatch]'), $false)
+    Check 'IOC: sin coincidencias lo dice en verde' ($ip.ResultsList.Items.Count -eq 0 -and $ip.Summary.Pill.Text -eq 'Sin coincidencias' -and $ip.ResultsList.EmptyText.Contains('No se encontraron')) "pill=$($ip.Summary.Pill.Text)"
+
+    # Busqueda real: se puede detener mientras dura y libera la ventana al terminar.
+    $script:ipRun = New-Object System.Collections.ArrayList
+    $ip.ActionRunningHandler = [Action[bool, string]]{ param($r, $s) [void]$script:ipRun.Add($r) }
+    $onClick.Invoke($ip.SearchButton, @([EventArgs]::Empty))
+    $ipRunning = $ip.ActionRunning -and $ip.IsSearching -and $ip.Enabled -and $ip.CancelButton.Enabled -and -not $ip.SearchButton.Enabled -and -not $ip.UpdateButton.Enabled
+    Check 'IOC: buscando se puede detener y no se repite' $ipRunning "accion=$($ip.ActionRunning) detener=$($ip.CancelButton.Enabled)"
+    $onClick.Invoke($ip.CancelButton, @([EventArgs]::Empty))
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($ip.ActionRunning -and $watch.ElapsedMilliseconds -lt 60000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+    Check 'IOC: detener termina la busqueda como cancelada' ((-not $ip.ActionRunning) -and -not $ip.IsSearching -and $ip.SearchStatus.Contains('cancelada') -and $script:ipRun.Count -eq 2 -and $script:ipRun[0] -and -not $script:ipRun[1] -and $ip.SearchButton.Enabled -and -not $ip.CancelButton.Enabled) "estado=$($ip.SearchStatus) avisos=$($script:ipRun -join ',')"
+
+    $ipForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
+    $ipForm.PerformLayout()
+    $ipCards = @(Get-Descendants $ip | Where-Object { $_ -is [ClamGuard.SectionCard] })
+    $ipOverflow = New-Object System.Collections.ArrayList
+    foreach ($card in $ipCards) { foreach ($o in (Get-CardOverflow $card)) { [void]$ipOverflow.Add($card.Title + ': ' + $o) } }
+    Check 'IOC: nada se sale de su tarjeta al 150 %' ($ipCards.Count -eq 3 -and $ipOverflow.Count -eq 0) ("tarjetas=$($ipCards.Count) " + (($ipOverflow | Select-Object -First 3) -join ' / '))
+} catch {
+    Check 'IOC: las pruebas de la pagina se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($ipForm -ne $null) { $ipForm.Dispose() }
+}
+
+# Barrido en ingles: ningun texto visible en espanol.
+$ipEnForm = $null
+try {
+    [ClamGuard.L10n]::Load('en')
+    $ipEnForm = New-Object System.Windows.Forms.Form
+    $ipEnForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+    $ipEn = New-Object ClamGuard.IocPage
+    $ipEn.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $ipEnForm.Controls.Add($ipEn)
+    foreach ($c in (Get-Descendants $ipEn)) { $null = $c.Handle }
+    [ClamGuard.L10n]::Apply($ipEnForm)
+    $ipEn.OnPageShown()
+    $ipEn.SetAppBusy($true)
+    $spanish = @('Tipo', 'Indicador', 'Fuente', 'Indicadores', 'Buscar', 'Resultados', 'Procesos', 'Archivos', 'Registro')
+    $ipUntranslated = New-Object System.Collections.ArrayList
+    $ipTexts = New-Object System.Collections.ArrayList
+    foreach ($c in (Get-Descendants $ipEn)) {
+        if ($c -is [System.Windows.Forms.TextBoxBase]) { continue }
+        [void]$ipTexts.Add([string]$c.Text)
+        if ($c -is [System.Windows.Forms.ListView]) {
+            [void]$ipTexts.Add($c.EmptyText)
+            foreach ($col in $c.Columns) { [void]$ipTexts.Add($col.Text) }
+        }
+    }
+    [void]$ipTexts.Add($ipEn.Subtitle); [void]$ipTexts.Add($ipEn.Summary.Detail); [void]$ipTexts.Add($ipEn.Summary.Pill.Text)
+    $ipEnMatches = New-Object 'System.Collections.Generic.List[ClamGuard.IocMatch]'
+    $ipEnMatches.Add((New-IocMatch 'file:name' 'x.exe' 'C:\x.exe' ''))
+    $ipEn.ShowResults($ipEnMatches, $false)
+    [void]$ipTexts.Add($ipEn.Summary.Pill.Text); [void]$ipTexts.Add($ipEn.Summary.Detail); [void]$ipTexts.Add($ipEn.SearchStatus)
+    $ipEn.ShowResults((New-Object 'System.Collections.Generic.List[ClamGuard.IocMatch]'), $true)
+    [void]$ipTexts.Add($ipEn.Summary.Pill.Text); [void]$ipTexts.Add($ipEn.Summary.Detail); [void]$ipTexts.Add($ipEn.SearchStatus); [void]$ipTexts.Add($ipEn.ResultsList.EmptyText)
+    foreach ($t in $ipTexts) {
+        if ([string]::IsNullOrEmpty($t)) { continue }
+        if ($t.IndexOfAny($accents) -ge 0 -or $spanish -contains $t -or $t.Contains('coincidencia') -or $t.Contains('indicadores') -or $t.Contains('cancelada')) { [void]$ipUntranslated.Add($t) }
+    }
+    Check 'IOC: todo traducido al ingles' ($ipUntranslated.Count -eq 0 -and $ipTexts.Count -gt 15) ("sin traducir: " + (($ipUntranslated | Select-Object -First 4) -join ' / '))
+} catch {
+    Check 'IOC: la prueba en ingles se ejecuta sin errores' $false $_.Exception.Message
+} finally {
+    if ($ipEnForm -ne $null) { $ipEnForm.Dispose() }
+    [ClamGuard.L10n]::Load('es-ES')
+}
+
 Section 'Interfaz: ventana principal'
 $mfType = $asm.GetType('ClamGuard.MainForm')
 $npi = [Reflection.BindingFlags]'NonPublic,Instance'
@@ -1474,6 +1592,25 @@ try {
     $btnFw = $mfType.GetField('_btnFirewall', $npi).GetValue($mf)
     $onClick.Invoke($btnFw, @([EventArgs]::Empty))
     Check 'Ventana: la tarjeta Abrir cortafuegos del Panel lleva a la pagina' ($mf.Pages.CurrentKey -eq 'firewall' -and $mf.Nav.SelectedKey -eq 'firewall')
+
+    # IOC es una pagina: se visita con una operacion en curso, con las acciones deshabilitadas.
+    $null = $mf.NavigateTo('panel', $true)
+    $iItem = @($mf.Nav.Controls | Where-Object { $_ -is [ClamGuard.NavItem] -and $_.Key -eq 'ioc' })[0]
+    $mfType.GetMethod('ShowIoc', $npi).Invoke($mf, @())
+    $ipm = $mf.Pages.Current
+    Check 'Ventana: IOC se abre como pagina' ($iItem.IsPage -and $ipm -is [ClamGuard.IocPage] -and $mf.Pages.CurrentKey -eq 'ioc' -and $mf.Nav.SelectedKey -eq 'ioc' -and $ipm.IndicatorsChanged -ne $null) "pagina=$($mf.Pages.CurrentKey) menu=$($mf.Nav.SelectedKey)"
+    $null = $mf.NavigateTo('panel', $true)
+    $setBusy.Invoke($mf, @($true, 'Analizando...', $true))
+    $btnIoc = $mfType.GetField('_btnIoc', $npi).GetValue($mf)
+    $iocCardEnabled = $btnIoc.Enabled
+    $onClick.Invoke($btnIoc, @([EventArgs]::Empty))
+    $iBusyOk = $mf.Pages.CurrentKey -eq 'ioc' -and $ipm.BusyNoticeShown -and -not $ipm.SearchButton.Enabled -and -not $ipm.UpdateButton.Enabled
+    $setBusy.Invoke($mf, @($false, 'Listo.', $false))
+    Check 'Ventana: ocupado la tarjeta Buscar IOCs lleva a la pagina con el aviso' ($iocCardEnabled -and $iBusyOk) "tarjeta=$iocCardEnabled pagina=$($mf.Pages.CurrentKey)"
+    Check 'Ventana: al terminar IOC habilita sus acciones' ((-not $ipm.BusyNoticeShown) -and $ipm.SearchButton.Enabled)
+    $null = $mf.NavigateTo('panel', $true)
+    $onClick.Invoke($btnIoc, @([EventArgs]::Empty))
+    Check 'Ventana: la tarjeta Buscar IOCs del Panel lleva a la pagina' ($mf.Pages.CurrentKey -eq 'ioc' -and $mf.Nav.SelectedKey -eq 'ioc')
 
     # Cuarentena es una pagina: se visita y funciona tambien con una operacion en curso.
     $null = $mf.NavigateTo('panel', $true)

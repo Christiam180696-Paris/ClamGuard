@@ -134,6 +134,7 @@ namespace ClamGuard
 
                 saved += ShootFirewall(form, outDir, suffix);
                 saved += ShootQuarantine(form, outDir, suffix);
+                saved += ShootIoc(form, outDir, suffix);
             }
             finally
             {
@@ -259,6 +260,75 @@ namespace ClamGuard
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
             return saved;
+        }
+
+        /// <summary>
+        /// Pagina IOC sin indicadores, con indicadores de ejemplo y resultados
+        /// simulados (no se busca de verdad en el equipo) y con otra operacion en
+        /// curso. Los indicadores se escriben en la carpeta de datos temporal.
+        /// </summary>
+        private static int ShootIoc(MainForm form, string outDir, string suffix)
+        {
+            int saved = 0;
+            string sample = Path.Combine(IocStore.IocDir, "muestra__capturas.stix2");
+            if (File.Exists(sample)) File.Delete(sample);
+            IocStore.InvalidateCache();
+            form.NavigateTo("ioc", false);
+            IocPage page = form.Pages.Current as IocPage;
+            if (page == null) throw new InvalidOperationException("No se abrio la pagina IOC.");
+            page.OnPageShown();
+            Pump(400);
+            Save(form, outDir, "ioc-vacia-" + suffix); saved++;
+
+            IocStore.EnsureLayout();
+            File.WriteAllText(sample, "{\"type\":\"bundle\",\"objects\":[" +
+                "{\"type\":\"indicator\",\"pattern\":\"[file:name = 'bh.exe']\"}," +
+                "{\"type\":\"indicator\",\"pattern\":\"[domain-name:value = 'free-sms-update.example']\"}," +
+                "{\"type\":\"indicator\",\"pattern\":\"[process:name = 'pegasus_agent']\"}," +
+                "{\"type\":\"indicator\",\"pattern\":\"[file:hashes.'SHA-256' = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08']\"}]}");
+            IocStore.InvalidateCache();
+            page.OnPageShown();
+            Pump(300);
+            Save(form, outDir, "ioc-indicadores-" + suffix); saved++;
+
+            List<IocMatch> matches = new List<IocMatch>();
+            matches.Add(SampleMatch("file:hashes.sha256", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                @"C:\Users\Ana\Downloads\actualizacion_sms.exe", "2023-03-29_pegasus/pegasus.stix2"));
+            matches.Add(SampleMatch("domain-name:value", "free-sms-update.example", "Caché DNS", "2023-03-29_pegasus/pegasus.stix2"));
+            matches.Add(SampleMatch("process:name", "pegasus_agent", "Proceso: pegasus_agent (PID 4412)", "2021-07-18_nso/pegasus.stix2"));
+            page.ShowResults(matches, false);
+            if (page.ResultsList.Items.Count > 0)
+            {
+                page.ResultsList.Items[0].Selected = true;
+                page.ResultsList.Items[0].Focused = true;
+            }
+            Pump(400);
+            Save(form, outDir, "ioc-resultados-" + suffix); saved++;
+
+            page.ShowResults(new List<IocMatch>(), false);
+            Pump(200);
+            Save(form, outDir, "ioc-limpio-" + suffix); saved++;
+
+            page.SetAppBusy(true);
+            Pump(200);
+            Save(form, outDir, "ioc-ocupado-" + suffix); saved++;
+            page.SetAppBusy(false);
+
+            try { File.Delete(sample); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            IocStore.InvalidateCache();
+            return saved;
+        }
+
+        private static IocMatch SampleMatch(string type, string indicator, string location, string source)
+        {
+            IocMatch match = new IocMatch();
+            match.Type = type;
+            match.Indicator = indicator;
+            match.Location = location;
+            match.Source = source;
+            return match;
         }
 
         private static FirewallRule SampleRule(string name, string direction, string action, string program, string protocol, string port)

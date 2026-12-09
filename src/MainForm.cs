@@ -46,6 +46,7 @@ namespace ClamGuard
         private RoundedButton _btnResident;
         private RoundedButton _btnSignatures;
         private RoundedButton _btnIoc;
+        private Label _lblIocCount;
         private RoundedButton _btnFirewall;
         private RoundedButton _btnAudit;
         private RoundedButton _btnStop;
@@ -731,7 +732,7 @@ namespace ClamGuard
             _nav.AddItem("panel", Theme.GlyphShield, "Panel", true);
             _nav.AddItem("firewall", Theme.GlyphLock, "Cortafuegos", true);
             _nav.AddItem("quarantine", Theme.GlyphQuarantine, "Cuarentena", true);
-            _nav.AddItem("ioc", Theme.GlyphSearch, "IOC", false);
+            _nav.AddItem("ioc", Theme.GlyphSearch, "IOC", true);
             _nav.AddItem("audit", Theme.GlyphAudit, "Auditoría", false);
             _nav.AddItem("history", Theme.GlyphHistory, "Historial", false);
             _nav.AddSeparator();
@@ -752,6 +753,13 @@ namespace ClamGuard
                 QuarantinePage page = new QuarantinePage();
                 // Como al cerrar el antiguo dialogo: el estado refleja la cuarentena.
                 page.QuarantineChanged = delegate { RefreshStatusAsync(); };
+                return page;
+            });
+            RegisterPage("ioc", delegate
+            {
+                IocPage page = new IocPage();
+                // Tras descargar indicadores, la tarjeta del Panel muestra la cifra nueva.
+                page.IndicatorsChanged = delegate { UpdateIocCount(); };
                 return page;
             });
             RegisterPage("settings", CreateSettingsPage);
@@ -833,7 +841,6 @@ namespace ClamGuard
             // Estas entradas siguen abriendo su ventana (con su comprobación de _busy).
             switch (e.Key)
             {
-                case "ioc": ShowIoc(); break;
                 case "audit": ShowAudit(); break;
                 case "history": ShowHistory(); break;
                 case "about": ShowAbout(); break;
@@ -1193,7 +1200,8 @@ namespace ClamGuard
             Label status;
             CardPanel card = CreateBaseCard(Theme.GlyphInfo, Theme.AccentSoft, Theme.Accent,
                 "Indicadores de compromiso", "Busca IOCs (STIX2) en el equipo.", out status);
-            status.Text = L10n.T("IOCs disponibles: ") + IocStore.LocalIndicatorCount();
+            _lblIocCount = status;
+            UpdateIocCount();
 
             _btnIoc = new RoundedButton();
             _btnIoc.Text = L10n.T("Buscar IOCs");
@@ -1211,6 +1219,11 @@ namespace ClamGuard
 
             card.Resize += delegate { _btnIoc.Width = Math.Max(100, card.ClientSize.Width - 40); };
             return card;
+        }
+
+        private void UpdateIocCount()
+        {
+            if (_lblIocCount != null) _lblIocCount.Text = L10n.T("IOCs disponibles: ") + IocStore.LocalIndicatorCount();
         }
 
         private CardPanel BuildFirewallCard()
@@ -1761,7 +1774,6 @@ namespace ClamGuard
             _btnQuick.Enabled = !busy;
             _btnSignatures.Enabled = !busy;
             _btnResident.Enabled = !busy;
-            if (_btnIoc != null) _btnIoc.Enabled = !busy;
             if (_btnAudit != null) _btnAudit.Enabled = !busy;
             _bannerButton.Enabled = !busy;
             _lnkChoose.Enabled = !busy;
@@ -2429,13 +2441,13 @@ namespace ClamGuard
             NavigateTo("quarantine", true);
         }
 
+        /// <summary>
+        /// Muestra la página IOC. Se puede visitar aunque haya una operación en
+        /// curso: la página deshabilita entonces sus acciones y lo explica.
+        /// </summary>
         private void ShowIoc()
         {
-            if (_busy) return;
-            using (IocDialog dialog = new IocDialog())
-            {
-                dialog.ShowDialog(this);
-            }
+            NavigateTo("ioc", true);
         }
 
         /// <summary>
