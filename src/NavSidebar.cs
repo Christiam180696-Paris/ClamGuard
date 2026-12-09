@@ -50,7 +50,7 @@ namespace ClamGuard
 
         private int Px(int value)
         {
-            return (int)Math.Round(value * DeviceDpi / 96.0);
+            return (int)Math.Round(value * Theme.DpiScale);
         }
 
         protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
@@ -114,7 +114,8 @@ namespace ClamGuard
             SetStyle(ControlStyles.ResizeRedraw | ControlStyles.OptimizedDoubleBuffer, true);
             Dock = DockStyle.Left;
             BackColor = Theme.Surface;
-            Width = Px(220);
+            // Sin Px: el escalado automatico de la ventana ya lo multiplica por el DPI.
+            Width = 220;
 
             _logo.Glyph = Theme.GlyphShield;
             _logo.BackColor = Theme.Surface;
@@ -139,7 +140,7 @@ namespace ClamGuard
 
         private int Px(int value)
         {
-            return (int)Math.Round(value * DeviceDpi / 96.0);
+            return (int)Math.Round(value * Theme.DpiScale);
         }
 
         public string SelectedKey { get { return _selectedKey; } }

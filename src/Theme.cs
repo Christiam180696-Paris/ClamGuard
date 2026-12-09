@@ -11,6 +11,33 @@ namespace ClamGuard
     /// </summary>
     public static class Theme
     {
+        private static double _dpiScale;
+
+        /// <summary>
+        /// Escala del DPI real de la pantalla (1.25 al 125 %). Control.DeviceDpi
+        /// devuelve siempre 96 en .NET Framework sin la configuración PerMonitorV2,
+        /// así que las medidas que se calculan al distribuir controles usan esta.
+        /// </summary>
+        public static double DpiScale
+        {
+            get
+            {
+                if (_dpiScale <= 0)
+                {
+                    double scale = 1.0;
+                    try
+                    {
+                        using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96.0;
+                    }
+                    catch
+                    {
+                    }
+                    _dpiScale = scale > 0 ? scale : 1.0;
+                }
+                return _dpiScale;
+            }
+        }
+
         public static readonly Color Background = Color.FromArgb(244, 246, 249);
         public static readonly Color Surface = Color.White;
         public static readonly Color Border = Color.FromArgb(226, 232, 240);

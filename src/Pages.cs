@@ -50,6 +50,24 @@ namespace ClamGuard
             _appBusy = busy;
         }
 
+        private bool _scaledToDpi;
+
+        /// <summary>
+        /// Escala una vez los controles de la pagina al DPI de la pantalla. Una
+        /// pagina que se crea con la ventana ya escalada (por ejemplo, Ajustes al
+        /// abrirla) no la escala WinForms: AutoScaleDimensions se fija en el
+        /// constructor antes de que la clase derivada anada sus controles, y los
+        /// tamanos fijos (botones, campos) se quedarian a 96 ppp y se cortarian.
+        /// </summary>
+        public void ScaleToScreenDpi()
+        {
+            if (_scaledToDpi) return;
+            _scaledToDpi = true;
+            float factor = (float)Theme.DpiScale;
+            if (Math.Abs(factor - 1f) < 0.01f) return;
+            Scale(new SizeF(factor, factor));
+        }
+
         private void RaiseHeaderChanged()
         {
             EventHandler handler = HeaderChanged;
@@ -109,7 +127,7 @@ namespace ClamGuard
 
         private int Px(int value)
         {
-            return (int)Math.Round(value * DeviceDpi / 96.0);
+            return (int)Math.Round(value * Theme.DpiScale);
         }
 
         private void LayoutHeader()
@@ -151,6 +169,9 @@ namespace ClamGuard
                 Func<PageBase> factory;
                 if (!_factories.TryGetValue(key, out factory)) return null;
                 page = factory();
+                // Las paginas creadas durante la construccion de la ventana las escala
+                // ella al terminar; las que se crean despues, se escalan aqui.
+                if (IsHandleCreated) page.ScaleToScreenDpi();
                 page.SetAppBusy(_busy);
                 page.HeaderChanged += delegate { if (page == _current) UpdateHeader(); };
                 page.Visible = false;

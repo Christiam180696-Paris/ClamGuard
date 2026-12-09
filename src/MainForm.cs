@@ -655,8 +655,11 @@ namespace ClamGuard
             cards.RowCount = 2;
             for (int i = 0; i < 3; i++)
                 cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.333f));
-            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, CardHeight + 12));
-            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, CardHeight));
+            // Filas proporcionales (no absolutas): al escalar por DPI, TableLayoutPanel
+            // no escala la ultima fila absoluta como las demas y la segunda fila de
+            // tarjetas se cortaba al 125 %. La altura total la fija la fila de _root.
+            cards.RowStyles.Add(new RowStyle(SizeType.Percent, CardHeight + 12));
+            cards.RowStyles.Add(new RowStyle(SizeType.Percent, CardHeight));
 
             CardPanel scanCard = BuildScanCard();
             scanCard.Margin = new Padding(0, 0, 10, 12);
@@ -677,6 +680,10 @@ namespace ClamGuard
             cards.Controls.Add(firewallCard, 1, 1);
             cards.Controls.Add(auditCard, 2, 1);
             _root.Controls.Add(cards, 0, 1);
+            // La fila absoluta de las tarjetas no siempre la escala WinForms (_root
+            // vive dentro de la pagina Panel): se ajusta a la escala real que tienen
+            // los controles de las tarjetas para que la segunda fila no se corte.
+            _root.Layout += delegate { FitCardRows(); };
 
             CardPanel activity = BuildActivityCard();
             _root.Controls.Add(activity, 0, 2);
@@ -933,6 +940,15 @@ namespace ClamGuard
                     _bannerText.Width = Math.Max(100, banner.ClientSize.Width - 280);
             };
             return banner;
+        }
+
+        private void FitCardRows()
+        {
+            if (_btnQuick == null || _root.RowStyles.Count < 2) return;
+            float scale = Math.Max(1f, _btnQuick.Top / (float)CardButtonTop);
+            float height = (float)Math.Round((CardHeight * 2 + 12) * scale);
+            RowStyle row = _root.RowStyles[1];
+            if (row.SizeType == SizeType.Absolute && Math.Abs(row.Height - height) >= 1f) row.Height = height;
         }
 
         private const int CardHeight = 192;

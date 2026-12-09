@@ -79,6 +79,23 @@ settings checkbox is shown checked and cannot be turned off.
 
 ## Daily use
 
+### Main window
+
+A **side menu** on the left holds every section: **Dashboard**, **Firewall**,
+**Quarantine**, **IOC**, **Audit**, **History** and, at the bottom, **Settings**
+and **About**. **Dashboard** and **Settings** are pages of the window itself; the
+other entries open their own window as before. While a task is running, the menu
+shows its progress.
+
+- **Dashboard**: cards for scanning, resident protection, signatures, IOC,
+  firewall and auditing, plus the activity log.
+- **Settings**: all the configuration in cards (General, Folders, Advanced
+  protection, Maintenance and Updates) that you scroll with the mouse wheel. As
+  soon as something changes, a bar with **Save changes** and **Discard** appears
+  at the bottom; nothing is applied until you save. If you leave Settings, hide
+  the window or exit ClamGuard with unsaved changes, you are asked whether to
+  save them.
+
 ### Scans
 
 - **Quick scan**: scans the usual folders (Desktop, Downloads, Documents, temp
@@ -256,8 +273,8 @@ repeating the steps that already succeeded. If a scan is running, the step is
 postponed. Everything is written to the log.
 
 A new **unsigned** ClamGuard release is not installed automatically: it is
-offered to the user **once**. The **Updates** link in the header still lets you
-check manually.
+offered to the user **once**. The **Check for updates** button in **Settings →
+Updates** still lets you check manually.
 
 ### Release signing
 
@@ -349,21 +366,21 @@ In **Settings → Advanced protection**:
 - **Additional signatures**: `https` URLs of third-party signature databases that
   freshclam downloads along with the official ones, and import of signature
   files or **YARA** rules (`.ndb`, `.hdb`, `.ldb`, `.yar`, `.yara`, `.ign2`…).
-- **Windows integration**: adds "Scan with ClamGuard" to the Explorer context
-  menu (files, folders and drives) and lets you choose the language.
 - **Resident and quarantine**: watch the folders of every user on the computer
   (on by default), low-privilege engine (recommended), start with Windows
   (always on), scan threads, quarantine days and maximum size, and the list of
-  **Files marked as safe…**.
+  **Files marked as safe** (**View** button).
 
 **Settings → General** also covers the ClamAV folder, real-time scanning, USB
 drive scanning, the maximum file size to scan, how often signatures are checked,
-the local `clamd` port and the action to take on a threat.
+the local `clamd` port, the action to take on a threat, the language and the
+"Scan with ClamGuard" entry in the Explorer context menu (files, folders and
+drives).
 
 ## Language
 
 ClamGuard is available in Spanish and English. The language is chosen in
-**Settings → Advanced protection → Idioma / Language** and applies after
+**Settings → General → Idioma / Language** and applies after
 restarting the application.
 
 Translations live in `lang\en.json` (embedded into the executable at build time)
@@ -539,6 +556,22 @@ The version is defined in a single place, `AppPaths.ProductVersion`
 (`src\AppPaths.cs`); `AssemblyVersion` and `AssemblyFileVersion` are derived from
 it. It is used so that a newer installed copy is never replaced by an older one.
 
+### Interface screenshots
+
+```powershell
+.\tools\ui-shots.ps1                 # PNG files in dist\shots\
+.\tools\ui-shots.ps1 -Out C:\shots
+```
+
+It builds `dist\ClamGuard.Shots.Test.exe` (all of `src\*.cs` plus
+`tools\UiShots.cs`) and runs it with a temporary data folder and
+`CLAMGUARD_NO_ELEVATE=1`. It does not ask for administrator rights and does not
+install, deploy or start anything: the window is created without its startup
+work. It saves the Dashboard and Settings (top, Folders, Advanced protection,
+Maintenance and with unsaved changes) in Spanish and English, at scale 1.0 and
+1.5 (`Form.Scale`, approximate) and at the screen's real DPI (`-dpi<dpi>`, the
+reference for checking scaling). `dist\` is not committed.
+
 ### Automated tests
 
 ```powershell
@@ -546,7 +579,7 @@ it. It is used so that a newer installed copy is never replaced by an older one.
 .\tools\test.ps1     # returns exit code 0 if everything passes
 ```
 
-About 365 checks load `dist\ClamGuard.Test.exe` in a separate process, with a
+About 420 checks load `dist\ClamGuard.Test.exe` in a separate process, with a
 temporary data folder, without administrator rights, without ClamAV installed
 and without network access: trusted folders, junction attacks against
 quarantine and deletion, detection of a program impersonating `clamd`, URL

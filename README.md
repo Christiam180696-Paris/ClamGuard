@@ -82,11 +82,28 @@ correspondiente de la configuración aparece marcada y no se puede desactivar.
 
 ## Uso diario
 
+### Ventana principal
+
+A la izquierda, un **menú lateral** reúne todas las secciones: **Panel**,
+**Cortafuegos**, **Cuarentena**, **IOC**, **Auditoría**, **Historial** y, abajo,
+**Ajustes** y **Acerca de**. **Panel** y **Ajustes** son páginas de la propia
+ventana; las demás entradas abren su ventana como antes. Mientras hay una tarea
+en curso, el menú muestra su progreso.
+
+- **Panel**: tarjetas de análisis, protección residente, firmas, IOC,
+  cortafuegos y auditoría, y el registro de actividad.
+- **Ajustes**: toda la configuración en tarjetas (General, Carpetas, Protección
+  avanzada, Mantenimiento y Actualizaciones) que se recorren con la rueda del
+  ratón. Al cambiar algo aparece abajo una barra con **Guardar cambios** y
+  **Descartar**; nada se aplica hasta guardar. Si sales de Ajustes, ocultas la
+  ventana o cierras ClamGuard con cambios sin guardar, se pregunta si quieres
+  guardarlos.
+
 ### Análisis
 
 - **Análisis rápido**: analiza las carpetas habituales (Escritorio, Descargas,
   Documentos, temporal y carpeta de inicio). La lista se cambia en
-  **Configuración → Carpetas**. También puedes **Elegir otra carpeta…**.
+  **Ajustes → Carpetas**. También puedes **Elegir otra carpeta…**.
 - **Analizar memoria**: analiza los procesos en ejecución y sus módulos
   (`clamscan --memory`). No termina procesos; muestra lo encontrado.
 - **Analizar con ClamGuard** en el menú contextual del Explorador, para
@@ -113,7 +130,7 @@ ventana, iniciar un análisis rápido, activar o detener el residente y salir.
 ### Amenazas y cuarentena
 
 Si se detecta una amenaza, ClamGuard muestra un diálogo para **Poner en
-cuarentena** o **Eliminar** el archivo. En **Configuración → General** se elige
+cuarentena** o **Eliminar** el archivo. En **Ajustes → General** se elige
 qué hace el residente por sí solo (**Poner en cuarentena (recomendado)** o
 **Eliminar permanentemente**). Las detecciones heurísticas y PUA nunca se borran
 automáticamente: solo se ponen en cuarentena.
@@ -130,7 +147,7 @@ automáticamente: solo se ponen en cuarentena.
 ## Protección residente
 
 El servicio `ClamGuardResident` arranca con Windows y vigila las carpetas
-configuradas en **Configuración → Carpetas**. De forma predeterminada vigila
+configuradas en **Ajustes → Carpetas**. De forma predeterminada vigila
 también el Escritorio, Descargas, Documentos y temporal de todos los usuarios
 del equipo. Con la opción **Analizar unidades extraíbles (USB) al conectarlas**
 analiza por completo cada unidad nueva.
@@ -201,7 +218,7 @@ Lo que **no** hace: no impide que se cifren los primeros archivos antes de que s
 toque una trampa ni restaura lo cifrado. Para recuperar, usa el historial de
 versiones de OneDrive o copias de seguridad fuera del equipo.
 
-Se desactiva en **Configuración → Protección avanzada** (casilla «Protección
+Se desactiva en **Ajustes → Protección avanzada** (casilla «Protección
 anti-ransomware»). Al desactivarla se borran las trampas y el vigilante se
 detiene. El desinstalador también las elimina.
 
@@ -264,8 +281,8 @@ bien. Si hay un análisis en curso, el paso se aplaza. Todo queda anotado en el
 registro.
 
 Una versión nueva de ClamGuard **sin firma** no se instala sola: se ofrece al
-usuario **una sola vez**. El enlace **Actualizaciones** de la cabecera sigue
-permitiendo comprobarlo a mano.
+usuario **una sola vez**. El botón **Buscar actualizaciones** de **Ajustes →
+Actualizaciones** sigue permitiendo comprobarlo a mano.
 
 ### Firma de las versiones
 
@@ -343,7 +360,7 @@ Los nombres de regla se limpian de caracteres especiales antes de pasarlos a
 
 ## Configuración avanzada
 
-En **Configuración → Protección avanzada**:
+En **Ajustes → Protección avanzada**:
 
 - **Detección de PUA**: detecta aplicaciones potencialmente no deseadas
   (adware, mineros…). Puede dar más falsos positivos.
@@ -355,22 +372,22 @@ En **Configuración → Protección avanzada**:
 - **Firmas adicionales**: URL `https` de bases de firmas de terceros que
   freshclam descarga junto a las oficiales, e importación de archivos de firmas o
   reglas **YARA** (`.ndb`, `.hdb`, `.ldb`, `.yar`, `.yara`, `.ign2`…).
-- **Integración con Windows**: añade «Analizar con ClamGuard» al menú contextual
-  del Explorador (archivos, carpetas y unidades) y permite elegir el idioma.
 - **Residente y cuarentena**: vigilar las carpetas de todos los usuarios del
   equipo (activado por defecto), motor con pocos privilegios (recomendado),
   arranque con Windows (siempre activado), hilos de análisis, días y espacio
-  máximo de la cuarentena y la lista de **Archivos marcados como seguros…**.
+  máximo de la cuarentena y la lista de **Archivos marcados como seguros**
+  (botón **Ver**).
 
-En **Configuración → General** se ajustan además la carpeta de ClamAV, el
+En **Ajustes → General** se ajustan además la carpeta de ClamAV, el
 análisis en tiempo real, el análisis de unidades USB, el tamaño máximo de archivo
 que se analiza, cada cuánto se comprueban las firmas, el puerto local de `clamd`
-y la acción ante una amenaza.
+la acción ante una amenaza, el idioma y la entrada «Analizar con ClamGuard» del
+menú contextual del Explorador (archivos, carpetas y unidades).
 
 ## Idioma
 
-ClamGuard está en español y en inglés. El idioma se elige en **Configuración →
-Protección avanzada → Idioma / Language** y se aplica al reiniciar la aplicación.
+ClamGuard está en español y en inglés. El idioma se elige en **Ajustes →
+General → Idioma / Language** y se aplica al reiniciar la aplicación.
 
 Las traducciones están en `lang\en.json` (se incrustan en el ejecutable al
 compilar) como pares `"texto original en español": "traducción"`. La interfaz se
@@ -385,7 +402,7 @@ mismo formato.
 
 ClamGuard incluye una desinstalación completa. Formas de iniciarla:
 
-1. Desde la aplicación: **Configuración → Mantenimiento → Desinstalar ClamGuard
+1. Desde la aplicación: **Ajustes → Mantenimiento → Desinstalar ClamGuard
    por completo…**.
 2. Desde la línea de comandos o el acceso directo: `ClamGuard.exe --uninstall`.
 3. Desde Windows: **Configuración → Aplicaciones → Aplicaciones instaladas →
@@ -548,6 +565,22 @@ La versión se define en un único sitio, `AppPaths.ProductVersion`
 ella. Se usa para no sustituir una copia instalada más reciente por una más
 antigua.
 
+### Capturas de la interfaz
+
+```powershell
+.\tools\ui-shots.ps1                 # PNG en dist\shots\
+.\tools\ui-shots.ps1 -Out C:\capturas
+```
+
+Compila `dist\ClamGuard.Shots.Test.exe` (todo `src\*.cs` más
+`tools\UiShots.cs`) y lo ejecuta con una carpeta de datos temporal y
+`CLAMGUARD_NO_ELEVATE=1`. No pide permisos de administrador ni instala, despliega
+o arranca nada: la ventana se crea sin su trabajo de arranque. Guarda el Panel y
+Ajustes (arriba, Carpetas, Protección avanzada, Mantenimiento y con cambios sin
+guardar) en español e inglés, a escala 1.0 y 1.5 (`Form.Scale`, aproximada) y
+con el DPI real de la pantalla (`-dpi<ppp>`, la referencia para revisar el
+escalado). `dist\` no se sube al repositorio.
+
 ### Pruebas automáticas
 
 ```powershell
@@ -555,7 +588,7 @@ antigua.
 .\tools\test.ps1     # devuelve código 0 si todo pasa
 ```
 
-Unas 365 comprobaciones cargan `dist\ClamGuard.Test.exe` en un proceso aparte,
+Unas 420 comprobaciones cargan `dist\ClamGuard.Test.exe` en un proceso aparte,
 con una carpeta de datos temporal, sin permisos de administrador, sin ClamAV
 instalado y sin red: carpetas de confianza, ataques con uniones (*junctions*)
 contra la cuarentena y el borrado, detección de un programa que suplanta a

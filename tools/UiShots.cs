@@ -1,0 +1,190 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Reflection;
+using System.Windows.Forms;
+
+namespace ClamGuard
+{
+    /// <summary>
+    /// Arnes de capturas de la interfaz (tools\ui-shots.ps1). Crea la ventana
+    /// principal sin su trabajo de arranque (no despliega, no instala, no activa
+    /// servicios ni actualiza), la muestra sin barra de tareas ni bandeja y guarda
+    /// PNG del Panel y de Ajustes en espanol e ingles, a escala 1.0 y 1.5.
+    /// Solo debe ejecutarse con CLAMGUARD_DATA apuntando a una carpeta temporal.
+    /// </summary>
+    public static class UiShots
+    {
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            string outDir = Path.Combine("dist", "shots");
+            bool dpiAware = false;
+            foreach (string arg in args)
+            {
+                if (string.Equals(arg, "--dpi-aware", StringComparison.OrdinalIgnoreCase)) dpiAware = true;
+                else outDir = arg;
+            }
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CLAMGUARD_DATA")))
+            {
+                Console.Error.WriteLine("CLAMGUARD_DATA no esta definido: no se hacen capturas sobre datos reales.");
+                return 2;
+            }
+            Directory.CreateDirectory(outDir);
+            // Con --dpi-aware se usa el DPI real de la pantalla, como la aplicacion
+            // (app.manifest la declara dpiAware): asi se ve el escalado de verdad.
+            if (dpiAware) SetProcessDPIAware();
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            int count = 0;
+            try
+            {
+                foreach (string lang in new string[] { "es-ES", "en" })
+                {
+                    if (dpiAware)
+                    {
+                        count += Shoot(outDir, lang, 1.0f, true);
+                        continue;
+                    }
+                    foreach (float scale in new float[] { 1.0f, 1.5f })
+                    {
+                        count += Shoot(outDir, lang, scale, false);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(ex.ToString());
+                return 1;
+            }
+            Console.WriteLine("Capturas: " + count);
+            return 0;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        private static int Shoot(string outDir, string lang, float scale, bool systemDpi)
+        {
+            // MainForm carga el idioma de la configuracion.
+            AppSettings settings = AppSettings.Load();
+            settings.Language = lang;
+            settings.Save();
+            L10n.Load(lang);
+
+            int saved = 0;
+            MainForm form = new MainForm(false, null, true);
+            try
+            {
+                string suffix = (lang == "en" ? "en" : "es") + "-" +
+                    (systemDpi ? "dpi" + (int)Math.Round(96 * Theme.DpiScale) : (scale == 1.0f ? "100" : "150"));
+                MakeInert(form);
+                form.Opacity = 1;
+                form.ShowInTaskbar = false;
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(20, 20);
+                // Sin limite de Windows al tamano de pantalla: a escala 1.5 la ventana
+                // completa (1980x1200) no cabe en muchas pantallas.
+                form.MaximumSize = new Size(6000, 4000);
+                L10n.Apply(form);
+                form.Show();
+                Pump(1000);
+                if (scale != 1.0f)
+                {
+                    form.Scale(new SizeF(scale, scale));
+                    Pump(600);
+                }
+
+                Save(form, outDir, "panel-" + suffix); saved++;
+
+                form.NavigateTo("settings", false);
+                Pump(600);
+                SettingsPage page = form.Pages.Current as SettingsPage;
+                if (page == null) throw new InvalidOperationException("No se abrio la pagina Ajustes.");
+                Save(form, outDir, "ajustes-arriba-" + suffix); saved++;
+
+                KeyValuePair<SettingsSection, string>[] sections = new KeyValuePair<SettingsSection, string>[]
+                {
+                    new KeyValuePair<SettingsSection, string>(SettingsSection.Folders, "carpetas"),
+                    new KeyValuePair<SettingsSection, string>(SettingsSection.Advanced, "avanzada"),
+                    new KeyValuePair<SettingsSection, string>(SettingsSection.Maintenance, "mantenimiento")
+                };
+                foreach (KeyValuePair<SettingsSection, string> section in sections)
+                {
+                    page.ShowSection(section.Key);
+                    Pump(400);
+                    Save(form, outDir, "ajustes-" + section.Value + "-" + suffix); saved++;
+                }
+
+                page.ShowSection(SettingsSection.General);
+                Pump(200);
+                // Con un cambio sin guardar aparece la barra Guardar cambios / Descartar.
+                FieldInfo portField = typeof(SettingsPage).GetField("_numPort", BindingFlags.Instance | BindingFlags.NonPublic);
+                NumericUpDown port = portField == null ? null : portField.GetValue(page) as NumericUpDown;
+                if (port == null) throw new InvalidOperationException("No se encontro el puerto de clamd en Ajustes.");
+                port.Value = port.Value < port.Maximum ? port.Value + 1 : port.Value - 1;
+                Pump(400);
+                if (!page.IsDirty) throw new InvalidOperationException("Ajustes no quedo con cambios pendientes.");
+                Save(form, outDir, "ajustes-cambios-" + suffix); saved++;
+                page.Discard();
+            }
+            finally
+            {
+                form.Dispose();
+                Pump(200);
+            }
+            return saved;
+        }
+
+        /// <summary>
+        /// Quita el trabajo de arranque (evento Shown: despliegue, servicio
+        /// residente, actualizacion diaria, canal con el Explorador), el icono de
+        /// la bandeja y su temporizador.
+        /// </summary>
+        private static void MakeInert(MainForm form)
+        {
+            PropertyInfo eventsProperty = typeof(System.ComponentModel.Component).GetProperty("Events",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            FieldInfo shownKey = typeof(Form).GetField("EVENT_SHOWN", BindingFlags.Static | BindingFlags.NonPublic);
+            if (eventsProperty == null || shownKey == null)
+                throw new InvalidOperationException("No se pudo desactivar el arranque de MainForm (Shown).");
+            System.ComponentModel.EventHandlerList events =
+                (System.ComponentModel.EventHandlerList)eventsProperty.GetValue(form, null);
+            object key = shownKey.GetValue(null);
+            events[key] = null;
+            if (events[key] != null) throw new InvalidOperationException("Shown sigue teniendo manejadores.");
+
+            FieldInfo timerField = typeof(MainForm).GetField("_trayTimer", BindingFlags.Instance | BindingFlags.NonPublic);
+            Timer timer = timerField == null ? null : timerField.GetValue(form) as Timer;
+            if (timer != null) timer.Stop();
+            FieldInfo trayField = typeof(MainForm).GetField("_tray", BindingFlags.Instance | BindingFlags.NonPublic);
+            NotifyIcon tray = trayField == null ? null : trayField.GetValue(form) as NotifyIcon;
+            if (tray != null) tray.Visible = false;
+        }
+
+        private static void Pump(int milliseconds)
+        {
+            Stopwatch watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < milliseconds)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(15);
+            }
+        }
+
+        private static void Save(Form form, string outDir, string name)
+        {
+            using (Bitmap bitmap = new Bitmap(form.Width, form.Height))
+            {
+                form.DrawToBitmap(bitmap, new Rectangle(0, 0, form.Width, form.Height));
+                string path = Path.Combine(outDir, name + ".png");
+                bitmap.Save(path, ImageFormat.Png);
+                Console.WriteLine(Path.GetFullPath(path));
+            }
+        }
+    }
+}

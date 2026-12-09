@@ -168,7 +168,7 @@ namespace ClamGuard
 
         private int Px(int value)
         {
-            return (int)Math.Round(value * DeviceDpi / 96.0);
+            return (int)Math.Round(value * Theme.DpiScale);
         }
 
         private int TextWidth(int totalWidth)
@@ -300,7 +300,7 @@ namespace ClamGuard
 
         private int Px(int value)
         {
-            return (int)Math.Round(value * DeviceDpi / 96.0);
+            return (int)Math.Round(value * Theme.DpiScale);
         }
 
         private static int Measure(Label label, int width)

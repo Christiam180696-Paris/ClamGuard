@@ -227,7 +227,7 @@ namespace ClamGuard
 
         private int Px(int value)
         {
-            return (int)Math.Round(value * DeviceDpi / 96.0);
+            return (int)Math.Round(value * Theme.DpiScale);
         }
 
         private void AddCard(SettingsSection section, SectionCard card)
@@ -881,8 +881,10 @@ namespace ClamGuard
             else
             {
                 EngineInfo info = ClamAv.QueryEngine(_settings);
-                _lblEngineInfo.Text = "Detectado: " + dir +
-                    (string.IsNullOrEmpty(info.Version) ? string.Empty : "  ·  versión " + info.Version);
+                // «Detectado: » es una sola palabra: la traduccion automatica de
+                // fragmentos no la cambia dentro de otro texto, se traduce aqui.
+                _lblEngineInfo.Text = L10n.T("Detectado: ") + dir +
+                    (string.IsNullOrEmpty(info.Version) ? string.Empty : L10n.T("  ·  versión ") + info.Version);
                 _lblEngineInfo.ForeColor = Theme.Success;
             }
         }
@@ -1130,7 +1132,7 @@ namespace ClamGuard
 
             private int Px(int value)
             {
-                return (int)Math.Round(value * DeviceDpi / 96.0);
+                return (int)Math.Round(value * Theme.DpiScale);
             }
 
             private static int Measure(Label label, int width)
@@ -1201,7 +1203,7 @@ namespace ClamGuard
             protected override void OnLayout(LayoutEventArgs levent)
             {
                 base.OnLayout(levent);
-                int gap = (int)Math.Round(8 * DeviceDpi / 96.0);
+                int gap = (int)Math.Round(8 * Theme.DpiScale);
                 int buttonWidth = 0;
                 for (int i = 0; i < _buttons.Length; i++) buttonWidth = Math.Max(buttonWidth, _buttons[i].Width);
                 int x = Math.Max(0, Width - buttonWidth);
@@ -1246,7 +1248,7 @@ namespace ClamGuard
             protected override void OnLayout(LayoutEventArgs levent)
             {
                 base.OnLayout(levent);
-                int gap = (int)Math.Round(8 * DeviceDpi / 96.0);
+                int gap = (int)Math.Round(8 * Theme.DpiScale);
                 int width = Math.Max(1, Width);
                 int x = 0;
                 int y = 0;
@@ -1267,7 +1269,7 @@ namespace ClamGuard
                 int height = y + line;
                 if (_footer != null)
                 {
-                    int footerTop = height + (int)Math.Round(10 * DeviceDpi / 96.0);
+                    int footerTop = height + (int)Math.Round(10 * Theme.DpiScale);
                     int footerHeight = string.IsNullOrEmpty(_footer.Text) ? 0 :
                         TextRenderer.MeasureText(_footer.Text, _footer.Font, new Size(width, int.MaxValue),
                             TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
@@ -1304,7 +1306,7 @@ namespace ClamGuard
             protected override void OnLayout(LayoutEventArgs levent)
             {
                 base.OnLayout(levent);
-                int gap = (int)Math.Round(8 * DeviceDpi / 96.0);
+                int gap = (int)Math.Round(8 * Theme.DpiScale);
                 int line = Math.Max(_browse.Height, _path.Height);
                 _detect.Location = new Point(Math.Max(0, Width - _detect.Width), 0);
                 _browse.Location = new Point(Math.Max(0, _detect.Left - gap - _browse.Width), 0);
@@ -1346,7 +1348,7 @@ namespace ClamGuard
             protected override void OnLayout(LayoutEventArgs levent)
             {
                 base.OnLayout(levent);
-                int gap = (int)Math.Round(8 * DeviceDpi / 96.0);
+                int gap = (int)Math.Round(8 * Theme.DpiScale);
                 int x = 0;
                 int height = 0;
                 for (int i = 0; i < _parts.Length; i++) height = Math.Max(height, _parts[i].Height);
