@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace ClamGuard
@@ -78,6 +79,13 @@ namespace ClamGuard
         private NumericUpDown _numQuarantineDays;
         private NumericUpDown _numQuarantineMB;
 
+        // Mantenimiento y actualizaciones
+        private Label _lblServiceState;
+        private RoundedButton _fullUninstall;
+        private RoundedButton _checkUpdates;
+        // Botones que lanzan acciones: se deshabilitan mientras la aplicacion esta ocupada.
+        private readonly List<RoundedButton> _actionButtons = new List<RoundedButton>();
+
         /// <summary>
         /// Preguntas y avisos de la pagina (por defecto, Msg.Show). Tambien para
         /// pruebas: se sustituye para no abrir ventanas modales.
@@ -148,8 +156,8 @@ namespace ClamGuard
             AddCard(SettingsSection.General, BuildGeneralCard());
             AddCard(SettingsSection.Folders, BuildFoldersCard());
             AddCard(SettingsSection.Advanced, BuildAdvancedCard());
-            AddCard(SettingsSection.Maintenance, new SectionCard("Mantenimiento", string.Empty));
-            AddCard(SettingsSection.Updates, new SectionCard("Actualizaciones", string.Empty));
+            AddCard(SettingsSection.Maintenance, BuildMaintenanceCard());
+            AddCard(SettingsSection.Updates, BuildUpdatesCard());
 
             LoadValues(_settings);
             UpdateEngineInfo();
@@ -167,6 +175,12 @@ namespace ClamGuard
         // Tambien para pruebas
         public TextBox ClamAvPathBox { get { return _txtClamDir; } }
 
+        // Tambien para pruebas
+        public RoundedButton FullUninstallButton { get { return _fullUninstall; } }
+
+        // Tambien para pruebas
+        public RoundedButton CheckUpdatesButton { get { return _checkUpdates; } }
+
         public override bool HostScrolls { get { return false; } }
 
         public override bool IsDirty
@@ -177,6 +191,7 @@ namespace ClamGuard
         public override void SetAppBusy(bool busy)
         {
             base.SetAppBusy(busy);
+            for (int i = 0; i < _actionButtons.Count; i++) _actionButtons[i].Enabled = !busy;
             UpdateSaveBar();
         }
 
@@ -298,7 +313,7 @@ namespace ClamGuard
                     dialog.Description = "Carpeta de instalación de ClamAV";
                     dialog.ShowNewFolderButton = false;
                     if (Directory.Exists(_txtClamDir.Text)) dialog.SelectedPath = _txtClamDir.Text;
-                    if (dialog.ShowDialog(this) == DialogResult.OK) _txtClamDir.Text = dialog.SelectedPath;
+                    if (dialog.ShowDialog(FindForm()) == DialogResult.OK) _txtClamDir.Text = dialog.SelectedPath;
                 }
             };
 
@@ -390,7 +405,7 @@ namespace ClamGuard
                 {
                     dialog.Description = "Selecciona una carpeta";
                     dialog.ShowNewFolderButton = false;
-                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                    if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
                     string full;
                     try { full = Path.GetFullPath(dialog.SelectedPath).TrimEnd('\\'); }
                     catch { return; }
@@ -470,7 +485,7 @@ namespace ClamGuard
                 using (OpenFileDialog dialog = new OpenFileDialog())
                 {
                     dialog.Filter = "Firmas ClamAV y reglas YARA|*.ndb;*.hdb;*.hsb;*.ldb;*.cdb;*.yar;*.yara;*.ign2;*.fp;*.sfp;*.mdb;*.msb|Todos (*.*)|*.*";
-                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                    if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
                     string error;
                     if (!CustomSignatures.Import(dialog.FileName, out error))
                         AskUser(error, "Importar firmas", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -531,6 +546,181 @@ namespace ClamGuard
             };
             AddRow(card, new SettingRow("Archivos marcados como seguros", string.Empty, allowed));
             return card;
+        }
+
+        private RoundedButton NewActionButton(string text, ButtonStyle style, int width, EventHandler click)
+        {
+            RoundedButton button = NewButton(text, style, width);
+            button.Height = 34;
+            button.Click += click;
+            button.Enabled = !AppBusy;
+            _actionButtons.Add(button);
+            return button;
+        }
+
+        private SectionCard BuildMaintenanceCard()
+        {
+            SectionCard card = new SectionCard("Mantenimiento", string.Empty);
+
+            RoundedButton start = NewActionButton("Iniciar", ButtonStyle.Secondary, 100, delegate { ServiceAction(true); });
+            RoundedButton stop = NewActionButton("Detener", ButtonStyle.Secondary, 100, delegate { ServiceAction(false); });
+            RoundedButton refresh = NewActionButton("Actualizar estado", ButtonStyle.Ghost, 132, delegate { UpdateServiceState(); });
+            // El estado del servicio ocupa el lugar de la descripcion de la fila.
+            BlockRow service = new BlockRow("Servicio residente", " ", new ActionsEditor(null, start, stop, refresh));
+            _lblServiceState = service.DescriptionLabel;
+            _lblServiceState.Font = Theme.Ui(9f, FontStyle.Regular);
+            AddRow(card, service);
+            UpdateServiceState();
+
+            RoundedButton logs = NewActionButton("Abrir registros", ButtonStyle.Secondary, 140,
+                delegate { ShowDataFolder(AppPaths.LogsDir); });
+            RoundedButton data = NewActionButton("Abrir carpeta de datos", ButtonStyle.Secondary, 170,
+                delegate { ShowDataFolder(AppPaths.DataDir); });
+            RoundedButton quarantine = NewActionButton("Abrir cuarentena", ButtonStyle.Secondary, 150, delegate
+            {
+                using (QuarantineDialog dialog = new QuarantineDialog()) dialog.ShowDialog(FindForm());
+            });
+            AddRow(card, new BlockRow("Datos y registros", string.Empty, new ActionsEditor(null, logs, data, quarantine)));
+
+            RoundedButton uninstall = NewActionButton("Desinstalar servicio residente", ButtonStyle.Secondary, 220, Uninstall_Click);
+            uninstall.Height = 36;
+            _fullUninstall = NewActionButton("Desinstalar ClamGuard por completo…", ButtonStyle.Danger, 300, FullUninstall_Click);
+            _fullUninstall.Height = 36;
+
+            Label fullUninstallInfo = new Label();
+            fullUninstallInfo.Text = "La desinstalación completa elimina el programa, el motor ClamAV, los datos y la cuarentena.";
+            fullUninstallInfo.Font = Theme.Ui(8.25f, FontStyle.Regular);
+            fullUninstallInfo.ForeColor = Theme.TextMuted;
+            fullUninstallInfo.BackColor = Theme.Surface;
+            fullUninstallInfo.AutoSize = false;
+
+            AddRow(card, new BlockRow("Desinstalación",
+                "«Desinstalar servicio residente» solo detiene la protección y quita el arranque automático.\n" +
+                "Para borrar también el motor ClamAV, las firmas, los registros, la configuración y la cuarentena, " +
+                "usa «Desinstalar ClamGuard por completo…».",
+                new ActionsEditor(fullUninstallInfo, uninstall, _fullUninstall)));
+            return card;
+        }
+
+        private SectionCard BuildUpdatesCard()
+        {
+            SectionCard card = new SectionCard("Actualizaciones",
+                "Comprueba si hay una versión nueva de ClamGuard en GitHub.");
+            _checkUpdates = NewActionButton("Buscar actualizaciones", ButtonStyle.Secondary, 180, delegate
+            {
+                if (_actions.CheckUpdates != null) _actions.CheckUpdates();
+            });
+            AddRow(card, new SettingRow("Versión actual", "ClamGuard " + AppPaths.ProductVersion, _checkUpdates));
+            return card;
+        }
+
+        // ------------------------------------------------------------------
+        // Mantenimiento (movido sin cambios del antiguo dialogo)
+        // ------------------------------------------------------------------
+
+        private void FullUninstall_Click(object sender, EventArgs e)
+        {
+            // Sustituye a RequestUninstall del dialogo: la ventana principal abre la desinstalacion.
+            if (_actions.RequestUninstall != null) _actions.RequestUninstall();
+        }
+
+        private void UpdateServiceState()
+        {
+            if (_lblServiceState == null) return;
+            ResidentState state = ResidentService.GetState();
+            _lblServiceState.Text = "Estado actual: " + ResidentService.DescribeState(state) +
+                (state == ResidentState.NotInstalled ? "  ·  se instala desde la ventana principal." : string.Empty);
+            _lblServiceState.ForeColor = state == ResidentState.Running ? Theme.Success : Theme.TextSecondary;
+            if (_lblServiceState.Parent != null) _lblServiceState.Parent.PerformLayout();
+        }
+
+        // Arrancar el servicio puede tardar hasta 2 minutos: se hace fuera del hilo
+        // de la interfaz para que la ventana no deje de responder.
+        private async void ServiceAction(bool start)
+        {
+            UseWaitCursor = true;
+            Enabled = false;
+            string error = string.Empty;
+            bool ok = false;
+            try
+            {
+                ok = await Task.Run(delegate
+                {
+                    string e;
+                    bool r = start ? ResidentService.Start(out e) : ResidentService.Stop(out e);
+                    error = e;
+                    return r;
+                });
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+            if (IsDisposed) return;
+            Enabled = true;
+            UseWaitCursor = false;
+            if (!ok && !string.IsNullOrEmpty(error))
+                AskUser(error, "Servicio residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            UpdateServiceState();
+        }
+
+        private async void Uninstall_Click(object sender, EventArgs e)
+        {
+            if (ResidentService.GetState() == ResidentState.NotInstalled)
+            {
+                AskUser("El servicio residente no está instalado.", "Desinstalar",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            // Si/No con «No» por defecto (lo pone DefaultAsk), como en el dialogo.
+            DialogResult confirm = AskUser(
+                "Se detendrá y eliminará el servicio residente de ClamGuard.\n\n" +
+                "Se volverá a activar automáticamente la próxima vez que se abra ClamGuard o al iniciar sesión.\n\n¿Continuar?",
+                "Desinstalar protección residente", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (confirm != DialogResult.Yes) return;
+
+            UseWaitCursor = true;
+            Enabled = false;
+            string error = string.Empty;
+            bool ok = false;
+            try
+            {
+                ok = await Task.Run(delegate
+                {
+                    string err;
+                    bool r = ResidentService.Uninstall(out err);
+                    error = err;
+                    return r;
+                });
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+            if (IsDisposed) return;
+            Enabled = true;
+            UseWaitCursor = false;
+            if (!ok)
+                AskUser(error, "Desinstalar", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            UpdateServiceState();
+        }
+
+        /// <summary>
+        /// La carpeta de datos solo es accesible para administradores, así que el
+        /// Explorador (que se ejecuta sin elevar) no puede abrirla: se muestra en
+        /// un visor dentro de ClamGuard, que sí tiene permisos.
+        /// </summary>
+        private void ShowDataFolder(string path)
+        {
+            try
+            {
+                Directory.CreateDirectory(path);
+                using (DataFolderDialog dialog = new DataFolderDialog(path)) dialog.ShowDialog(FindForm());
+            }
+            catch (Exception ex)
+            {
+                AskUser(ex.Message, "Abrir carpeta", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
 
         // ------------------------------------------------------------------
@@ -698,7 +888,8 @@ namespace ClamGuard
         private DialogResult DefaultAsk(string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon)
         {
             IWin32Window owner = FindForm();
-            // La unica pregunta Si/No (carpeta de ClamAV no valida) propone «No» por defecto.
+            // Las preguntas Si/No (carpeta de ClamAV no valida, desinstalar el servicio)
+            // proponen «No» por defecto, como en el antiguo dialogo.
             if (buttons == MessageBoxButtons.YesNo)
                 return Msg.Show(owner, text, caption, buttons, icon, MessageBoxDefaultButton.Button2);
             return Msg.Show(owner, text, caption, buttons, icon);
@@ -717,7 +908,8 @@ namespace ClamGuard
         /// </summary>
         public override bool TrySave()
         {
-            string dir = AppPaths.NormalizeDirectory(_txtClamDir.Text);
+            string previousClamDir = _settings.ClamAvDirectory ?? string.Empty;
+            string dir =AppPaths.NormalizeDirectory(_txtClamDir.Text);
             if (!string.IsNullOrEmpty(_txtClamDir.Text) && !AppPaths.IsValidClamAvDir(dir, false))
             {
                 DialogResult answer = AskUser(
@@ -808,7 +1000,9 @@ namespace ClamGuard
 
             // Como al reabrir el dialogo: se muestran los valores ya normalizados.
             LoadValues(_settings);
-            UpdateEngineInfo();
+            // UpdateEngineInfo ejecuta clamscan --version: solo si cambio la carpeta.
+            if (!string.Equals(previousClamDir, _settings.ClamAvDirectory ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+                UpdateEngineInfo();
             _snapshot = CaptureState();
             UpdateSaveBar();
             if (_actions.Saved != null) _actions.Saved();
@@ -912,6 +1106,8 @@ namespace ClamGuard
                 set { _showSeparator = value; Invalidate(); }
             }
 
+            public Label DescriptionLabel { get { return _description; } }
+
             private int Px(int value)
             {
                 return (int)Math.Round(value * DeviceDpi / 96.0);
@@ -996,6 +1192,70 @@ namespace ClamGuard
                     y += _buttons[i].Height + gap;
                 }
                 _list.SetBounds(0, 0, Math.Max(40, x - gap * 2), Height);
+            }
+        }
+
+        /// <summary>
+        /// Botones en fila (pasan a la linea siguiente si no caben) y, opcionalmente,
+        /// una nota debajo a todo el ancho.
+        /// </summary>
+        private sealed class ActionsEditor : Panel
+        {
+            private readonly Label _footer;
+            private readonly RoundedButton[] _buttons;
+
+            public ActionsEditor(Label footer, params RoundedButton[] buttons)
+            {
+                BackColor = Theme.Surface;
+                _footer = footer;
+                _buttons = buttons;
+                int height = 0;
+                for (int i = 0; i < _buttons.Length; i++)
+                {
+                    Controls.Add(_buttons[i]);
+                    height = Math.Max(height, _buttons[i].Height);
+                }
+                if (_footer != null)
+                {
+                    Controls.Add(_footer);
+                    height += 10 + 20;
+                }
+                Height = height;
+            }
+
+            protected override void OnLayout(LayoutEventArgs levent)
+            {
+                base.OnLayout(levent);
+                int gap = (int)Math.Round(8 * DeviceDpi / 96.0);
+                int width = Math.Max(1, Width);
+                int x = 0;
+                int y = 0;
+                int line = 0;
+                for (int i = 0; i < _buttons.Length; i++)
+                {
+                    RoundedButton button = _buttons[i];
+                    if (x > 0 && x + button.Width > width)
+                    {
+                        x = 0;
+                        y += line + gap;
+                        line = 0;
+                    }
+                    button.Location = new Point(x, y);
+                    x += button.Width + gap;
+                    line = Math.Max(line, button.Height);
+                }
+                int height = y + line;
+                if (_footer != null)
+                {
+                    int footerTop = height + (int)Math.Round(10 * DeviceDpi / 96.0);
+                    int footerHeight = string.IsNullOrEmpty(_footer.Text) ? 0 :
+                        TextRenderer.MeasureText(_footer.Text, _footer.Font, new Size(width, int.MaxValue),
+                            TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
+                    _footer.SetBounds(0, footerTop, width, footerHeight);
+                    height = footerTop + footerHeight;
+                }
+                // La fila que lo contiene se recoloca al cambiar la altura.
+                if (Height != height) Height = height;
             }
         }
 

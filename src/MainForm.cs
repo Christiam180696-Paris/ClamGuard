@@ -2102,19 +2102,41 @@ namespace ClamGuard
 
         private void ShowSettings() { ShowSettings(0); }
 
+        // Provisional (la Task 6 lo sustituye por la pagina Ajustes en el panel):
+        // una ventana con la pagina Ajustes dentro, con los mismos efectos que el
+        // antiguo dialogo de configuracion.
         private void ShowSettings(int tabIndex)
         {
             if (_busy) return;
             bool requestUninstall = false;
-            using (SettingsDialog dialog = new SettingsDialog(_settings, tabIndex))
+            using (Form host = new Form())
             {
-                if (dialog.ShowDialog(this) == DialogResult.OK)
+                host.Text = "Configuración de ClamGuard";
+                host.AutoScaleMode = AutoScaleMode.Dpi;
+                host.AutoScaleDimensions = new SizeF(96F, 96F);
+                host.ClientSize = new Size(900, 700);
+                host.StartPosition = FormStartPosition.CenterParent;
+                host.ShowInTaskbar = false;
+                host.BackColor = Theme.Background;
+
+                SettingsPageActions actions = new SettingsPageActions();
+                actions.Saved = delegate
                 {
                     _settings = AppSettings.Load();
                     AppendLog(LogLevel.Ok, "Configuración guardada. El residente la aplicará automáticamente.");
                     RefreshStatusAsync();
-                }
-                requestUninstall = dialog.RequestUninstall;
+                };
+                actions.RequestUninstall = delegate { requestUninstall = true; host.Close(); };
+                actions.CheckUpdates = delegate { CheckUpdates(); };
+
+                SettingsPage page = new SettingsPage(_settings, actions);
+                page.Dock = DockStyle.Fill;
+                host.Controls.Add(page);
+                SettingsSection[] sections = { SettingsSection.General, SettingsSection.Folders,
+                    SettingsSection.Maintenance, SettingsSection.Advanced };
+                if (tabIndex > 0 && tabIndex < sections.Length)
+                    host.Shown += delegate { page.ShowSection(sections[tabIndex]); };
+                host.ShowDialog(this);
             }
             if (requestUninstall) ShowUninstall();
         }

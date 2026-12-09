@@ -829,6 +829,31 @@ Check 'Ajustes: ocupado deshabilita Guardar' ($sPage.SaveButton.Enabled -eq $fal
 $sPage.SetAppBusy($false)
 Check 'Ajustes: libre habilita Guardar' ($sPage.SaveButton.Enabled -eq $true)
 
+$script:uninstallAsked = $false
+$script:updatesAsked = $false
+$actPage = $null
+try {
+    $acts = New-Object ClamGuard.SettingsPageActions
+    $acts.RequestUninstall = [Action]{ $script:uninstallAsked = $true }
+    $acts.CheckUpdates = [Action]{ $script:updatesAsked = $true }
+    $actPage = New-Object ClamGuard.SettingsPage -ArgumentList $cgSettings, $acts
+    $actPage.Ask = $askYes
+    $actPage.FullUninstallButton.PerformClick()
+    $actPage.CheckUpdatesButton.PerformClick()
+} catch { Write-Host "    error: $($_.Exception.Message)" }
+Check 'Ajustes: desinstalar completo pide la desinstalacion' ($script:uninstallAsked -eq $true)
+Check 'Ajustes: buscar actualizaciones llama a la ventana principal' ($script:updatesAsked -eq $true)
+$busyOk = $false
+if ($actPage -ne $null) {
+    $actPage.SetAppBusy($true)
+    $busyOk = (-not $actPage.CheckUpdatesButton.Enabled) -and (-not $actPage.FullUninstallButton.Enabled)
+    $actPage.SetAppBusy($false)
+    $busyOk = $busyOk -and $actPage.CheckUpdatesButton.Enabled -and $actPage.FullUninstallButton.Enabled
+    $actPage.Dispose()
+}
+Check 'Ajustes: ocupado deshabilita los botones de accion' $busyOk
+Check 'SettingsDialog ya no existe' ($asm.GetType('ClamGuard.SettingsDialog') -eq $null)
+
 $getState = [System.Windows.Forms.Control].GetMethod('GetState', [Reflection.BindingFlags]'NonPublic,Instance', $null, [Type[]]@([int]), $null)
 function Test-OwnVisible($c) {
     # Visible es false en todo control de una ventana sin mostrar: se mira el estado propio.
