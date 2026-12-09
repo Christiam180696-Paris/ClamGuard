@@ -69,6 +69,8 @@ namespace ClamGuard
         private Font _logFontBold;
 
         private NotifyIcon _tray;
+        // El último aviso de la bandeja fue el de una amenaza (al pulsarlo se abre el Historial).
+        private bool _balloonShowsThreat;
         private ToolStripMenuItem _trayResidentItem;
         private ToolStripMenuItem _trayScanItem;
         private ToolStripMenuItem _trayStateItem;
@@ -348,7 +350,11 @@ namespace ClamGuard
             L10n.Apply(menu);
             _tray.Visible = true;
             _tray.DoubleClick += delegate { ShowFromTray(); };
-            _tray.BalloonTipClicked += delegate { ShowFromTray(); };
+            _tray.BalloonTipClicked += delegate
+            {
+                ShowFromTray();
+                NavigateForBalloon();
+            };
 
             _trayTimer = new System.Windows.Forms.Timer();
             _trayTimer.Interval = 7000;
@@ -462,6 +468,7 @@ namespace ClamGuard
 
         private void ShowTrayBalloon(string title, string text)
         {
+            _balloonShowsThreat = false;
             try
             {
                 if (_tray == null) return;
@@ -473,6 +480,12 @@ namespace ClamGuard
             catch
             {
             }
+        }
+
+        /// <summary>Tras pulsar un aviso de la bandeja: el de una amenaza lleva al Historial.</summary>
+        private void NavigateForBalloon()
+        {
+            if (_balloonShowsThreat && !IsDisposed) ShowHistory();
         }
 
         private void ShowFromTray()
@@ -734,10 +747,10 @@ namespace ClamGuard
             _nav.AddItem("quarantine", Theme.GlyphQuarantine, "Cuarentena", true);
             _nav.AddItem("ioc", Theme.GlyphSearch, "IOC", true);
             _nav.AddItem("audit", Theme.GlyphAudit, "Auditoría", true);
-            _nav.AddItem("history", Theme.GlyphHistory, "Historial", false);
+            _nav.AddItem("history", Theme.GlyphHistory, "Historial", true);
             _nav.AddSeparator();
             _nav.AddItem("settings", Theme.GlyphSettings, "Ajustes", true);
-            _nav.AddItem("about", Theme.GlyphInfo, "Acerca de", false);
+            _nav.AddItem("about", Theme.GlyphInfo, "Acerca de", true);
             _nav.ItemClicked += OnNavItemClicked;
 
             _pages = new PageHost();
@@ -763,6 +776,8 @@ namespace ClamGuard
                 return page;
             });
             RegisterPage("audit", delegate { return new AuditPage(); });
+            RegisterPage("history", delegate { return new HistoryPage(); });
+            RegisterPage("about", delegate { return new AboutPage(); });
             RegisterPage("settings", CreateSettingsPage);
 
             // El que rellena va primero para que el menú se acople a la izquierda.
@@ -834,17 +849,7 @@ namespace ClamGuard
 
         private void OnNavItemClicked(object sender, NavEventArgs e)
         {
-            if (e.IsPage)
-            {
-                NavigateTo(e.Key, true);
-                return;
-            }
-            // Estas entradas siguen abriendo su ventana (con su comprobación de _busy).
-            switch (e.Key)
-            {
-                case "history": ShowHistory(); break;
-                case "about": ShowAbout(); break;
-            }
+            if (e.IsPage) NavigateTo(e.Key, true);
         }
 
         /// <summary>
@@ -1947,10 +1952,13 @@ namespace ClamGuard
                 dialog.ShowDialog(this);
         }
 
+        /// <summary>
+        /// Muestra la página Historial (preguntando antes si Ajustes tiene cambios
+        /// sin guardar). Funciona también con una operación en curso.
+        /// </summary>
         private void ShowHistory()
         {
-            using (HistoryDialog dialog = new HistoryDialog())
-                dialog.ShowDialog(this);
+            NavigateTo("history", true);
         }
 
         /// <summary>
@@ -1964,10 +1972,16 @@ namespace ClamGuard
                 if (string.IsNullOrEmpty(state.LastThreatUtc) ||
                     string.Equals(state.LastThreatUtc, _lastThreatSeen, StringComparison.Ordinal)) return;
                 _lastThreatSeen = state.LastThreatUtc;
+                // Si el Historial está a la vista, muestra ya la detección nueva.
+                HistoryPage history = _pages == null ? null : _pages.Get("history") as HistoryPage;
+                if (history != null && string.Equals(_pages.CurrentKey, "history", StringComparison.Ordinal))
+                    history.RefreshRecords();
                 if (_tray == null) return;
                 _tray.BalloonTipTitle = L10n.Tr("ClamGuard: amenaza detectada");
                 _tray.BalloonTipText = (state.LastThreatName ?? "Amenaza") + "\n" + (state.LastThreatPath ?? string.Empty);
                 _tray.BalloonTipIcon = ToolTipIcon.Warning;
+                // Al pulsar el aviso se abre el Historial.
+                _balloonShowsThreat = true;
                 _tray.ShowBalloonTip(8000);
                 AppendLog(LogLevel.Threat, "Amenaza detectada: " + state.LastThreatPath + " [" + state.LastThreatName + "]");
             }
@@ -2575,102 +2589,6 @@ namespace ClamGuard
                 "Base de datos: " + AppPaths.DatabaseDir;
 
             Msg.Show(this, text, "Detalles de las firmas", MessageBoxButtons.OK, MessageBoxIcon.Information);
-        }
-
-        private void ShowAbout()
-        {
-            using (Form about = new Form())
-            {
-                about.Text = L10n.T("Acerca de ClamGuard");
-                about.ClientSize = new Size(520, 360);
-                about.FormBorderStyle = FormBorderStyle.FixedDialog;
-                about.MaximizeBox = false;
-                about.MinimizeBox = false;
-                about.ShowInTaskbar = false;
-                about.StartPosition = FormStartPosition.CenterParent;
-                about.BackColor = Theme.Surface;
-                about.Font = Theme.Ui(9f, FontStyle.Regular);
-
-                Label title = new Label();
-                title.Text = L10n.T("ClamGuard ") + AppPaths.ProductVersion;
-                title.Font = Theme.Ui(14f, FontStyle.Bold);
-                title.ForeColor = Theme.TextPrimary;
-                title.BackColor = Theme.Surface;
-                title.AutoSize = true;
-                title.Location = new Point(24, 20);
-                about.Controls.Add(title);
-
-                Label body = new Label();
-                body.Text =
-                    "Interfaz y protección residente para el motor antivirus ClamAV.\n\n" +
-                    "Creado por David Casas M\n" +
-                    "Licencia: Creative Commons Compartir-Igual-Mención.\n" +
-                    "Software GRATUITO, sin garantía ni soporte adicional.\n\n" +
-                    "ClamAV es software libre de Cisco Talos. ClamGuard no incluye el motor ni " +
-                    "las firmas: los descarga desde sus fuentes oficiales.\n\n" +
-                    "Mientras el residente está activo, ClamGuard muestra un icono en el área de " +
-                    "notificación. Windows Defender sigue protegiendo el equipo a la vez: ClamGuard solo " +
-                    "excluye sus carpetas internas y sus programas para no analizarse dos veces.";
-                body.Font = Theme.Ui(9f, FontStyle.Regular);
-                body.ForeColor = Theme.TextSecondary;
-                body.BackColor = Theme.Surface;
-                body.AutoSize = false;
-                body.Location = new Point(24, 60);
-                // La altura se calcula con el texto ya traducido, para que no se corte
-                // en ningún idioma.
-                body.Text = L10n.Tr(body.Text);
-                Size needed = TextRenderer.MeasureText(body.Text, body.Font, new Size(472, int.MaxValue),
-                    TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
-                body.Size = new Size(472, needed.Height + 6);
-                about.Controls.Add(body);
-
-                int y = body.Bottom + 14;
-                AddAboutLink(about, "GitHub", "https://github.com/davidcasascompetenciadigital-prog", ref y);
-                AddAboutLink(about, "YouTube", "https://www.youtube.com/@Competencia_Digital", ref y);
-                AddAboutLink(about, "Twitch", "https://www.twitch.tv/davidcasasm", ref y);
-
-                RoundedButton close = new RoundedButton();
-                close.Text = L10n.T("Cerrar");
-                close.Style = ButtonStyle.Secondary;
-                close.BackColor = Theme.Surface;
-                close.Size = new Size(104, 34);
-                close.Location = new Point(400, y + 10);
-                close.Click += delegate { about.Close(); };
-                about.ClientSize = new Size(520, close.Bottom + 20);
-                about.Controls.Add(close);
-                about.AcceptButton = close;
-                about.CancelButton = close;
-
-                about.ShowDialog(this);
-            }
-        }
-
-        private static void AddAboutLink(Form about, string label, string url, ref int y)
-        {
-            Label caption = new Label();
-            caption.Text = label + ":";
-            caption.Font = Theme.Ui(9f, FontStyle.Bold);
-            caption.ForeColor = Theme.TextPrimary;
-            caption.BackColor = Theme.Surface;
-            caption.AutoSize = true;
-            caption.Location = new Point(24, y);
-            about.Controls.Add(caption);
-
-            LinkLabel link = new LinkLabel();
-            link.Text = url;
-            link.AutoSize = true;
-            link.Font = Theme.Ui(9f, FontStyle.Regular);
-            link.LinkColor = Theme.Accent;
-            link.ActiveLinkColor = Theme.AccentHover;
-            link.VisitedLinkColor = Theme.Accent;
-            link.BackColor = Theme.Surface;
-            link.Location = new Point(110, y);
-            link.LinkClicked += delegate
-            {
-                SafeShell.OpenUrl(url);
-            };
-            about.Controls.Add(link);
-            y += 24;
         }
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)

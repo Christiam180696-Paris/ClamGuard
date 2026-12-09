@@ -328,11 +328,23 @@ namespace ClamGuard
             return Px(16) + Measure(_title, width) + (desc > 0 ? Px(2) + desc : 0) + Px(12);
         }
 
+        /// <summary>
+        /// Alto minimo de la tarjeta (0, ninguno): para igualar dos tarjetas
+        /// puestas una al lado de la otra.
+        /// </summary>
+        public int MinimumCardHeight { get; set; }
+
+        /// <summary>Alto que necesita el contenido de la tarjeta con ese ancho.</summary>
+        public int ContentHeight(int width)
+        {
+            int body = Body.GetPreferredSize(new Size(Math.Max(1, width - 2), 0)).Height;
+            return HeaderHeight(width) + body + 1;
+        }
+
         public override Size GetPreferredSize(Size proposedSize)
         {
             int width = proposedSize.Width > 0 ? proposedSize.Width : Width;
-            int body = Body.GetPreferredSize(new Size(Math.Max(1, width - 2), 0)).Height;
-            return new Size(width, HeaderHeight(width) + body + 1);
+            return new Size(width, Math.Max(MinimumCardHeight, ContentHeight(width)));
         }
 
         protected override void OnLayout(LayoutEventArgs levent)

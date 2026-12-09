@@ -1648,6 +1648,224 @@ try {
     [ClamGuard.L10n]::Load('es-ES')
 }
 
+Section 'Interfaz: pagina Historial'
+Check 'HistoryDialog ya no existe' ($asm.GetType('ClamGuard.HistoryDialog') -eq $null)
+Check 'TextReportDialog sigue existiendo' ($asm.GetType('ClamGuard.TextReportDialog') -ne $null)
+$hpFile = [ClamGuard.AppPaths]::ThreatHistoryFile
+$hpSaved = $hpFile + '.guardado'
+$script:hpAsks = New-Object System.Collections.ArrayList
+$script:hpUrls = New-Object System.Collections.ArrayList
+$script:hpShown = New-Object System.Collections.ArrayList
+$script:hpExportTo = $null
+$hpAsk = { param($t, $c, $b, $i)
+    [void]$script:hpAsks.Add([string]$t)
+    if ($b -eq [System.Windows.Forms.MessageBoxButtons]::YesNo) { [System.Windows.Forms.DialogResult]::Yes } else { [System.Windows.Forms.DialogResult]::OK }
+}
+function Select-HpItem($page, $threat) {
+    foreach ($it in $page.List.Items) { $it.Selected = $false }
+    $found = @($page.List.Items | Where-Object { $_.SubItems[1].Text -eq $threat })
+    if ($found.Count -gt 0) { $found[0].Selected = $true; $found[0].Focused = $true }
+    return ($found.Count -gt 0)
+}
+function New-HistoryTestPage {
+    $p = New-Object ClamGuard.HistoryPage
+    $p.Ask = $hpAsk
+    $p.OpenUrl = [Action[string]]{ param($u) [void]$script:hpUrls.Add($u) }
+    $p.RevealFile = [Action[string]]{ param($f) [void]$script:hpShown.Add($f) }
+    $p.PickExportFile = [Func[bool, string, string]]{ param($html, $name) $script:hpExportTo }
+    return $p
+}
+$hpForm = $null
+try {
+    if (Test-Path $hpFile) { Move-Item $hpFile $hpSaved -Force }
+    $hpForm = New-Object System.Windows.Forms.Form
+    $hpForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+    $hp = New-HistoryTestPage
+    $hp.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $hpForm.Controls.Add($hp)
+    foreach ($c in (Get-Descendants $hp)) { $null = $c.Handle }
+    $hpCols = @($hp.List.Columns | ForEach-Object { $_.Text })
+    $accion = 'Acci' + [char]0x00F3 + 'n'
+    Check 'Historial: pagina con titulo, resumen y lista con estilo' ($hp -is [ClamGuard.PageBase] -and $hp.Title -eq 'Historial' -and -not $hp.HostScrolls -and $hp.Summary -is [ClamGuard.SummaryCard] -and $hp.Summary.Title -eq 'Historial de amenazas' -and $hp.List -is [ClamGuard.StyledListView]) "titulo=$($hp.Title)"
+    Check 'Historial: mismas columnas que el dialogo' ($hpCols.Count -eq 4 -and $hpCols[0] -eq 'Fecha' -and $hpCols[1] -eq 'Amenaza' -and $hpCols[2] -eq $accion -and $hpCols[3] -eq 'Ruta') ($hpCols -join ',')
+
+    $hp.OnPageShown()
+    Check 'Historial: vacio muestra el estado vacio y la pildora Sin amenazas' ($hp.List.Items.Count -eq 0 -and $hp.List.EmptyText.Length -gt 0 -and $hp.Summary.Pill.Text -eq 'Sin amenazas' -and $hp.RecordCount -eq 0) "pill=$($hp.Summary.Pill.Text) filas=$($hp.List.Items.Count)"
+    $script:hpAsks.Clear()
+    $onClick.Invoke($hp.ExportCsvButton, @([EventArgs]::Empty))
+    Check 'Historial: exportar sin registros avisa' ($script:hpAsks.Count -eq 1 -and $script:hpAsks[0] -eq 'No hay registros que exportar.') ($script:hpAsks -join ' | ')
+
+    [ClamGuard.ThreatHistory]::Add('C:\pruebas\factura.exe', 'Win.Test.Historial-1', 'cuarentena', ('cd' * 32))
+    Check 'Historial: la lista no cambia sola' ($hp.List.Items.Count -eq 0)
+    $hp.OnPageHidden()
+    $hp.OnPageShown()
+    $hpRow = @($hp.List.Items | Where-Object { $_.SubItems[1].Text -eq 'Win.Test.Historial-1' })
+    Check 'Historial: al volver a la pagina aparece el registro nuevo' ($hp.List.Items.Count -eq 1 -and $hpRow.Count -eq 1 -and $hpRow[0].SubItems[2].Text -eq 'cuarentena' -and $hpRow[0].SubItems[3].Text -eq 'C:\pruebas\factura.exe' -and $hpRow[0].Text.Length -gt 0) "filas=$($hp.List.Items.Count)"
+    Check 'Historial: el resumen cuenta las detecciones' ($hp.Summary.Pill.Text -eq '1 detecci' + [char]0x00F3 + 'n' -and $hp.Summary.Detail.Length -gt 0 -and $hp.Subtitle.Contains('1 registro(s)')) "pill=$($hp.Summary.Pill.Text) detalle=$($hp.Summary.Detail) sub=$($hp.Subtitle)"
+
+    # Ocupada la aplicacion la pagina sigue funcionando; al terminar se relee el historial.
+    $hp.SetAppBusy($true)
+    [ClamGuard.ThreatHistory]::Add('C:\pruebas\otro.exe', 'Win.Test.Historial-2', 'eliminado', '')
+    Check 'Historial: ocupada la aplicacion, las acciones siguen disponibles' ($hp.RefreshButton.Enabled -and $hp.ExportCsvButton.Enabled -and $hp.ExportHtmlButton.Enabled -and $hp.List.Enabled -and $hp.Enabled)
+    $hp.SetAppBusy($false)
+    Check 'Historial: al terminar la operacion se ven las detecciones nuevas' ($hp.List.Items.Count -eq 2 -and $hp.Summary.Pill.Text -eq '2 detecciones') "filas=$($hp.List.Items.Count) pill=$($hp.Summary.Pill.Text)"
+    $hp.OnPageHidden()
+    $hp.SetAppBusy($true)
+    [ClamGuard.ThreatHistory]::Add('C:\pruebas\oculto.exe', 'Win.Test.Historial-3', 'eliminado', '')
+    $hp.SetAppBusy($false)
+    Check 'Historial: oculta, no se relee al terminar la operacion' ($hp.List.Items.Count -eq 2)
+    $hp.OnPageShown()
+    Check 'Historial: el registro mas reciente va primero' ($hp.List.Items.Count -eq 3 -and $hp.List.Items[0].SubItems[1].Text -eq 'Win.Test.Historial-3')
+
+    # VirusTotal: sin seleccion deshabilitado; sin huella avisa; con huella pregunta y abre.
+    foreach ($it in $hp.List.Items) { $it.Selected = $false }
+    Check 'Historial: sin seleccion no se consulta VirusTotal' (-not $hp.VirusTotalButton.Enabled)
+    $null = Select-HpItem $hp 'Win.Test.Historial-2'
+    $script:hpAsks.Clear(); $script:hpUrls.Clear()
+    $onClick.Invoke($hp.VirusTotalButton, @([EventArgs]::Empty))
+    Check 'Historial: registro sin huella avisa y no abre nada' ($script:hpAsks.Count -eq 1 -and $script:hpAsks[0].Contains('SHA-256') -and $script:hpUrls.Count -eq 0) ($script:hpAsks -join ' | ')
+    $null = Select-HpItem $hp 'Win.Test.Historial-1'
+    $script:hpAsks.Clear(); $script:hpUrls.Clear()
+    $onClick.Invoke($hp.VirusTotalButton, @([EventArgs]::Empty))
+    Check 'Historial: con huella pregunta y abre VirusTotal' ($script:hpAsks.Count -eq 1 -and $script:hpAsks[0].Contains(('cd' * 32)) -and $script:hpUrls.Count -eq 1 -and $script:hpUrls[0] -like 'https://www.virustotal.com/gui/file/*') ($script:hpAsks -join ' | ')
+
+    # Exportar CSV y HTML: se elige el archivo, se escribe y se muestra en el Explorador.
+    $script:hpExportTo = Join-Path $work 'historial-pagina.csv'
+    $script:hpShown.Clear(); $script:hpAsks.Clear()
+    $onClick.Invoke($hp.ExportCsvButton, @([EventArgs]::Empty))
+    $csvOk = (Test-Path $script:hpExportTo) -and ((Get-Content $script:hpExportTo -Raw).Contains('Win.Test.Historial-2'))
+    Check 'Historial: exportar CSV escribe el archivo y lo muestra' ($csvOk -and $script:hpShown.Count -eq 1 -and $script:hpShown[0] -eq $script:hpExportTo -and $script:hpAsks.Count -eq 0) "avisos=$($script:hpAsks -join ' | ')"
+    $script:hpExportTo = Join-Path $work 'historial-pagina.html'
+    $onClick.Invoke($hp.ExportHtmlButton, @([EventArgs]::Empty))
+    Check 'Historial: exportar HTML escribe el archivo' ((Test-Path $script:hpExportTo) -and ((Get-Content $script:hpExportTo -Raw).Contains('Win.Test.Historial-1')) -and $script:hpShown.Count -eq 2)
+    $script:hpExportTo = $null
+    $script:hpShown.Clear()
+    $onClick.Invoke($hp.ExportCsvButton, @([EventArgs]::Empty))
+    Check 'Historial: cancelar la exportacion no hace nada' ($script:hpShown.Count -eq 0)
+    $script:hpExportTo = Join-Path $work 'no-existe\sub\historial.csv'
+    $script:hpAsks.Clear()
+    $onClick.Invoke($hp.ExportCsvButton, @([EventArgs]::Empty))
+    Check 'Historial: un error al exportar se avisa' ($script:hpAsks.Count -eq 1 -and $script:hpAsks[0].StartsWith('No se pudo exportar: ')) ($script:hpAsks -join ' | ')
+    $script:hpExportTo = $null
+
+    $hpForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
+    $hpForm.PerformLayout()
+    $hpCards = @(Get-Descendants $hp | Where-Object { $_ -is [ClamGuard.SectionCard] })
+    $hpOverflow = New-Object System.Collections.ArrayList
+    foreach ($card in $hpCards) { foreach ($o in (Get-CardOverflow $card)) { [void]$hpOverflow.Add($card.Title + ': ' + $o) } }
+    Check 'Historial: nada se sale de su tarjeta al 150 %' ($hpCards.Count -eq 1 -and $hpOverflow.Count -eq 0) ("tarjetas=$($hpCards.Count) " + (($hpOverflow | Select-Object -First 3) -join ' / '))
+} catch {
+    Check 'Historial: las pruebas de la pagina se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($hpForm -ne $null) { $hpForm.Dispose() }
+}
+
+# Barrido en ingles: ningun texto visible en espanol.
+$hpEnForm = $null
+try {
+    [ClamGuard.L10n]::Load('en')
+    $hpEnForm = New-Object System.Windows.Forms.Form
+    $hpEnForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+    $hpEn = New-HistoryTestPage
+    $hpEn.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $hpEnForm.Controls.Add($hpEn)
+    foreach ($c in (Get-Descendants $hpEn)) { $null = $c.Handle }
+    [ClamGuard.L10n]::Apply($hpEnForm)
+    $hpEn.OnPageShown()
+    $null = Select-HpItem $hpEn 'Win.Test.Historial-1'
+    $spanish = @('Actualizar', 'Fecha', 'Amenaza', 'Ruta', 'Exportar CSV', 'Exportar HTML', 'Ver en VirusTotal', 'Detecciones', 'cuarentena', 'eliminado', 'Historial')
+    $hpUntranslated = New-Object System.Collections.ArrayList
+    $hpTexts = New-Object System.Collections.ArrayList
+    foreach ($c in (Get-Descendants $hpEn)) {
+        if ($c -is [System.Windows.Forms.TextBoxBase]) { continue }
+        [void]$hpTexts.Add([string]$c.Text)
+        if ($c -is [System.Windows.Forms.ListView]) {
+            [void]$hpTexts.Add($c.EmptyText)
+            foreach ($col in $c.Columns) { [void]$hpTexts.Add($col.Text) }
+            foreach ($it in $c.Items) { [void]$hpTexts.Add($it.SubItems[2].Text) }
+        }
+    }
+    [void]$hpTexts.Add($hpEn.Subtitle); [void]$hpTexts.Add($hpEn.Summary.Detail); [void]$hpTexts.Add($hpEn.Summary.Pill.Text)
+    foreach ($t in $hpTexts) {
+        if ([string]::IsNullOrEmpty($t)) { continue }
+        if ($t.IndexOfAny($accents) -ge 0 -or $spanish -contains $t -or $t.Contains('registro') -or $t.Contains('detecci') -or $t.Contains('amenaza')) { [void]$hpUntranslated.Add($t) }
+    }
+    Move-Item $hpFile ($hpFile + '.en') -Force
+    $hpEn.RefreshRecords()
+    $hpEmptyTexts = @($hpEn.List.EmptyText, $hpEn.Summary.Detail, $hpEn.Summary.Pill.Text, $hpEn.Subtitle)
+    Move-Item ($hpFile + '.en') $hpFile -Force
+    foreach ($t in $hpEmptyTexts) { if ($t.IndexOfAny($accents) -ge 0 -or $t.Contains('amenaza') -or $t.Contains('Sin ')) { [void]$hpUntranslated.Add($t) } }
+    Check 'Historial: todo traducido al ingles' ($hpUntranslated.Count -eq 0 -and $hpTexts.Count -gt 12 -and $hpEmptyTexts[2] -eq 'No threats') ("sin traducir: " + (($hpUntranslated | Select-Object -First 4) -join ' / ') + " vacio=" + ($hpEmptyTexts -join ' | '))
+} catch {
+    Check 'Historial: la prueba en ingles se ejecuta sin errores' $false $_.Exception.Message
+} finally {
+    if ($hpEnForm -ne $null) { $hpEnForm.Dispose() }
+    [ClamGuard.L10n]::Load('es-ES')
+    if (Test-Path $hpFile) { Remove-Item $hpFile -Force }
+    if (Test-Path $hpSaved) { Move-Item $hpSaved $hpFile -Force }
+}
+
+Section 'Interfaz: pagina Acerca de'
+$onLinkClicked = [System.Windows.Forms.LinkLabel].GetMethod('OnLinkClicked', [Reflection.BindingFlags]'NonPublic,Instance')
+$abForm = $null
+try {
+    $abForm = New-Object System.Windows.Forms.Form
+    $abForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+    $ab = New-Object ClamGuard.AboutPage
+    $ab.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $abForm.Controls.Add($ab)
+    foreach ($c in (Get-Descendants $ab)) { $null = $c.Handle }
+    $script:abUrls = New-Object System.Collections.ArrayList
+    $ab.OpenUrl = [Action[string]]{ param($u) [void]$script:abUrls.Add($u) }
+    $ab.OnPageShown()
+    $version = [ClamGuard.AppPaths]::ProductVersion
+    Check 'Acerca de: pagina con resumen de ClamGuard y su version' ($ab -is [ClamGuard.PageBase] -and $ab.Title -eq 'Acerca de' -and $ab.Summary -is [ClamGuard.SummaryCard] -and $ab.Summary.Title -eq 'ClamGuard' -and $ab.Summary.Pill.Text.Contains($version) -and $ab.Subtitle.Contains($version)) "pill=$($ab.Summary.Pill.Text) sub=$($ab.Subtitle)"
+    $abUrlsShown = @($ab.LinkLabels | ForEach-Object { $_.Text })
+    $expectedUrls = @('https://github.com/davidcasascompetenciadigital-prog', 'https://www.youtube.com/@Competencia_Digital', 'https://www.twitch.tv/davidcasasm')
+    Check 'Acerca de: los enlaces de la ventana anterior' ($abUrlsShown.Count -eq 3 -and @($expectedUrls | Where-Object { $abUrlsShown -notcontains $_ }).Count -eq 0) ($abUrlsShown -join ', ')
+    foreach ($l in $ab.LinkLabels) { $onLinkClicked.Invoke($l, [object[]]@([System.Windows.Forms.LinkLabelLinkClickedEventArgs]::new($l.Links[0]))) }
+    Check 'Acerca de: cada enlace abre su direccion' ($script:abUrls.Count -eq 3 -and ($script:abUrls -join ',') -eq ($abUrlsShown -join ',')) ($script:abUrls -join ', ')
+    $abAll = (@(Get-Descendants $ab | ForEach-Object { [string]$_.Text }) + @($ab.Summary.Detail)) -join ' '
+    $abNeeded = @('David Casas M', 'Creative Commons', 'GRATUITO', 'Cisco Talos', 'fuentes oficiales', 'Windows Defender', 'notificaci')
+    $abMissing = @($abNeeded | Where-Object { -not $abAll.Contains($_) })
+    Check 'Acerca de: autor, licencia y creditos de la ventana anterior' ($abMissing.Count -eq 0 -and -not $abAll.Contains('lo pausa y lo reactiva')) ("faltan: " + ($abMissing -join ', '))
+    Check 'Acerca de: sin boton Cerrar' (@(Get-Descendants $ab | Where-Object { $_.Text -eq 'Cerrar' }).Count -eq 0)
+    $abForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
+    $abForm.PerformLayout()
+    $abCards = @(Get-Descendants $ab | Where-Object { $_ -is [ClamGuard.SectionCard] })
+    $abOverflow = New-Object System.Collections.ArrayList
+    foreach ($card in $abCards) { foreach ($o in (Get-CardOverflow $card)) { [void]$abOverflow.Add($card.Title + ': ' + $o) } }
+    Check 'Acerca de: nada se sale de sus tarjetas al 150 %' ($abCards.Count -ge 2 -and $abOverflow.Count -eq 0) ("tarjetas=$($abCards.Count) " + (($abOverflow | Select-Object -First 3) -join ' / '))
+} catch {
+    Check 'Acerca de: las pruebas de la pagina se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($abForm -ne $null) { $abForm.Dispose() }
+}
+$abEnForm = $null
+try {
+    [ClamGuard.L10n]::Load('en')
+    $abEnForm = New-Object System.Windows.Forms.Form
+    $abEnForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+    $abEn = New-Object ClamGuard.AboutPage
+    $abEn.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $abEnForm.Controls.Add($abEn)
+    foreach ($c in (Get-Descendants $abEn)) { $null = $c.Handle }
+    [ClamGuard.L10n]::Apply($abEnForm)
+    $abEn.OnPageShown()
+    $abUntranslated = New-Object System.Collections.ArrayList
+    $abTexts = @(Get-Descendants $abEn | ForEach-Object { [string]$_.Text }) + @($abEn.Subtitle, $abEn.Summary.Detail, $abEn.Summary.Pill.Text)
+    foreach ($t in $abTexts) {
+        if ([string]::IsNullOrEmpty($t)) { continue }
+        if ($t.IndexOfAny($accents) -ge 0 -or $t.Contains('Enlaces') -or $t.Contains('Licencia') -or $t.Contains('Creado') -or $t.Contains(' el ') -or $t.Contains(' de ') -or $t.Contains('Versi' + [char]0x00F3)) { [void]$abUntranslated.Add($t) }
+    }
+    Check 'Acerca de: todo traducido al ingles' ($abUntranslated.Count -eq 0 -and $abTexts.Count -gt 10) ("sin traducir: " + (($abUntranslated | Select-Object -First 4) -join ' / '))
+} catch {
+    Check 'Acerca de: la prueba en ingles se ejecuta sin errores' $false $_.Exception.Message
+} finally {
+    if ($abEnForm -ne $null) { $abEnForm.Dispose() }
+    [ClamGuard.L10n]::Load('es-ES')
+}
+
 Section 'Interfaz: ventana principal'
 $mfType = $asm.GetType('ClamGuard.MainForm')
 $npi = [Reflection.BindingFlags]'NonPublic,Instance'
@@ -1818,6 +2036,49 @@ try {
     $null = $mf.NavigateTo('panel', $true)
     $onClick.Invoke($btnAudit, @([EventArgs]::Empty))
     Check 'Ventana: la tarjeta Abrir auditoria del Panel lleva a la pagina' ($mf.Pages.CurrentKey -eq 'audit' -and $mf.Nav.SelectedKey -eq 'audit')
+
+    # Historial y Acerca de son paginas (ya no ventanas).
+    $null = $mf.NavigateTo('panel', $true)
+    $hItem = @($mf.Nav.Controls | Where-Object { $_ -is [ClamGuard.NavItem] -and $_.Key -eq 'history' })[0]
+    $abItem = @($mf.Nav.Controls | Where-Object { $_ -is [ClamGuard.NavItem] -and $_.Key -eq 'about' })[0]
+    Check 'Ventana: Historial y Acerca de son paginas del menu' ($hItem.IsPage -and $abItem.IsPage)
+    Check 'Ventana: ya no hay ventana Acerca de' ($mfType.GetMethod('ShowAbout', $npi) -eq $null -and $mfType.GetMethod('AddAboutLink', [Reflection.BindingFlags]'NonPublic,Static') -eq $null)
+    $okH = $mf.NavigateTo('history', $true)
+    $hpm = $mf.Pages.Current
+    Check 'Ventana: Historial se abre como pagina' ($okH -and $hpm -is [ClamGuard.HistoryPage] -and $mf.Pages.CurrentKey -eq 'history' -and $mf.Nav.SelectedKey -eq 'history') "pagina=$($mf.Pages.CurrentKey)"
+    $okA = $mf.NavigateTo('about', $true)
+    Check 'Ventana: Acerca de se abre como pagina' ($okA -and $mf.Pages.Current -is [ClamGuard.AboutPage] -and $mf.Nav.SelectedKey -eq 'about')
+    $null = $mf.NavigateTo('panel', $true)
+    $setBusy.Invoke($mf, @($true, 'Analizando...', $true))
+    $okHb = $mf.NavigateTo('history', $true)
+    $hBusyOk = $okHb -and $mf.Pages.CurrentKey -eq 'history' -and $hpm.AppBusy -and $hpm.ExportCsvButton.Enabled -and $hpm.List.Enabled
+    $hBefore = $hpm.RecordCount
+    [ClamGuard.ThreatHistory]::Add('C:\pruebas\ventana.exe', 'Win.Test.Ventana-1', 'cuarentena', '')
+    $setBusy.Invoke($mf, @($false, 'Listo.', $false))
+    Check 'Ventana: ocupado se visita Historial con sus acciones disponibles' $hBusyOk
+    Check 'Ventana: al terminar el analisis el Historial muestra la deteccion nueva' ($hpm.RecordCount -eq $hBefore + 1) "antes=$hBefore despues=$($hpm.RecordCount)"
+    # El enlace Historial de amenazas del Panel lleva a la pagina.
+    $null = $mf.NavigateTo('panel', $true)
+    $hLink = @(Get-Descendants $mf.Pages.Get('panel') | Where-Object { $_ -is [System.Windows.Forms.LinkLabel] -and $_.Text -eq 'Historial de amenazas' })
+    if ($hLink.Count -gt 0) { $onLinkClicked.Invoke($hLink[0], [object[]]@([System.Windows.Forms.LinkLabelLinkClickedEventArgs]::new($hLink[0].Links[0]))) }
+    Check 'Ventana: el enlace Historial de amenazas del Panel lleva a la pagina' ($hLink.Count -eq 1 -and $mf.Pages.CurrentKey -eq 'history' -and $mf.Nav.SelectedKey -eq 'history') "enlaces=$($hLink.Count) pagina=$($mf.Pages.CurrentKey)"
+    # Pulsar el aviso de amenaza de la bandeja lleva al Historial; los demas avisos no.
+    $null = $mf.NavigateTo('panel', $true)
+    $balloonField = $mfType.GetField('_balloonShowsThreat', $npi)
+    $balloonNav = $mfType.GetMethod('NavigateForBalloon', $npi)
+    $balloonField.SetValue($mf, $false)
+    $balloonNav.Invoke($mf, @())
+    $afterInfo = $mf.Pages.CurrentKey
+    $balloonField.SetValue($mf, $true)
+    $balloonNav.Invoke($mf, @())
+    Check 'Ventana: el aviso de amenaza lleva al Historial' ($afterInfo -eq 'panel' -and $mf.Pages.CurrentKey -eq 'history') "info=$afterInfo amenaza=$($mf.Pages.CurrentKey)"
+    # Sin icono de bandeja (no se muestra ningun aviso real durante las pruebas).
+    $trayField = $mfType.GetField('_tray', $npi)
+    $trayKeep = $trayField.GetValue($mf)
+    $trayField.SetValue($mf, $null)
+    try { $mfType.GetMethod('ShowTrayBalloon', $npi).Invoke($mf, @('ClamGuard', 'Prueba')) } finally { $trayField.SetValue($mf, $trayKeep) }
+    Check 'Ventana: un aviso normal ya no lleva al Historial' (-not [bool]$balloonField.GetValue($mf))
+    $null = $mf.NavigateTo('panel', $true)
 
     # Cuarentena es una pagina: se visita y funciona tambien con una operacion en curso.
     $null = $mf.NavigateTo('panel', $true)

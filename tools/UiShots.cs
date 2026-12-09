@@ -136,6 +136,8 @@ namespace ClamGuard
                 saved += ShootQuarantine(form, outDir, suffix);
                 saved += ShootIoc(form, outDir, suffix);
                 saved += ShootAudit(form, outDir, suffix);
+                saved += ShootHistory(form, outDir, suffix);
+                saved += ShootAbout(form, outDir, suffix);
             }
             finally
             {
@@ -370,6 +372,51 @@ namespace ClamGuard
             Save(form, outDir, "auditoria-ocupado-" + suffix); saved++;
             page.SetAppBusy(false);
             return saved;
+        }
+
+        /// <summary>
+        /// Pagina Historial vacia y con detecciones de ejemplo, que se escriben en
+        /// el historial de la carpeta de datos temporal.
+        /// </summary>
+        private static int ShootHistory(MainForm form, string outDir, string suffix)
+        {
+            int saved = 0;
+            if (File.Exists(AppPaths.ThreatHistoryFile)) File.Delete(AppPaths.ThreatHistoryFile);
+            form.NavigateTo("history", false);
+            HistoryPage page = form.Pages.Current as HistoryPage;
+            if (page == null) throw new InvalidOperationException("No se abrio la pagina Historial.");
+            page.RefreshRecords();
+            Pump(400);
+            Save(form, outDir, "historial-vacio-" + suffix); saved++;
+
+            ThreatHistory.Add(@"C:\Users\Ana\Downloads\factura_2026.pdf.exe", "Win.Trojan.Agent-1234567", "cuarentena",
+                "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08");
+            ThreatHistory.Add(@"C:\Users\Ana\Downloads\setup_crack.exe", "Win.Malware.Generic-998877", "eliminado", "");
+            ThreatHistory.Add(@"E:\macro_pedido.docm", "Doc.Downloader.Emotet-6543", "cuarentena",
+                "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae");
+            ThreatHistory.Add(@"C:\Users\Ana\Documents\notas.txt.locked", "Ransomware.Canary", "cortado (sin cuarentena)", "");
+            ThreatHistory.Add(@"C:\Users\Ana\Desktop\eicar.com", "Win.Test.EICAR_HDB-1", "ignorada (excluida)", "");
+            page.RefreshRecords();
+            if (page.List.Items.Count > 2)
+            {
+                page.List.Items[2].Selected = true;
+                page.List.Items[2].Focused = true;
+            }
+            Pump(400);
+            Save(form, outDir, "historial-ejemplo-" + suffix); saved++;
+
+            if (File.Exists(AppPaths.ThreatHistoryFile)) File.Delete(AppPaths.ThreatHistoryFile);
+            return saved;
+        }
+
+        /// <summary>Pagina Acerca de.</summary>
+        private static int ShootAbout(MainForm form, string outDir, string suffix)
+        {
+            form.NavigateTo("about", false);
+            if (!(form.Pages.Current is AboutPage)) throw new InvalidOperationException("No se abrio la pagina Acerca de.");
+            Pump(400);
+            Save(form, outDir, "acerca-" + suffix);
+            return 1;
         }
 
         private static AuditEvent SampleEvent(DateTime time, string user, string obj, uint mask, string process)
