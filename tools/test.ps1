@@ -2836,6 +2836,141 @@ Section 'Anti-ransomware: interfaz'
 Check 'Casilla anti-ransomware traducida' ([ClamGuard.L10n]::Tr(('Protecci' + [char]0xF3 + 'n anti-ransomware (archivos trampa): corta el programa que intente cifrarlos.')) -eq 'Anti-ransomware protection (decoy files): stops the program that tries to encrypt them.')
 [ClamGuard.L10n]::Load('es-ES')
 
+Section 'Herramientas: interpretes'
+# ASCII: {a} {e} {i} {o} {u} {n} se sustituyen por las letras con tilde o la enie.
+function Es([string]$s) {
+    return $s.Replace('{a}', [string][char]0xE1).Replace('{e}', [string][char]0xE9).Replace('{i}', [string][char]0xED).Replace('{o}', [string][char]0xF3).Replace('{u}', [string][char]0xFA).Replace('{n}', [string][char]0xF1)
+}
+Check 'Version 1.3.0' ([ClamGuard.AppPaths]::ProductVersion -eq '1.3.0') ([ClamGuard.AppPaths]::ProductVersion)
+Check 'ToolResultsFile en la carpeta de datos' ([ClamGuard.AppPaths]::ToolResultsFile -eq (Join-Path $env:CLAMGUARD_DATA 'tools.json')) ([ClamGuard.AppPaths]::ToolResultsFile)
+
+$TO = [ClamGuard.ToolOutcome]
+Check 'ParsePercent: "Verification 42% complete."' ([ClamGuard.ToolParsers]::ParsePercent('Verification 42% complete.') -eq 42)
+Check 'ParsePercent: barra de DISM con decimales' ([ClamGuard.ToolParsers]::ParsePercent('[=====                      42.3%                          ]') -eq 42)
+Check 'ParsePercent: "42 % completado"' ([ClamGuard.ToolParsers]::ParsePercent('42 % completado') -eq 42)
+Check 'ParsePercent: 100.0%' ([ClamGuard.ToolParsers]::ParsePercent('[==========================100.0%==========================]') -eq 100)
+Check 'ParsePercent: chkdsk usa el total (ultimo porcentaje)' ([ClamGuard.ToolParsers]::ParsePercent('Progress: 10 of 100 done; Stage: 55%; Total: 30%; ETA: 0:00:10') -eq 30)
+Check 'ParsePercent: linea sin porcentaje = -1' ([ClamGuard.ToolParsers]::ParsePercent((Es 'Comenzando la fase de comprobaci{o}n del examen del sistema.')) -eq -1)
+Check 'ParsePercent: null = -1' ([ClamGuard.ToolParsers]::ParsePercent($null) -eq -1)
+
+$summaries = New-Object 'System.Collections.Generic.List[string]'
+function Report($r) { if ($r -and $r.Summary) { [void]$summaries.Add($r.Summary) }; return $r }
+
+$sfcHead = "Beginning system scan.  This process will take some time.`r`n`r`nBeginning verification phase of system scan.`r`nVerification 100% complete.`r`n`r`n"
+$sfcHeadEs = Es "Comenzando el examen del sistema. Este proceso tardar{a} cierto tiempo.`r`n`r`nComenzando la fase de comprobaci{o}n del examen del sistema.`r`nComprobaci{o}n 100% completada.`r`n`r`n"
+$r = Report ([ClamGuard.ToolParsers]::Sfc(0, $sfcHead + 'Windows Resource Protection did not find any integrity violations.', $false))
+Check 'Sfc en: sin infracciones = Ok' ($r.Outcome -eq $TO::Ok) $r.Outcome
+Check 'Sfc: Detail es la salida completa' ($r.Detail -like 'Beginning system scan.*integrity violations.' -and $r.ExitCode -eq 0)
+$r = Report ([ClamGuard.ToolParsers]::Sfc(0, $sfcHeadEs + (Es 'Protecci{o}n de recursos de Windows no encontr{o} ninguna infracci{o}n de integridad.'), $false))
+Check 'Sfc es: sin infracciones = Ok' ($r.Outcome -eq $TO::Ok) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Sfc(0, $sfcHead + "Windows Resource Protection did not find any integrity`r`nviolations.", $false))
+Check 'Sfc: frase partida en dos lineas = Ok' ($r.Outcome -eq $TO::Ok) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Sfc(0, $sfcHead + "Windows Resource Protection found corrupt files and successfully repaired them.`r`nFor online repairs, details are included in the CBS log file located at`r`nwindir\Logs\CBS\CBS.log.", $false))
+Check 'Sfc en: reparadas = FixedProblems' ($r.Outcome -eq $TO::FixedProblems) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Sfc(0, $sfcHeadEs + (Es "Protecci{o}n de recursos de Windows encontr{o} archivos da{n}ados y los repar{o} correctamente.`r`nLos detalles se incluyen en CBS.Log windir\Logs\CBS\CBS.log."), $false))
+Check 'Sfc es: reparadas = FixedProblems' ($r.Outcome -eq $TO::FixedProblems) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Sfc(0, $sfcHead + "Windows Resource Protection found corrupt files but was unable to fix some of them.`r`nFor online repairs, details are included in the CBS log file.", $false))
+Check 'Sfc en: no se pudieron reparar = ProblemsNotFixed' ($r.Outcome -eq $TO::ProblemsNotFixed) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Sfc(0, $sfcHeadEs + (Es 'Protecci{o}n de recursos de Windows encontr{o} archivos da{n}ados pero no pudo reparar algunos de ellos.'), $false))
+Check 'Sfc es: no se pudieron reparar = ProblemsNotFixed' ($r.Outcome -eq $TO::ProblemsNotFixed) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Sfc(1, "Another servicing or repair operation is currently running.`r`nWait for this to finish and run sfc again.", $false))
+Check 'Sfc en: otra operacion en marcha = AlreadyRunning' ($r.Outcome -eq $TO::AlreadyRunning) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Sfc(1, (Es "Hay otra operaci{o}n de mantenimiento o reparaci{o}n en ejecuci{o}n.`r`nEspere a que finalice y vuelva a ejecutar sfc."), $false))
+Check 'Sfc es: otra operacion en marcha = AlreadyRunning' ($r.Outcome -eq $TO::AlreadyRunning) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Sfc(1, "There is a system repair pending which requires reboot to complete.  Restart Windows and run sfc again.", $false))
+Check 'Sfc en: reparacion pendiente = AlreadyRunning' ($r.Outcome -eq $TO::AlreadyRunning) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Sfc(1, (Es 'Hay una reparaci{o}n del sistema pendiente que requiere reiniciar para completarse. Reinicie Windows y vuelva a ejecutar sfc.'), $false))
+Check 'Sfc es: reparacion pendiente = AlreadyRunning' ($r.Outcome -eq $TO::AlreadyRunning) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Sfc(1, 'Verification 37% complete.', $true))
+Check 'Sfc cancelado = Canceled' ($r.Outcome -eq $TO::Canceled) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Sfc(0, 'Verification 100% complete.', $false))
+Check 'Sfc sin frase final y codigo 0 = Unknown' ($r.Outcome -eq $TO::Unknown) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Sfc(-1, 'No se pudo iniciar sfc.exe', $false))
+Check 'Sfc sin frase y codigo de error = Failed' ($r.Outcome -eq $TO::Failed) $r.Outcome
+
+$dismOk = "Deployment Image Servicing and Management tool`r`nVersion: 10.0.19041.3636`r`n`r`nImage Version: 10.0.19045.5131`r`n`r`n[==========================100.0%==========================] The restore operation completed successfully.`r`nThe operation completed successfully."
+$r = Report ([ClamGuard.ToolParsers]::Dism(0, $dismOk, $false))
+Check 'Dism codigo 0 = Ok' ($r.Outcome -eq $TO::Ok) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Dism(-2146498529, "[===========                84.0%                         ]`r`n`r`nError: 0x800f081f`r`n`r`nThe source files could not be found.", $false))
+Check 'Dism 0x800f081f = ProblemsNotFixed' ($r.Outcome -eq $TO::ProblemsNotFixed) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Dism(87, "Error: 87`r`n`r`nThe restorehealth option is unknown.", $false))
+Check 'Dism codigo distinto de 0 = Failed' ($r.Outcome -eq $TO::Failed) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Dism(3010, "The restore operation completed successfully.`r`nThe operation completed successfully.`r`nRestart Windows to complete this operation.", $false))
+Check 'Dism 3010 = FixedProblems (pide reiniciar)' ($r.Outcome -eq $TO::FixedProblems) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Dism(-1, '[=====     10.0%     ]', $true))
+Check 'Dism cancelado = Canceled' ($r.Outcome -eq $TO::Canceled) $r.Outcome
+
+$r = Report ([ClamGuard.ToolParsers]::ChkdskScan(0, "The type of the file system is NTFS.`r`nStage 1: Examining basic file system structure ...`r`n`r`nWindows has scanned the file system and found no problems.`r`nNo further action is required.", $false))
+Check 'ChkdskScan en codigo 0 = Ok' ($r.Outcome -eq $TO::Ok) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::ChkdskScan(0, (Es "El tipo del sistema de archivos es NTFS.`r`nWindows examin{o} el sistema de archivos y no encontr{o} problemas.`r`nNo se requieren m{a}s acciones."), $false))
+Check 'ChkdskScan es codigo 0 ("no encontro problemas") = Ok' ($r.Outcome -eq $TO::Ok) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::ChkdskScan(3, "Windows has scanned the file system and found problems.`r`nRun CHKDSK with the /spotfix option to fix the problems.", $false))
+Check 'ChkdskScan en "/scan found problems" = NeedsOfflineRepair' ($r.Outcome -eq $TO::NeedsOfflineRepair) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::ChkdskScan(3, "Windows has found problems that must be fixed offline.`r`nPlease run `"chkdsk /spotfix`" to fix the issues.", $false))
+Check 'ChkdskScan en "run chkdsk /spotfix" = NeedsOfflineRepair' ($r.Outcome -eq $TO::NeedsOfflineRepair) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::ChkdskScan(3, (Es "Windows examin{o} el sistema de archivos y encontr{o} problemas.`r`nEjecute `"chkdsk /spotfix`" para corregirlos."), $false))
+Check 'ChkdskScan es "encontro problemas" = NeedsOfflineRepair' ($r.Outcome -eq $TO::NeedsOfflineRepair) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::ChkdskScan(3, 'Cannot open volume for direct access.', $false))
+Check 'ChkdskScan codigo 3 sin texto claro = Unknown (sin reparacion)' ($r.Outcome -eq $TO::Unknown) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::ChkdskScan(3, '', $false))
+Check 'ChkdskScan codigo 3 sin salida = Unknown' ($r.Outcome -eq $TO::Unknown) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::ChkdskScan(1, "Windows has made corrections to the file system.`r`nNo further action is required.", $false))
+Check 'ChkdskScan codigo 1 = FixedProblems' ($r.Outcome -eq $TO::FixedProblems) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::ChkdskScan(0, 'Stage 1', $true))
+Check 'ChkdskScan cancelado = Canceled' ($r.Outcome -eq $TO::Canceled) $r.Outcome
+
+$r = Report ([ClamGuard.ToolParsers]::Generic(0, "Windows IP Configuration`r`n`r`nSuccessfully flushed the DNS Resolver Cache.", $false))
+Check 'Generic codigo 0 = Ok' ($r.Outcome -eq $TO::Ok) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Generic(1, 'The requested operation requires elevation.', $false))
+Check 'Generic codigo 1 = Failed' ($r.Outcome -eq $TO::Failed) $r.Outcome
+$r = Report ([ClamGuard.ToolParsers]::Generic(0, '', $true))
+Check 'Generic cancelado = Canceled' ($r.Outcome -eq $TO::Canceled) $r.Outcome
+
+$enDict = $serializer.Deserialize([IO.File]::ReadAllText((Join-Path $root 'lang\en.json'), [Text.Encoding]::UTF8), [System.Collections.Generic.Dictionary[string,string]])
+$untranslated = @($summaries | Sort-Object -Unique | Where-Object { -not $enDict.ContainsKey($_) })
+Check 'Todos los resumenes tienen traduccion en en.json' ($summaries.Count -gt 0 -and $untranslated.Count -eq 0) (($untranslated | Select-Object -First 3) -join ' / ')
+$nonSpanish = @($summaries | Where-Object { $_ -notmatch '[a-z]' })
+Check 'Los resumenes son frases' ($nonSpanish.Count -eq 0)
+
+# Ejecucion con codificacion elegida (cmd /u escribe UTF-16LE); nunca herramientas reales.
+$uniText = Es 'Protecci{o}n de recursos {n}'
+$pr = [ClamGuard.Proc]::RunStreaming('cmd.exe', ('/u /c echo ' + $uniText), $null, 30000, [Threading.CancellationToken]::None, $null, $null, $false, [Text.Encoding]::Unicode)
+Check 'RunStreaming lee UTF-16LE con Encoding.Unicode' ($pr.Output -eq $uniText) $pr.Output
+$pr2 = [ClamGuard.Proc]::RunStreaming('cmd.exe', '/c echo hola', $null, 30000, [Threading.CancellationToken]::None, $null, $null, $false)
+Check 'RunStreaming sin codificacion sigue igual (UTF-8)' ($pr2.Output -eq 'hola') $pr2.Output
+$runner = New-Object ClamGuard.RealToolRunner
+Check 'RealToolRunner implementa IToolRunner' ($runner -is [ClamGuard.IToolRunner])
+$runLines = New-Object 'System.Collections.Generic.List[string]'
+# onLine llega desde otro hilo: un scriptblock no tiene runspace alli, se usa List.Add.
+$onLine = [Delegate]::CreateDelegate([Action[string]], $runLines, 'Add')
+$pr3 = $runner.Run('cmd.exe', ('/u /c echo ' + $uniText), [Text.Encoding]::Unicode, 30000, [Threading.CancellationToken]::None, $onLine)
+Check 'RealToolRunner pasa cada linea a onLine' ($pr3.ExitCode -eq 0 -and $runLines.Count -eq 1 -and $runLines[0] -eq $uniText) ($runLines -join ' | ')
+Check 'EncodingFor: sfc usa UTF-16LE' ([ClamGuard.RealToolRunner]::EncodingFor('sfc.exe').CodePage -eq 1200)
+Check 'EncodingFor: DISM usa la pagina OEM' ([ClamGuard.RealToolRunner]::EncodingFor('DISM.exe').CodePage -eq [Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+
+$TRS = [ClamGuard.ToolResultStore]
+$whenS = [DateTime]::MinValue; $sumS = $null; $bytesS = [long]0
+Check 'ToolResultStore: sin datos, TryGet = false' (-not $TRS::TryGet('sfc', [ref]$whenS, [ref]$sumS))
+$t1 = [DateTime]::SpecifyKind([DateTime]'2026-12-09T10:20:30', 'Utc')
+$sfcSummary = Es 'Windows no encontr{o} problemas en los archivos del sistema.'
+$TRS::Save('sfc', $t1, $sfcSummary)
+$ok = $TRS::TryGet('sfc', [ref]$whenS, [ref]$sumS)
+Check 'ToolResultStore: guarda y lee (fecha UTC y resumen con tildes)' ($ok -and $whenS -eq $t1 -and $whenS.Kind -eq 'Utc' -and $sumS -eq $sfcSummary) ("$ok $whenS $sumS")
+Check 'ToolResultStore: escribe tools.json' (Test-Path (Join-Path $env:CLAMGUARD_DATA 'tools.json'))
+$t2 = $t1.AddHours(1)
+$TRS::SaveCleanup($t2, [long]123456789012)
+$ok = $TRS::TryGetCleanup([ref]$whenS, [ref]$bytesS)
+Check 'ToolResultStore: limpieza guarda bytes liberados' ($ok -and $whenS -eq $t2 -and $bytesS -eq 123456789012) ("$ok $whenS $bytesS")
+$TRS::Save('dns', $t2, 'x')
+Check 'ToolResultStore: guardar otra clave conserva las demas' ($TRS::TryGet('sfc', [ref]$whenS, [ref]$sumS) -and $sumS -eq $sfcSummary)
+Check 'ToolResultStore: claves conocidas' ((@($TRS::Keys) -join ',') -eq 'cleanup,sfc,dism,chkdsk,defrag,dns,winsock') (@($TRS::Keys) -join ',')
+[IO.File]::WriteAllText([ClamGuard.AppPaths]::ToolResultsFile, '{ esto no es JSON [[[')
+$threw = $false; $ok = $true; $okC = $true
+try { $ok = $TRS::TryGet('sfc', [ref]$whenS, [ref]$sumS); $okC = $TRS::TryGetCleanup([ref]$whenS, [ref]$bytesS) } catch { $threw = $true }
+Check 'ToolResultStore: archivo danado, TryGet = false sin excepcion' (-not $threw -and -not $ok -and -not $okC)
+$TRS::Save('sfc', $t1, $sfcSummary)
+Check 'ToolResultStore: tras un archivo danado se puede volver a guardar' ($TRS::TryGet('sfc', [ref]$whenS, [ref]$sumS) -and $sumS -eq $sfcSummary)
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

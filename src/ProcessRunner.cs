@@ -83,6 +83,8 @@ namespace ClamGuard
         /// <summary>
         /// Ejecuta un proceso sin ventana y captura la salida línea a línea.
         /// Se consideran fin de línea tanto LF como CR (freshclam usa CR para el progreso).
+        /// Sin outputEncoding la salida se lee como UTF-8; con ella, se decodifica
+        /// con esa codificación (sfc.exe escribe UTF-16LE al redirigirse).
         /// </summary>
         public static ProcessResult RunStreaming(
             string exe,
@@ -92,7 +94,8 @@ namespace ClamGuard
             CancellationToken token,
             Action<string, bool> onLine,
             IDictionary<string, string> environment,
-            bool lowPriority = false)
+            bool lowPriority = false,
+            Encoding outputEncoding = null)
         {
             ProcessResult result = new ProcessResult();
             Stopwatch watch = Stopwatch.StartNew();
@@ -128,14 +131,14 @@ namespace ClamGuard
 
                 outThread = new Thread(delegate()
                 {
-                    ReadLines(process.StandardOutput.BaseStream, false, onLine, output, sync);
+                    ReadLines(process.StandardOutput.BaseStream, outputEncoding, false, onLine, output, sync);
                 });
                 outThread.IsBackground = true;
                 outThread.Start();
 
                 errThread = new Thread(delegate()
                 {
-                    ReadLines(process.StandardError.BaseStream, true, onLine, errors, sync);
+                    ReadLines(process.StandardError.BaseStream, outputEncoding, true, onLine, errors, sync);
                 });
                 errThread.IsBackground = true;
                 errThread.Start();
@@ -188,9 +191,14 @@ namespace ClamGuard
             return result;
         }
 
-        private static void ReadLines(Stream stream, bool isError, Action<string, bool> onLine,
+        private static void ReadLines(Stream stream, Encoding encoding, bool isError, Action<string, bool> onLine,
             List<string> tail, object sync)
         {
+            if (encoding != null)
+            {
+                ReadDecodedLines(stream, encoding, isError, onLine, tail, sync);
+                return;
+            }
             try
             {
                 byte[] buffer = new byte[4096];
@@ -228,10 +236,62 @@ namespace ClamGuard
             }
         }
 
+        /// <summary>
+        /// Igual que ReadLines, pero decodificando antes de cortar las líneas: en
+        /// UTF-16 los bytes 0x0A y 0x0D forman parte de otros caracteres.
+        /// </summary>
+        private static void ReadDecodedLines(Stream stream, Encoding encoding, bool isError,
+            Action<string, bool> onLine, List<string> tail, object sync)
+        {
+            try
+            {
+                using (StreamReader reader = new StreamReader(stream, encoding, false, 4096))
+                {
+                    char[] buffer = new char[4096];
+                    StringBuilder pending = new StringBuilder();
+                    while (true)
+                    {
+                        int read = reader.Read(buffer, 0, buffer.Length);
+                        if (read <= 0) break;
+                        for (int i = 0; i < read; i++)
+                        {
+                            char c = buffer[i];
+                            if (c == '\n' || c == '\r')
+                            {
+                                if (pending.Length > 0)
+                                {
+                                    EmitText(pending.ToString(), isError, onLine, tail, sync);
+                                    pending.Length = 0;
+                                }
+                            }
+                            else if (c != '\uFEFF' && c != '\0')
+                            {
+                                pending.Append(c);
+                                if (pending.Length >= MaxLineBytes)
+                                {
+                                    EmitText(pending.ToString(), isError, onLine, tail, sync);
+                                    pending.Length = 0;
+                                }
+                            }
+                        }
+                    }
+                    if (pending.Length > 0) EmitText(pending.ToString(), isError, onLine, tail, sync);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         private static void Emit(MemoryStream pending, bool isError, Action<string, bool> onLine,
             List<string> tail, object sync)
         {
-            string text = Encoding.UTF8.GetString(pending.GetBuffer(), 0, (int)pending.Length);
+            EmitText(Encoding.UTF8.GetString(pending.GetBuffer(), 0, (int)pending.Length), isError, onLine, tail, sync);
+        }
+
+        private static void EmitText(string text, bool isError, Action<string, bool> onLine,
+            List<string> tail, object sync)
+        {
             text = text.TrimEnd();
             if (text.Length > 2000) text = text.Substring(0, 2000) + "...";
             lock (sync)

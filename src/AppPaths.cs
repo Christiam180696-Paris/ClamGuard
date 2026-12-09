@@ -10,7 +10,7 @@ namespace ClamGuard
     public static class AppPaths
     {
         public const string ProductName = "ClamGuard";
-        public const string ProductVersion = "1.2.0";
+        public const string ProductVersion = "1.3.0";
         public const string ServiceName = "ClamGuardResident";
         public const string ServiceDisplayName = "ClamGuard Resident (ClamAV)";
         public const int ClamdPort = 3310;
@@ -65,6 +65,8 @@ namespace ClamGuard
         public static string SettingsFile { get { return Path.Combine(DataRoot, "settings.json"); } }
         public static string StateFile { get { return Path.Combine(DataRoot, "state.json"); } }
         public static string DefenderStateFile { get { return Path.Combine(DataRoot, "defender-state.json"); } }
+        /// <summary>Último resultado de cada herramienta de la página Herramientas.</summary>
+        public static string ToolResultsFile { get { return Path.Combine(DataRoot, "tools.json"); } }
         public static string LogsDir { get { return Path.Combine(DataRoot, "logs"); } }
         public static string DatabaseDir { get { return Path.Combine(DataRoot, "db"); } }
         public static string QuarantineDir { get { return Path.Combine(DataRoot, "quarantine"); } }
