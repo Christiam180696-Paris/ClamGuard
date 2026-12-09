@@ -776,6 +776,19 @@ public class ActionTestPage : ClamGuard.PageBase
             return tcs.Task;
         }, delegate { After = true; });
     }
+    public int WorkRuns;
+    public void RunCounted() { RunAction("Prueba", delegate { WorkRuns++; return System.Threading.Tasks.Task.FromResult(0); }); }
+    public void RunDoneThrows()
+    {
+        RunAction("Prueba", delegate { return System.Threading.Tasks.Task.FromResult(0); },
+            delegate { throw new InvalidOperationException("final"); });
+    }
+    public System.Threading.Tasks.TaskCompletionSource<bool> Pending;
+    public void RunPending()
+    {
+        Pending = new System.Threading.Tasks.TaskCompletionSource<bool>();
+        RunAction("Prueba", delegate { return (System.Threading.Tasks.Task)Pending.Task; });
+    }
     public void Report(bool running, string status) { ReportActionRunning(running, status); }
     protected override void OnActionFailed(Exception ex) { Failures++; }
 }
@@ -821,7 +834,27 @@ Check 'Accion: una tarea que lanza deja la accion terminada y avisa (true, false
 $script:runCalls.Clear()
 try { $ap.RunFaulted() } catch { $runErr = $_.Exception.Message }
 Check 'Accion: una tarea con error deja la accion terminada y ejecuta el final' ($runErr -eq $null -and (-not $ap.ActionRunning) -and ($script:runCalls -join ',') -eq 'True,False' -and $ap.Failures -eq 2 -and $ap.After -and $ap.Enabled) "error=$runErr llamadas=$($script:runCalls -join ',') fallos=$($ap.Failures)"
+$script:runCalls.Clear()
+try { $ap.RunDoneThrows() } catch { $runErr = $_.Exception.Message }
+Check 'Accion: un error al terminar no se escapa y se notifica' ($runErr -eq $null -and (-not $ap.ActionRunning) -and ($script:runCalls -join ',') -eq 'True,False' -and $ap.Failures -eq 3) "error=$runErr llamadas=$($script:runCalls -join ',') fallos=$($ap.Failures)"
+$script:runCalls.Clear()
+$ap.SetAppBusy($true)
+$ap.RunCounted()
+Check 'Accion: con la aplicacion ocupada no empieza ni avisa' ($ap.WorkRuns -eq 0 -and $script:runCalls.Count -eq 0 -and -not $ap.ActionRunning) "trabajo=$($ap.WorkRuns) llamadas=$($script:runCalls -join ',')"
+$ap.SetAppBusy($false)
+$ap.RunCounted()
+Check 'Accion: libre si empieza' ($ap.WorkRuns -eq 1 -and ($script:runCalls -join ',') -eq 'True,False') "trabajo=$($ap.WorkRuns) llamadas=$($script:runCalls -join ',')"
 $ap.Dispose()
+
+# Pagina cerrada en mitad de la accion: la ventana se entera del final igualmente.
+$script:runCalls.Clear()
+$ap2 = New-Object ActionTestPage
+$ap2.ActionRunningHandler = [Action[bool, string]]{ param($running, $status) [void]$script:runCalls.Add("$running") }
+$ap2.RunPending()
+$ap2.Dispose()
+$ap2.Pending.SetResult($true)
+for ($k = 0; $k -lt 20 -and $script:runCalls.Count -lt 2; $k++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+Check 'Accion: con la pagina cerrada se avisa del final' (($script:runCalls -join ',') -eq 'True,False' -and -not $ap2.ActionRunning) "llamadas=$($script:runCalls -join ',')"
 
 Section 'Interfaz: lista y tarjeta de resumen'
 $slv = New-Object ClamGuard.StyledListView
@@ -949,7 +982,7 @@ Check 'Ajustes: ocupado deja abrir la cuarentena' $quarOk
 Check 'Ajustes: ocupado explica en Mantenimiento por que no hay acciones' $noticeOk
 Check 'Ajustes: con una accion del servicio en marcha no se reinicia y se avisa a la ventana' $runOk ($script:actionCalls -join ',')
 Check 'Ajustes: la accion en curso la gestiona PageBase' ([ClamGuard.SettingsPageActions].GetProperty('ActionRunning') -eq $null)
-Check 'SettingsDialog ya no existe'($asm.GetType('ClamGuard.SettingsDialog') -eq $null)
+Check 'SettingsDialog ya no existe' ($asm.GetType('ClamGuard.SettingsDialog') -eq $null)
 
 $getState = [System.Windows.Forms.Control].GetMethod('GetState', [Reflection.BindingFlags]'NonPublic,Instance', $null, [Type[]]@([int]), $null)
 function Test-OwnVisible($c) {
@@ -1111,6 +1144,19 @@ try {
     $setRunningMf.Invoke($sp, @($false, $null))
     Check 'Ventana: una accion del servicio desde Ajustes ocupa la ventana y no deja reiniciar' ($busyDuring -and -not $restartDuring -and $activityDuring -eq 'Deteniendo el servicio residente...') "ocupada=$busyDuring reinicio=$restartDuring actividad=$activityDuring"
     Check 'Ventana: al terminar la accion del servicio la ventana queda libre' ((-not [bool]$busyField.GetValue($mf)) -and $mf.CanRestartNow() -and $mf.Nav.ActivityText -eq '' -and $sp.Enabled)
+
+    # El fin de una accion de pagina solo libera lo que esa accion ocupo.
+    $setBusy.Invoke($mf, @($true, 'Analizando...', $true))
+    $setRunningMf.Invoke($sp, @($false, $null))
+    $busyAfterStray = [bool]$busyField.GetValue($mf)
+    $setBusy.Invoke($mf, @($false, 'Listo.', $false))
+    Check 'Ventana: un fin de accion de pagina sin inicio no libera una operacion de la ventana' $busyAfterStray
+    $setRunningMf.Invoke($sp, @($true, 'Deteniendo el servicio residente...'))
+    $setBusy.Invoke($mf, @($true, 'Analizando...', $true))
+    $setRunningMf.Invoke($sp, @($false, $null))
+    $busyAfterTakeover = [bool]$busyField.GetValue($mf)
+    $setBusy.Invoke($mf, @($false, 'Listo.', $false))
+    Check 'Ventana: si una operacion de la ventana toma el control, el fin de la accion de pagina no la libera' $busyAfterTakeover
 
     $mf.Size = $mf.MinimumSize
     $sp.RemovableToggle.Toggle()

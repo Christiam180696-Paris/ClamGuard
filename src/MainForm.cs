@@ -15,6 +15,11 @@ namespace ClamGuard
         private AppSettings _settings;
         private CancellationTokenSource _operation;
         private bool _busy;
+        // Paginas cuya accion larga tiene ocupada la ventana. Si una operacion de la
+        // propia ventana toma el estado ocupado, se vacia: el fin de esas acciones
+        // ya no libera la ventana.
+        private readonly HashSet<PageBase> _pageActions = new HashSet<PageBase>();
+        private bool _settingBusyForPage;
         private bool _refreshing;
         private bool _allowClose;
 
@@ -773,22 +778,40 @@ namespace ClamGuard
             _pages.Register(key, delegate
             {
                 PageBase page = factory();
-                page.ActionRunningHandler = OnPageActionRunning;
+                page.ActionRunningHandler = delegate(bool running, string status)
+                {
+                    OnPageActionRunning(page, running, status);
+                };
                 return page;
             });
         }
 
-        private void OnPageActionRunning(bool running, string status)
+        /// <summary>
+        /// Solo se libera la ventana que ocupó la acción de esa página: un fin sin
+        /// inicio, o el de una acción cuyo estado ocupado tomó después una operación
+        /// de la ventana, se ignora.
+        /// </summary>
+        private void OnPageActionRunning(PageBase page, bool running, string status)
         {
             if (running)
             {
-                SetBusy(true, status, false);
+                // Con la ventana ya ocupada por otra cosa, la página no se adueña de ella.
+                if (_busy && _pageActions.Count == 0) return;
+                _pageActions.Add(page);
+                SetBusyForPage(true, status);
+                return;
             }
-            else
-            {
-                SetBusy(false, "Listo.", false);
-                RefreshStatusAsync();
-            }
+            if (!_pageActions.Remove(page) || _pageActions.Count > 0) return;
+            if (IsDisposed || Disposing) return;
+            SetBusyForPage(false, "Listo.");
+            RefreshStatusAsync();
+        }
+
+        private void SetBusyForPage(bool busy, string status)
+        {
+            _settingBusyForPage = true;
+            try { SetBusy(busy, status, false); }
+            finally { _settingBusyForPage = false; }
         }
 
         private void OnNavItemClicked(object sender, NavEventArgs e)
@@ -1725,6 +1748,8 @@ namespace ClamGuard
 
         private void SetBusy(bool busy, string status, bool cancellable)
         {
+            // Una operacion de la propia ventana se queda con el estado ocupado.
+            if (!_settingBusyForPage) _pageActions.Clear();
             _busy = busy;
             _btnQuick.Enabled = !busy;
             _btnSignatures.Enabled = !busy;

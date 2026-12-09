@@ -87,7 +87,8 @@ namespace ClamGuard
 
         /// <summary>
         /// Ejecuta una accion larga: avisa al empezar y, pase lo que pase, al
-        /// terminar. Si ya hay una en marcha, no hace nada.
+        /// terminar. Si ya hay una en marcha o la aplicacion esta ocupada con otra
+        /// operacion, no hace nada (ni avisa).
         /// </summary>
         protected void RunAction(string status, Func<Task> work)
         {
@@ -100,7 +101,7 @@ namespace ClamGuard
         /// </summary>
         protected async void RunAction(string status, Func<Task> work, Action done)
         {
-            if (_actionRunning || IsDisposed || work == null) return;
+            if (_actionRunning || _appBusy || IsDisposed || work == null) return;
             ReportActionRunning(true, status);
             try
             {
@@ -112,13 +113,30 @@ namespace ClamGuard
             }
             finally
             {
-                // Con la pagina cerrada (la ventana se esta destruyendo) solo se
-                // limpia el estado: ni la pagina ni la ventana se tocan.
-                if (IsDisposed) _actionRunning = false;
-                else ReportActionRunning(false, null);
+                if (IsDisposed)
+                {
+                    // Pagina cerrada: no se toca, pero la ventana se entera de que la
+                    // accion termino para no quedarse ocupada.
+                    _actionRunning = false;
+                    Action<bool, string> handler = ActionRunningHandler;
+                    if (handler != null)
+                    {
+                        try { handler(false, null); }
+                        catch (Exception ex) { AppLog.Error("Fin de acción de una página cerrada: " + ex.Message); }
+                    }
+                }
+                else
+                {
+                    ReportActionRunning(false, null);
+                }
             }
-            if (done != null && !IsDisposed) done();
+            if (done != null && !IsDisposed)
+            {
+                try { done(); }
+                catch (Exception ex) { OnActionFailed(ex); }
+            }
         }
+
         public virtual bool TrySave() { return true; }
         public virtual void Discard() { }
 
