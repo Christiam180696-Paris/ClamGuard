@@ -733,7 +733,7 @@ namespace ClamGuard
             _nav.AddItem("firewall", Theme.GlyphLock, "Cortafuegos", true);
             _nav.AddItem("quarantine", Theme.GlyphQuarantine, "Cuarentena", true);
             _nav.AddItem("ioc", Theme.GlyphSearch, "IOC", true);
-            _nav.AddItem("audit", Theme.GlyphAudit, "Auditoría", false);
+            _nav.AddItem("audit", Theme.GlyphAudit, "Auditoría", true);
             _nav.AddItem("history", Theme.GlyphHistory, "Historial", false);
             _nav.AddSeparator();
             _nav.AddItem("settings", Theme.GlyphSettings, "Ajustes", true);
@@ -762,6 +762,7 @@ namespace ClamGuard
                 page.IndicatorsChanged = delegate { UpdateIocCount(); };
                 return page;
             });
+            RegisterPage("audit", delegate { return new AuditPage(); });
             RegisterPage("settings", CreateSettingsPage);
 
             // El que rellena va primero para que el menú se acople a la izquierda.
@@ -841,7 +842,6 @@ namespace ClamGuard
             // Estas entradas siguen abriendo su ventana (con su comprobación de _busy).
             switch (e.Key)
             {
-                case "audit": ShowAudit(); break;
                 case "history": ShowHistory(); break;
                 case "about": ShowAbout(); break;
             }
@@ -1774,7 +1774,6 @@ namespace ClamGuard
             _btnQuick.Enabled = !busy;
             _btnSignatures.Enabled = !busy;
             _btnResident.Enabled = !busy;
-            if (_btnAudit != null) _btnAudit.Enabled = !busy;
             _bannerButton.Enabled = !busy;
             _lnkChoose.Enabled = !busy;
             _lnkFolders.Enabled = !busy;
@@ -2459,13 +2458,13 @@ namespace ClamGuard
             NavigateTo("firewall", true);
         }
 
+        /// <summary>
+        /// Muestra la página Auditoría. Se puede visitar aunque haya una operación
+        /// en curso: la página deshabilita entonces sus acciones y lo explica.
+        /// </summary>
         private void ShowAudit()
         {
-            if (_busy) return;
-            using (AuditDialog dialog = new AuditDialog())
-            {
-                dialog.ShowDialog(this);
-            }
+            NavigateTo("audit", true);
         }
 
         private async void CheckUpdates()

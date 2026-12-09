@@ -85,6 +85,9 @@ namespace ClamGuard
         public const string GlyphProcess = "\uE9F5";
         public const string GlyphGlobe = "\uE774";
         public const string GlyphKey = "\uE8D7";
+        public const string GlyphView = "\uE7B3";
+        public const string GlyphEdit = "\uE70F";
+        public const string GlyphPlay = "\uE768";
 
         public static Font Ui(float size, FontStyle style)
         {

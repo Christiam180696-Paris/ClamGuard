@@ -1460,6 +1460,194 @@ try {
     [ClamGuard.L10n]::Load('es-ES')
 }
 
+Section 'Interfaz: pagina Auditoria'
+Check 'AuditDialog ya no existe' ($asm.GetType('ClamGuard.AuditDialog') -eq $null)
+$auTitle = 'Auditor' + [char]0x00ED + 'a de archivos'
+$script:auAsks = New-Object System.Collections.ArrayList
+$auAsk = { param($t, $c, $b, $i) [void]$script:auAsks.Add([string]$t); [System.Windows.Forms.DialogResult]::OK }
+function New-AuditEvent($user, $obj, $mask, $process) {
+    $e = New-Object ClamGuard.AuditEvent
+    $e.Time = Get-Date
+    $e.TimeText = $e.Time.ToString('dd/MM/yyyy HH:mm:ss')
+    $e.User = $user; $e.Object = $obj; $e.Mask = [uint32]$mask; $e.Process = $process
+    return $e
+}
+# Lector de eventos compilado: la pagina lo llama desde otro hilo, donde un
+# bloque de script de PowerShell no se puede ejecutar.
+Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public class AuditEventQueue
+{
+    public List<ClamGuard.AuditEvent> Pending = new List<ClamGuard.AuditEvent>();
+    public int Reads;
+    public List<ClamGuard.AuditEvent> Take(DateTime since)
+    {
+        lock (this) { Reads++; List<ClamGuard.AuditEvent> r = Pending; Pending = new List<ClamGuard.AuditEvent>(); return r; }
+    }
+    public Func<DateTime, List<ClamGuard.AuditEvent>> Reader { get { return Take; } }
+}
+"@
+# Tras Application.DoEvents el hilo se queda con el contexto de sincronizacion
+# por defecto y la continuacion de una accion iria a otro hilo (en la aplicacion,
+# Application.Run mantiene el de Windows Forms): se repone antes de cada accion.
+function Set-UiContext { [System.Threading.SynchronizationContext]::SetSynchronizationContext((New-Object System.Windows.Forms.WindowsFormsSynchronizationContext)) }
+$auParsed = [ClamGuard.Audit]::ParseEvent("2026-12-09T10:00:00.0000000Z`tana`tEQUIPO`tC:\datos\informe.docx`t0x10000`tC:\Windows\explorer.exe")
+Check 'Auditoria: evento por campos (usuario, objeto, accion, proceso)' ($auParsed -ne $null -and $auParsed.User -eq 'EQUIPO\ana' -and $auParsed.Object -eq 'C:\datos\informe.docx' -and $auParsed.Mask -eq 0x10000 -and $auParsed.Process -eq 'C:\Windows\explorer.exe' -and $auParsed.ActionText.StartsWith('Eliminaci')) "accion=$($auParsed.ActionText)"
+$auForm = $null
+try {
+    $auForm = New-Object System.Windows.Forms.Form
+    $auForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+    $au = New-Object ClamGuard.AuditPage
+    $au.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $auForm.Controls.Add($au)
+    foreach ($c in (Get-Descendants $au)) { $null = $c.Handle }
+    $au.Ask = $auAsk
+    $au.IsElevated = [Func[bool]]{ $false }
+    $au.PolicyQuery = [Func[bool]]{ $false }
+    $au.OnPageShown()
+    $auCols = @($au.EventsList.Columns | ForEach-Object { $_.Text })
+    Check 'Auditoria: pagina con titulo, resumen y lista con estilo' ($au -is [ClamGuard.PageBase] -and $au.Title -eq $auTitle -and -not $au.HostScrolls -and $au.Summary -is [ClamGuard.SummaryCard] -and $au.EventsList -is [ClamGuard.StyledListView] -and $au.EventsList.EmptyText.Length -gt 0) "titulo=$($au.Title)"
+    Check 'Auditoria: sin eventos no hay linea de detalle bajo la lista' ($au.EventDetail -eq '' -and -not (Test-OwnVisible $au.EventsList.Parent.Controls[3])) "detalle=$($au.EventDetail)"
+    Check 'Auditoria: columnas de eventos' ($auCols.Count -eq 5 -and $auCols[1] -eq 'Usuario' -and $auCols[4] -eq 'Proceso') ($auCols -join ',')
+    Check 'Auditoria: opciones Lectura, Escritura y Ejecucion activadas como en el dialogo' ($au.ReadSwitch.Checked -and $au.WriteSwitch.Checked -and $au.ExecuteSwitch.Checked -and $au.SelectedRights -eq 'Read,Write,ExecuteFile' -and $au.SelectedAccount -eq 'S-1-1-0' -and $au.UserBox.Items.Count -eq 2) "permisos=$($au.SelectedRights)"
+    $au.ReadSwitch.Checked = $false; $au.WriteSwitch.Checked = $false; $au.ExecuteSwitch.Checked = $false
+    $au.UserBox.SelectedIndex = 1
+    Check 'Auditoria: sin opciones se audita la lectura; usuario actual por nombre' ($au.SelectedRights -eq 'Read' -and $au.SelectedAccount -eq [Environment]::UserName) "permisos=$($au.SelectedRights) cuenta=$($au.SelectedAccount)"
+    $au.ReadSwitch.Checked = $true; $au.WriteSwitch.Checked = $true; $au.ExecuteSwitch.Checked = $true
+    $au.UserBox.SelectedIndex = 0
+
+    # Sin permisos de administrador: aviso en la pagina y el mismo mensaje que el dialogo.
+    Check 'Auditoria: sin permisos el resumen y el aviso lo dicen' ($au.Summary.Pill.Text -eq 'Sin permisos' -and $au.AdminNoticeShown) "pill=$($au.Summary.Pill.Text)"
+    foreach ($b in @($au.EnableButton, $au.DisableButton, $au.ApplyButton, $au.ReadEventsButton)) {
+        $script:auAsks.Clear()
+        $onClick.Invoke($b, @([EventArgs]::Empty))
+        Check "Auditoria: sin permisos '$($b.Text)' avisa y no actua" ((-not $au.ActionRunning) -and $script:auAsks.Count -eq 1 -and $script:auAsks[0] -eq 'Se necesitan permisos de administrador.') "avisos=$($script:auAsks -join ' | ')"
+    }
+
+    $au.IsElevated = [Func[bool]]{ $true }
+    $au.PolicyQuery = [Func[bool]]{ $true }
+    $au.OnPageShown()
+    Check 'Auditoria: activa en verde y sin aviso de permisos' ($au.Summary.Pill.Text -eq 'Activa' -and -not $au.AdminNoticeShown) "pill=$($au.Summary.Pill.Text)"
+    $au.PolicyQuery = [Func[bool]]{ $false }
+    $au.OnPageShown()
+    Check 'Auditoria: desactivada en gris' ($au.Summary.Pill.Text -eq 'Desactivada') "pill=$($au.Summary.Pill.Text)"
+
+    # Ocupado: acciones deshabilitadas con aviso.
+    Check 'Auditoria: libre sin aviso y con acciones' ((-not $au.BusyNoticeShown) -and $au.EnableButton.Enabled -and $au.DisableButton.Enabled -and $au.ApplyButton.Enabled -and $au.ReadEventsButton.Enabled -and $au.BrowseButton.Enabled)
+    $au.SetAppBusy($true)
+    Check 'Auditoria: ocupado deshabilita las acciones y muestra el aviso' ($au.BusyNoticeShown -and -not $au.EnableButton.Enabled -and -not $au.DisableButton.Enabled -and -not $au.ApplyButton.Enabled -and -not $au.ReadEventsButton.Enabled)
+    $script:auAsks.Clear()
+    $onClick.Invoke($au.ApplyButton, @([EventArgs]::Empty))
+    $onClick.Invoke($au.ReadEventsButton, @([EventArgs]::Empty))
+    Check 'Auditoria: ocupado no se actua' ((-not $au.ActionRunning) -and $script:auAsks.Count -eq 0)
+    $au.SetAppBusy($false)
+    Check 'Auditoria: al terminar se habilitan otra vez' ((-not $au.BusyNoticeShown) -and $au.EnableButton.Enabled -and $au.ReadEventsButton.Enabled)
+
+    # Leer eventos ahora: accion de la pagina (ocupa la ventana) y los eventos se listan.
+    $auQueue = New-Object AuditEventQueue
+    $auQueue.Pending.Add((New-AuditEvent 'EQUIPO\ana' 'C:\datos\informe.docx' 0x2 'C:\Windows\explorer.exe'))
+    $auQueue.Pending.Add((New-AuditEvent 'EQUIPO\ana' 'C:\datos\nota.txt' 0x10000 ''))
+    $au.EventReader = $auQueue.Reader
+    $script:auRun = New-Object System.Collections.ArrayList
+    $au.ActionRunningHandler = [Action[bool, string]]{ param($r, $s) [void]$script:auRun.Add($r) }
+    Set-UiContext
+    $onClick.Invoke($au.ReadEventsButton, @([EventArgs]::Empty))
+    $auStarted = $au.ActionRunning
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (($au.ActionRunning -or $au.IsReading) -and $watch.ElapsedMilliseconds -lt 20000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+    $auItems = $au.EventsList.Items
+    Check 'Auditoria: leer eventos ocupa la ventana y lista los eventos' ($auStarted -and (-not $au.ActionRunning) -and $script:auRun.Count -eq 2 -and $auItems.Count -eq 2 -and $auItems[0].SubItems[1].Text -eq 'EQUIPO\ana' -and $auItems[0].SubItems[3].Text -eq 'C:\datos\informe.docx' -and $auItems[0].SubItems[4].Text -eq 'explorer.exe') "filas=$($auItems.Count) avisos=$($script:auRun -join ',')"
+    Check 'Auditoria: el resumen cuenta los eventos leidos' ($au.Summary.Detail.Contains('2') -and $au.EventsStatus.Contains('2')) "detalle=$($au.Summary.Detail) estado=$($au.EventsStatus)"
+    Set-UiContext
+    $onClick.Invoke($au.ReadEventsButton, @([EventArgs]::Empty))
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (($au.ActionRunning -or $au.IsReading) -and $watch.ElapsedMilliseconds -lt 20000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+    Check 'Auditoria: sin eventos nuevos lo dice y conserva la lista' ($au.EventsList.Items.Count -eq 2 -and $au.EventsStatus.Contains('No hay eventos nuevos')) "estado=$($au.EventsStatus)"
+
+    # Lectura automatica (cada minuto): no ocupa la ventana.
+    $auQueue.Pending.Add((New-AuditEvent 'EQUIPO\luis' 'C:\datos\app.exe' 0x20 'C:\Windows\System32\cmd.exe'))
+    $script:auRun.Clear()
+    Set-UiContext
+    $au.PollEvents()
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($au.IsReading -and $watch.ElapsedMilliseconds -lt 20000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+    Check 'Auditoria: la lectura automatica no ocupa la ventana' ($script:auRun.Count -eq 0 -and $au.EventsList.Items.Count -eq 3 -and $au.EventsList.Items[0].SubItems[1].Text -eq 'EQUIPO\luis') "filas=$($au.EventsList.Items.Count) avisos=$($script:auRun.Count)"
+    $au.SetAppBusy($true)
+    $auQueue.Pending.Add((New-AuditEvent 'EQUIPO\luis' 'C:\datos\b.exe' 0x20 ''))
+    $auReads = $auQueue.Reads
+    $au.PollEvents()
+    Check 'Auditoria: ocupado no se leen eventos automaticamente' ((-not $au.IsReading) -and $auQueue.Reads -eq $auReads -and $auQueue.Pending.Count -eq 1)
+    $au.SetAppBusy($false)
+
+    $auForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
+    $auForm.PerformLayout()
+    $auCards = @(Get-Descendants $au | Where-Object { $_ -is [ClamGuard.SectionCard] })
+    $auOverflow = New-Object System.Collections.ArrayList
+    foreach ($card in $auCards) { foreach ($o in (Get-CardOverflow $card)) { [void]$auOverflow.Add($card.Title + ': ' + $o) } }
+    Check 'Auditoria: nada se sale de su tarjeta al 150 %' ($auCards.Count -eq 2 -and $auOverflow.Count -eq 0) ("tarjetas=$($auCards.Count) " + (($auOverflow | Select-Object -First 3) -join ' / '))
+} catch {
+    Check 'Auditoria: las pruebas de la pagina se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($auForm -ne $null) { $auForm.Dispose() }
+}
+
+# Barrido en ingles: ningun texto visible en espanol.
+$auEnForm = $null
+try {
+    [ClamGuard.L10n]::Load('en')
+    $auEnForm = New-Object System.Windows.Forms.Form
+    $auEnForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+    $auEn = New-Object ClamGuard.AuditPage
+    $auEn.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $auEnForm.Controls.Add($auEn)
+    foreach ($c in (Get-Descendants $auEn)) { $null = $c.Handle }
+    [ClamGuard.L10n]::Apply($auEnForm)
+    $auEn.IsElevated = [Func[bool]]{ $false }
+    $auEn.OnPageShown()
+    $auEn.SetAppBusy($true)
+    $spanish = @('Usuario', 'Proceso', 'Lectura', 'Escritura', 'Eventos', 'Activa', 'Desactivada', 'Sin permisos', 'Examinar', 'Fecha y hora')
+    $auUntranslated = New-Object System.Collections.ArrayList
+    $auTexts = New-Object System.Collections.ArrayList
+    foreach ($c in (Get-Descendants $auEn)) {
+        if ($c -is [System.Windows.Forms.TextBoxBase]) { continue }
+        [void]$auTexts.Add([string]$c.Text)
+        if ($c -is [System.Windows.Forms.ComboBox]) { foreach ($it in $c.Items) { [void]$auTexts.Add([string]$it) } }
+        if ($c -is [System.Windows.Forms.ListView]) {
+            [void]$auTexts.Add($c.EmptyText)
+            foreach ($col in $c.Columns) { [void]$auTexts.Add($col.Text) }
+        }
+    }
+    [void]$auTexts.Add($auEn.Subtitle); [void]$auTexts.Add($auEn.Summary.Detail); [void]$auTexts.Add($auEn.Summary.Pill.Text)
+    $auEn.SetAppBusy($false)
+    $auEn.IsElevated = [Func[bool]]{ $true }
+    $auEn.PolicyQuery = [Func[bool]]{ $true }
+    $auEn.OnPageShown()
+    [void]$auTexts.Add($auEn.Summary.Detail); [void]$auTexts.Add($auEn.Summary.Pill.Text)
+    $auEnQueue = New-Object AuditEventQueue
+    $auEnQueue.Pending.Add((New-AuditEvent 'PC\ana' 'C:\x.txt' 0x1 'C:\Windows\notepad.exe'))
+    $auEn.EventReader = $auEnQueue.Reader
+    Set-UiContext
+    $onClick.Invoke($auEn.ReadEventsButton, @([EventArgs]::Empty))
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (($auEn.ActionRunning -or $auEn.IsReading) -and $watch.ElapsedMilliseconds -lt 20000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+    if ($auEn.EventsList.Items.Count -gt 0) {
+        $auEn.EventsList.Items[0].Selected = $true
+        foreach ($s in $auEn.EventsList.Items[0].SubItems) { [void]$auTexts.Add($s.Text) }
+    }
+    [void]$auTexts.Add($auEn.Summary.Detail); [void]$auTexts.Add($auEn.EventsStatus); [void]$auTexts.Add($auEn.EventDetail)
+    foreach ($t in $auTexts) {
+        if ([string]::IsNullOrEmpty($t)) { continue }
+        if ($t.IndexOfAny($accents) -ge 0 -or $spanish -contains $t -or $t.Contains('evento') -or $t.Contains('Carpeta') -or $t.Contains('proceso') -or $t.Contains('Proceso')) { [void]$auUntranslated.Add($t) }
+    }
+    Check 'Auditoria: todo traducido al ingles' ($auUntranslated.Count -eq 0 -and $auTexts.Count -gt 20) ("sin traducir: " + (($auUntranslated | Select-Object -First 4) -join ' / '))
+} catch {
+    Check 'Auditoria: la prueba en ingles se ejecuta sin errores' $false $_.Exception.Message
+} finally {
+    if ($auEnForm -ne $null) { $auEnForm.Dispose() }
+    [ClamGuard.L10n]::Load('es-ES')
+}
+
 Section 'Interfaz: ventana principal'
 $mfType = $asm.GetType('ClamGuard.MainForm')
 $npi = [Reflection.BindingFlags]'NonPublic,Instance'
@@ -1611,6 +1799,25 @@ try {
     $null = $mf.NavigateTo('panel', $true)
     $onClick.Invoke($btnIoc, @([EventArgs]::Empty))
     Check 'Ventana: la tarjeta Buscar IOCs del Panel lleva a la pagina' ($mf.Pages.CurrentKey -eq 'ioc' -and $mf.Nav.SelectedKey -eq 'ioc')
+
+    # Auditoria es una pagina: se visita con una operacion en curso, con las acciones deshabilitadas.
+    $null = $mf.NavigateTo('panel', $true)
+    $aItem = @($mf.Nav.Controls | Where-Object { $_ -is [ClamGuard.NavItem] -and $_.Key -eq 'audit' })[0]
+    $mfType.GetMethod('ShowAudit', $npi).Invoke($mf, @())
+    $apm = $mf.Pages.Current
+    Check 'Ventana: Auditoria se abre como pagina' ($aItem.IsPage -and $apm -is [ClamGuard.AuditPage] -and $mf.Pages.CurrentKey -eq 'audit' -and $mf.Nav.SelectedKey -eq 'audit') "pagina=$($mf.Pages.CurrentKey) menu=$($mf.Nav.SelectedKey)"
+    $null = $mf.NavigateTo('panel', $true)
+    $setBusy.Invoke($mf, @($true, 'Analizando...', $true))
+    $btnAudit = $mfType.GetField('_btnAudit', $npi).GetValue($mf)
+    $auditCardEnabled = $btnAudit.Enabled
+    $onClick.Invoke($btnAudit, @([EventArgs]::Empty))
+    $aBusyOk = $mf.Pages.CurrentKey -eq 'audit' -and $apm.BusyNoticeShown -and -not $apm.ApplyButton.Enabled -and -not $apm.EnableButton.Enabled -and -not $apm.ReadEventsButton.Enabled
+    $setBusy.Invoke($mf, @($false, 'Listo.', $false))
+    Check 'Ventana: ocupado la tarjeta Abrir auditoria lleva a la pagina con el aviso' ($auditCardEnabled -and $aBusyOk) "tarjeta=$auditCardEnabled pagina=$($mf.Pages.CurrentKey)"
+    Check 'Ventana: al terminar Auditoria habilita sus acciones' ((-not $apm.BusyNoticeShown) -and $apm.ApplyButton.Enabled)
+    $null = $mf.NavigateTo('panel', $true)
+    $onClick.Invoke($btnAudit, @([EventArgs]::Empty))
+    Check 'Ventana: la tarjeta Abrir auditoria del Panel lleva a la pagina' ($mf.Pages.CurrentKey -eq 'audit' -and $mf.Nav.SelectedKey -eq 'audit')
 
     # Cuarentena es una pagina: se visita y funciona tambien con una operacion en curso.
     $null = $mf.NavigateTo('panel', $true)

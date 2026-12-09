@@ -135,6 +135,7 @@ namespace ClamGuard
                 saved += ShootFirewall(form, outDir, suffix);
                 saved += ShootQuarantine(form, outDir, suffix);
                 saved += ShootIoc(form, outDir, suffix);
+                saved += ShootAudit(form, outDir, suffix);
             }
             finally
             {
@@ -319,6 +320,68 @@ namespace ClamGuard
             catch (UnauthorizedAccessException) { }
             IocStore.InvalidateCache();
             return saved;
+        }
+
+        /// <summary>
+        /// Pagina Auditoria sin permisos de administrador (como se ejecuta el arnes),
+        /// con permisos simulados (desactivada y sin eventos; activa con eventos de
+        /// ejemplo) y con otra operacion en curso. No se consulta ni cambia la
+        /// auditoria de Windows: los permisos, la directiva y los eventos son simulados.
+        /// </summary>
+        private static int ShootAudit(MainForm form, string outDir, string suffix)
+        {
+            int saved = 0;
+            form.NavigateTo("audit", false);
+            AuditPage page = form.Pages.Current as AuditPage;
+            if (page == null) throw new InvalidOperationException("No se abrio la pagina Auditoria.");
+            page.IsElevated = delegate { return false; };
+            page.OnPageShown();
+            Pump(400);
+            Save(form, outDir, "auditoria-sinpermisos-" + suffix); saved++;
+
+            page.IsElevated = delegate { return true; };
+            page.PolicyQuery = delegate { return false; };
+            page.OnPageShown();
+            Pump(300);
+            Save(form, outDir, "auditoria-vacia-" + suffix); saved++;
+
+            page.PolicyQuery = delegate { return true; };
+            page.PathBox.Text = @"C:\Users\Ana\Documentos\Contratos";
+            page.ExecuteSwitch.Checked = false;
+            page.OnPageShown();
+            DateTime now = DateTime.Now;
+            List<AuditEvent> events = new List<AuditEvent>();
+            events.Add(SampleEvent(now.AddMinutes(-1), @"EQUIPO\ana", @"C:\Users\Ana\Documentos\Contratos\alquiler_2026.pdf", 0x1, @"C:\Program Files\Adobe\Acrobat DC\Acrobat\Acrobat.exe"));
+            events.Add(SampleEvent(now.AddMinutes(-3), @"EQUIPO\ana", @"C:\Users\Ana\Documentos\Contratos\notas.docx", 0x2, @"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE"));
+            events.Add(SampleEvent(now.AddMinutes(-7), @"EQUIPO\invitado", @"C:\Users\Ana\Documentos\Contratos\nominas.xlsx", 0x10000, @"C:\Windows\explorer.exe"));
+            events.Add(SampleEvent(now.AddMinutes(-12), @"NT AUTHORITY\SYSTEM", @"C:\Users\Ana\Documentos\Contratos", 0x1, @"C:\Windows\System32\SearchIndexer.exe"));
+            events.Add(SampleEvent(now.AddMinutes(-15), @"EQUIPO\ana", @"C:\Users\Ana\Documentos\Contratos\copia.bat", 0x20, @"C:\Windows\System32\cmd.exe"));
+            page.AddEvents(events);
+            if (page.EventsList.Items.Count > 1)
+            {
+                page.EventsList.Items[1].Selected = true;
+                page.EventsList.Items[1].Focused = true;
+            }
+            Pump(400);
+            Save(form, outDir, "auditoria-eventos-" + suffix); saved++;
+
+            page.SetAppBusy(true);
+            Pump(200);
+            Save(form, outDir, "auditoria-ocupado-" + suffix); saved++;
+            page.SetAppBusy(false);
+            return saved;
+        }
+
+        private static AuditEvent SampleEvent(DateTime time, string user, string obj, uint mask, string process)
+        {
+            AuditEvent e = new AuditEvent();
+            e.Time = time;
+            e.TimeText = time.ToString("dd/MM/yyyy HH:mm:ss");
+            e.User = user;
+            e.Object = obj;
+            e.Mask = mask;
+            e.Process = process;
+            return e;
         }
 
         private static IocMatch SampleMatch(string type, string indicator, string location, string source)

@@ -180,13 +180,26 @@ namespace ClamGuard
         }
 
         /// <summary>
-        /// Lee los eventos 4663 (acceso a objetos) desde la fecha indicada. Se
-        /// usan los campos del evento, que no dependen del idioma de Windows:
-        /// 1 = usuario, 2 = dominio, 6 = objeto, 9 = máscara de acceso, 11 = proceso.
+        /// Lee los eventos 4663 (acceso a objetos) desde la fecha indicada, como
+        /// frases legibles.
         /// </summary>
         public static List<string> ReadRecentEvents(int maxEvents, DateTime sinceUtc)
         {
             List<string> result = new List<string>();
+            foreach (AuditEvent e in ReadRecentEventRecords(maxEvents, sinceUtc))
+                result.Add(ToReadable(e));
+            return result;
+        }
+
+        /// <summary>
+        /// Lee los eventos 4663 (acceso a objetos) desde la fecha indicada, del mas
+        /// reciente al mas antiguo. Se usan los campos del evento, que no dependen
+        /// del idioma de Windows: 1 = usuario, 2 = dominio, 6 = objeto,
+        /// 9 = máscara de acceso, 11 = proceso.
+        /// </summary>
+        public static List<AuditEvent> ReadRecentEventRecords(int maxEvents, DateTime sinceUtc)
+        {
+            List<AuditEvent> result = new List<AuditEvent>();
             try
             {
                 if (maxEvents < 1) maxEvents = 1;
@@ -210,8 +223,8 @@ namespace ClamGuard
                 for (int i = 0; i < lines.Count; i++)
                 {
                     if (string.IsNullOrEmpty(lines[i])) continue;
-                    string readable = ToReadable(lines[i]);
-                    if (readable != null) result.Add(readable);
+                    AuditEvent parsed = ParseEvent(lines[i]);
+                    if (parsed != null) result.Add(parsed);
                 }
             }
             catch { }
@@ -220,26 +233,45 @@ namespace ClamGuard
 
         /// <summary>
         /// Convierte una línea «fecha\tusuario\tdominio\tobjeto\tmáscara\tproceso»
-        /// en una frase legible.
+        /// en un evento; null si la línea no tiene todos los campos.
         /// </summary>
-        public static string ToReadable(string line)
+        public static AuditEvent ParseEvent(string line)
         {
             if (string.IsNullOrEmpty(line)) return null;
             string[] f = line.Split('\t');
             if (f.Length < 6) return null;
-            string time = f[0];
+            AuditEvent e = new AuditEvent();
+            e.TimeText = f[0];
             DateTime parsed;
             if (DateTime.TryParse(f[0], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out parsed))
-                time = parsed.ToLocalTime().ToString("dd/MM/yyyy HH:mm:ss");
+            {
+                e.Time = parsed.ToLocalTime();
+                e.TimeText = e.Time.ToString("dd/MM/yyyy HH:mm:ss");
+            }
             string user = string.IsNullOrEmpty(f[2]) ? f[1] : f[2] + "\\" + f[1];
             if (string.IsNullOrEmpty(user.Trim('\\'))) user = "?";
-            string obj = string.IsNullOrEmpty(f[3]) ? "?" : f[3];
-            string process = f[5];
-            string action = DescribeMask(ParseMask(f[4]));
+            e.User = user;
+            e.Object = string.IsNullOrEmpty(f[3]) ? "?" : f[3];
+            e.Mask = ParseMask(f[4]);
+            e.Process = f[5] ?? string.Empty;
+            return e;
+        }
 
+        /// <summary>
+        /// Convierte una línea «fecha\tusuario\tdominio\tobjeto\tmáscara\tproceso»
+        /// en una frase legible.
+        /// </summary>
+        public static string ToReadable(string line)
+        {
+            return ToReadable(ParseEvent(line));
+        }
+
+        public static string ToReadable(AuditEvent e)
+        {
+            if (e == null) return null;
             // Plantillas completas para que la frase se pueda traducir entera.
-            string text = L10n.T("{0} - El usuario {1} {2} {3}", time, user, L10n.T(action), obj);
-            if (!string.IsNullOrEmpty(process)) text += L10n.T(" (proceso: {0})", process);
+            string text = L10n.T("{0} - El usuario {1} {2} {3}", e.TimeText, e.User, L10n.T(DescribeMask(e.Mask)), e.Object);
+            if (!string.IsNullOrEmpty(e.Process)) text += L10n.T(" (proceso: {0})", e.Process);
             return text;
         }
 
@@ -265,5 +297,41 @@ namespace ClamGuard
             if ((mask & 0x1) != 0) return "accedió (lectura) a";                // ReadData
             return "accedió a";
         }
+
+        /// <summary>Tipo de acceso según la máscara (para la columna Acción).</summary>
+        public static string DescribeMaskShort(uint mask)
+        {
+            if ((mask & 0x10000) != 0) return "Eliminación";
+            if ((mask & 0x40000) != 0 || (mask & 0x80000) != 0) return "Cambio de permisos";
+            if ((mask & 0x2) != 0 || (mask & 0x4) != 0) return "Creación o modificación";
+            if ((mask & 0x20) != 0) return "Ejecución";
+            if ((mask & 0x1) != 0) return "Lectura";
+            return "Acceso";
+        }
+    }
+
+    /// <summary>Un acceso a archivo registrado por Windows (evento 4663).</summary>
+    public sealed class AuditEvent
+    {
+        /// <summary>Hora local del evento (MinValue si no se pudo leer).</summary>
+        public DateTime Time { get; set; }
+
+        /// <summary>Hora como texto «dd/MM/yyyy HH:mm:ss» (o el texto original).</summary>
+        public string TimeText { get; set; }
+
+        /// <summary>DOMINIO\usuario.</summary>
+        public string User { get; set; }
+
+        /// <summary>Archivo o carpeta.</summary>
+        public string Object { get; set; }
+
+        /// <summary>Máscara de acceso del evento.</summary>
+        public uint Mask { get; set; }
+
+        /// <summary>Ruta del proceso que hizo el acceso (puede estar vacía).</summary>
+        public string Process { get; set; }
+
+        /// <summary>Tipo de acceso, traducido.</summary>
+        public string ActionText { get { return L10n.T(Audit.DescribeMaskShort(Mask)); } }
     }
 }
