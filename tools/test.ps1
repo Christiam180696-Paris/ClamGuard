@@ -714,6 +714,23 @@ $card2 = New-Object ClamGuard.SectionCard 'Seccion', 'Texto'
 $host700.Controls.Add($card2); $host700.PerformLayout()
 Check 'Tarjeta ocupa el ancho del contenedor' ($card2.Width -eq ($host700.ClientSize.Width - 20)) "$($card2.Width) vs $($host700.ClientSize.Width)"
 
+Section 'Interfaz: menu lateral'
+$nav = New-Object ClamGuard.NavSidebar
+$null = $nav.AddItem('panel', [ClamGuard.Theme]::GlyphShield, 'Panel', $true)
+$null = $nav.AddItem('firewall', [ClamGuard.Theme]::GlyphLock, 'Cortafuegos', $false)
+$nav.AddSeparator()
+$null = $nav.AddItem('settings', [ClamGuard.Theme]::GlyphSettings, 'Ajustes', $true)
+$clicks = New-Object System.Collections.ArrayList
+$nav.add_ItemClicked({ param($s, $e) [void]$clicks.Add("$($e.Key):$($e.IsPage)") })
+$nav.Select('panel')
+$nav.PerformClick('settings')
+Check 'Clic avisa con la clave' ($clicks -contains 'settings:True')
+Check 'Clic no cambia la seleccion por si solo' ($nav.SelectedKey -eq 'panel')
+$nav.Select('settings')
+Check 'Select cambia la seleccion' ($nav.SelectedKey -eq 'settings')
+$nav.Select('firewall')
+Check 'Una entrada de ventana no se selecciona' ($nav.SelectedKey -eq 'settings')
+
 Section 'Anti-ransomware: ajustes'
 $s = New-Object ClamGuard.AppSettings
 Check 'Anti-ransomware activado por defecto' ($s.AntiRansomwareEnabled -eq $true)
