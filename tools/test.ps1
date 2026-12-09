@@ -686,6 +686,22 @@ Check 'Estado del motor descrito para la interfaz' ([ClamGuard.EngineHealth]::De
 $st2.EngineStatus = 'ok'
 Check 'Motor correcto sin aviso' ([ClamGuard.EngineHealth]::Describe($st2) -eq $null)
 
+Section 'Interfaz: controles'
+$t = New-Object ClamGuard.ToggleSwitch
+$changed = 0; $t.add_CheckedChanged({ $script:changed++ })
+Check 'Interruptor empieza apagado' (-not $t.Checked)
+$t.Toggle()
+Check 'Interruptor se enciende y avisa' ($t.Checked -and $script:changed -eq 1)
+$t.Enabled = $false; $t.Toggle()
+Check 'Interruptor deshabilitado no cambia' ($t.Checked -and $script:changed -eq 1)
+$row = New-Object ClamGuard.SettingRow 'Titulo', 'Descripcion larga que debe partirse en varias lineas sin meterse debajo del control', (New-Object ClamGuard.ToggleSwitch)
+$row.Width = 500; $row.PerformLayout()
+Check 'Fila: el texto no invade el control' ($row.DescriptionLabel.Right -le $row.Editor.Left) "$($row.DescriptionLabel.Right) > $($row.Editor.Left)"
+Check 'Fila: el control queda dentro' ($row.Editor.Right -le $row.Width)
+$card = New-Object ClamGuard.SectionCard 'Seccion', 'Texto'
+$card.Width = 600; $card.AddRow($row); $card.PerformLayout()
+Check 'Tarjeta crece con sus filas' ($card.Height -ge $row.Height) "$($card.Height) < $($row.Height)"
+
 Section 'Anti-ransomware: ajustes'
 $s = New-Object ClamGuard.AppSettings
 Check 'Anti-ransomware activado por defecto' ($s.AntiRansomwareEnabled -eq $true)
