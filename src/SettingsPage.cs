@@ -23,13 +23,6 @@ namespace ClamGuard
         public Action Saved { get; set; }
         public Action CheckUpdates { get; set; }
         public Action RequestUninstall { get; set; }
-
-        /// <summary>
-        /// Una accion larga de la pagina (iniciar, detener o desinstalar el servicio)
-        /// empieza (true, con el texto de estado) o termina (false): la ventana
-        /// principal se marca ocupada mientras tanto.
-        /// </summary>
-        public Action<bool, string> ActionRunning { get; set; }
     }
 
     /// <summary>
@@ -54,7 +47,6 @@ namespace ClamGuard
         private string _snapshot;
         private bool _loading;
         private bool _layingOut;
-        private bool _actionRunning;
         private int _engineQuery;
 
         // General
@@ -222,9 +214,6 @@ namespace ClamGuard
         // Tambien para pruebas
         public SectionCard MaintenanceCard { get { return _maintenanceCard; } }
 
-        /// <summary>Hay una accion larga de la pagina en marcha (por ejemplo, detener el servicio).</summary>
-        public bool ActionRunning { get { return _actionRunning; } }
-
         public override bool HostScrolls { get { return false; } }
 
         /// <summary>
@@ -245,12 +234,6 @@ namespace ClamGuard
         public override bool IsDirty
         {
             get { return _snapshot != null && !string.Equals(_snapshot, CaptureState(), StringComparison.Ordinal); }
-        }
-
-        /// <summary>No se reinicia con cambios sin guardar ni con una accion del servicio en marcha.</summary>
-        public override bool SafeToRestart
-        {
-            get { return !IsDirty && !_actionRunning; }
         }
 
         public override void SetAppBusy(bool busy)
@@ -737,55 +720,41 @@ namespace ClamGuard
         }
 
         // Arrancar el servicio puede tardar hasta 2 minutos: se hace fuera del hilo
-        // de la interfaz para que la ventana no deje de responder.
-        /// <summary>
-        /// Marca el inicio o el fin de una accion larga del servicio: la pagina se
-        /// deshabilita, no se permite reiniciar y la ventana principal queda ocupada
-        /// (no deja empezar un analisis y el menu lateral muestra la accion).
-        /// </summary>
-        private void SetActionRunning(bool running, string status)
+        // de la interfaz para que la ventana no deje de responder. RunAction (PageBase)
+        // deshabilita la pagina, impide reiniciar y deja la ventana principal ocupada
+        // (no deja empezar un analisis y el menu lateral muestra la accion).
+        private void ServiceAction(bool start)
         {
-            _actionRunning = running;
-            UseWaitCursor = running;
-            Enabled = !running;
-            Action<bool, string> notify = _actions.ActionRunning;
-            if (notify != null) notify(running, status);
-        }
-
-        private async void ServiceAction(bool start)
-        {
-            if (_actionRunning || AppBusy) return;
-            SetActionRunning(true, start ? "Iniciando el servicio residente…" : "Deteniendo el servicio residente…");
+            if (ActionRunning || AppBusy) return;
             string error = string.Empty;
             bool ok = false;
-            try
+            RunAction(start ? "Iniciando el servicio residente…" : "Deteniendo el servicio residente…", async delegate
             {
-                ok = await Task.Run(delegate
+                try
                 {
-                    string e;
-                    bool r = start ? ResidentService.Start(out e) : ResidentService.Stop(out e);
-                    error = e;
-                    return r;
-                });
-            }
-            catch (Exception ex)
+                    ok = await Task.Run(delegate
+                    {
+                        string e;
+                        bool r = start ? ResidentService.Start(out e) : ResidentService.Stop(out e);
+                        error = e;
+                        return r;
+                    });
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                }
+            }, delegate
             {
-                error = ex.Message;
-            }
-            if (IsDisposed)
-            {
-                _actionRunning = false;
-                return;
-            }
-            SetActionRunning(false, null);
-            if (!ok && !string.IsNullOrEmpty(error))
-                AskUser(error, "Servicio residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            UpdateServiceState();
+                if (!ok && !string.IsNullOrEmpty(error))
+                    AskUser(error, "Servicio residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                UpdateServiceState();
+            });
         }
 
-        private async void Uninstall_Click(object sender, EventArgs e)
+        private void Uninstall_Click(object sender, EventArgs e)
         {
-            if (_actionRunning || AppBusy) return;
+            if (ActionRunning || AppBusy) return;
             if (ResidentService.GetState() == ResidentState.NotInstalled)
             {
                 AskUser("El servicio residente no está instalado.", "Desinstalar",
@@ -799,32 +768,30 @@ namespace ClamGuard
                 "Desinstalar protección residente", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (confirm != DialogResult.Yes) return;
 
-            SetActionRunning(true, "Desinstalando el servicio residente…");
             string error = string.Empty;
             bool ok = false;
-            try
+            RunAction("Desinstalando el servicio residente…", async delegate
             {
-                ok = await Task.Run(delegate
+                try
                 {
-                    string err;
-                    bool r = ResidentService.Uninstall(out err);
-                    error = err;
-                    return r;
-                });
-            }
-            catch (Exception ex)
+                    ok = await Task.Run(delegate
+                    {
+                        string err;
+                        bool r = ResidentService.Uninstall(out err);
+                        error = err;
+                        return r;
+                    });
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                }
+            }, delegate
             {
-                error = ex.Message;
-            }
-            if (IsDisposed)
-            {
-                _actionRunning = false;
-                return;
-            }
-            SetActionRunning(false, null);
-            if (!ok)
-                AskUser(error, "Desinstalar", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            UpdateServiceState();
+                if (!ok)
+                    AskUser(error, "Desinstalar", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                UpdateServiceState();
+            });
         }
 
         /// <summary>

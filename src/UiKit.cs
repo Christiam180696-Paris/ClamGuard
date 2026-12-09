@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace ClamGuard
@@ -464,6 +465,439 @@ namespace ClamGuard
                 return;
             }
             base.OnMouseWheel(e);
+        }
+    }
+
+    /// <summary>
+    /// Lista en detalles con el estilo de la aplicacion: sin borde, cabeceras
+    /// planas, filas de 32 px logicos, seleccion suave y un texto centrado
+    /// (EmptyText) cuando no hay elementos.
+    /// </summary>
+    public class StyledListView : ListView
+    {
+        private const int WM_PAINT = 0x000F;
+        private const int WM_PRINT = 0x0317;
+        private const int WM_PRINTCLIENT = 0x0318;
+        private const int LVM_GETHEADER = 0x101F;
+        private const int HDM_GETITEMCOUNT = 0x1200;
+        private const int HDM_GETITEMRECT = 0x1207;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref RECT lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+
+        private readonly ImageList _rowHeight;
+        private readonly Font _headerFont;
+        private string _emptyText = string.Empty;
+        private bool _emptyShown;
+        private ListViewItem _hot;
+        private HeaderSkin _headerSkin;
+
+        public StyledListView()
+        {
+            View = View.Details;
+            FullRowSelect = true;
+            BorderStyle = BorderStyle.None;
+            HideSelection = false;
+            OwnerDraw = true;
+            DoubleBuffered = true;
+            BackColor = Theme.Surface;
+            ForeColor = Theme.TextPrimary;
+            Font = Theme.Ui(9f, FontStyle.Regular);
+            _headerFont = Theme.Ui(9f, FontStyle.Bold);
+            // La altura de fila de un ListView la marca la lista de imagenes pequenas.
+            _rowHeight = new ImageList();
+            _rowHeight.ImageSize = new Size(1, Px(32));
+            SmallImageList = _rowHeight;
+        }
+
+        /// <summary>Texto que se muestra centrado cuando la lista no tiene elementos.</summary>
+        public string EmptyText
+        {
+            get { return _emptyText; }
+            set { _emptyText = value ?? string.Empty; Invalidate(); }
+        }
+
+        private static int Px(int value)
+        {
+            return (int)Math.Round(value * Theme.DpiScale);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_headerSkin != null) _headerSkin.ReleaseHandle();
+                _headerSkin = null;
+                _rowHeight.Dispose();
+                _headerFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            IntPtr header = SendMessage(Handle, LVM_GETHEADER, IntPtr.Zero, IntPtr.Zero);
+            if (header != IntPtr.Zero)
+            {
+                _headerSkin = new HeaderSkin(this);
+                _headerSkin.AssignHandle(header);
+            }
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            if (_headerSkin != null) _headerSkin.ReleaseHandle();
+            _headerSkin = null;
+            base.OnHandleDestroyed(e);
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (Items.Count == 0) Invalidate();
+        }
+
+        private static TextFormatFlags Align(HorizontalAlignment align)
+        {
+            TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+            if (align == HorizontalAlignment.Right) flags |= TextFormatFlags.Right;
+            else if (align == HorizontalAlignment.Center) flags |= TextFormatFlags.HorizontalCenter;
+            return flags;
+        }
+
+        private void PaintHeaderBackground(Graphics g, Rectangle bounds)
+        {
+            using (SolidBrush brush = new SolidBrush(Theme.Surface)) g.FillRectangle(brush, bounds);
+            using (Pen pen = new Pen(Theme.Border))
+                g.DrawLine(pen, bounds.Left, bounds.Bottom - 1, bounds.Right, bounds.Bottom - 1);
+        }
+
+        protected override void OnDrawColumnHeader(DrawListViewColumnHeaderEventArgs e)
+        {
+            PaintHeaderBackground(e.Graphics, e.Bounds);
+            Rectangle text = new Rectangle(e.Bounds.X + Px(8), e.Bounds.Y, Math.Max(0, e.Bounds.Width - Px(16)), e.Bounds.Height);
+            HorizontalAlignment align = e.Header != null ? e.Header.TextAlign : HorizontalAlignment.Left;
+            string caption = e.Header != null ? e.Header.Text : string.Empty;
+            TextRenderer.DrawText(e.Graphics, caption, _headerFont, text, Theme.TextSecondary, Align(align));
+        }
+
+        protected override void OnDrawItem(DrawListViewItemEventArgs e)
+        {
+            // Fondo de toda la fila; el texto lo pone OnDrawSubItem.
+            Color back = e.Item.Selected ? Theme.AccentSoft : e.Item.BackColor;
+            using (SolidBrush brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, e.Bounds);
+            using (Pen pen = new Pen(Theme.Border))
+                e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+        }
+
+        protected override void OnDrawSubItem(DrawListViewSubItemEventArgs e)
+        {
+            Rectangle bounds = e.Bounds;
+            // La subcelda 0 recibe el ancho de toda la fila: se limita a su columna.
+            if (e.ColumnIndex == 0 && e.Header != null) bounds.Width = e.Header.Width;
+            bool selected = e.Item.Selected;
+            bool itemStyle = e.Item.UseItemStyleForSubItems || e.SubItem == null;
+            Color back = selected ? Theme.AccentSoft : (itemStyle ? e.Item.BackColor : e.SubItem.BackColor);
+            Color fore = selected ? Theme.TextPrimary : (itemStyle ? e.Item.ForeColor : e.SubItem.ForeColor);
+            Font font = itemStyle ? e.Item.Font : e.SubItem.Font;
+            using (SolidBrush brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, bounds);
+            using (Pen pen = new Pen(Theme.Border))
+                e.Graphics.DrawLine(pen, bounds.Left, bounds.Bottom - 1, bounds.Right, bounds.Bottom - 1);
+            Rectangle text = new Rectangle(bounds.X + Px(8), bounds.Y, Math.Max(0, bounds.Width - Px(16)), bounds.Height - 1);
+            HorizontalAlignment align = e.Header != null ? e.Header.TextAlign : HorizontalAlignment.Left;
+            string value = e.SubItem != null ? e.SubItem.Text : e.Item.Text;
+            TextRenderer.DrawText(e.Graphics, value, font ?? Font, text, fore, Align(align));
+        }
+
+        // Con FullRowSelect y dibujo propio, al pasar el raton la lista repinta
+        // solo la primera celda: se repinta la fila entera para no dejar restos.
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            ListViewItem item = GetItemAt(e.X, e.Y);
+            if (item == _hot) return;
+            if (_hot != null && _hot.ListView == this) Invalidate(_hot.Bounds);
+            _hot = item;
+            if (item != null) Invalidate(item.Bounds);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hot != null && _hot.ListView == this) Invalidate(_hot.Bounds);
+            _hot = null;
+        }
+
+        protected override void OnItemSelectionChanged(ListViewItemSelectionChangedEventArgs e)
+        {
+            base.OnItemSelectionChanged(e);
+            if (e.Item != null && e.Item.ListView == this) Invalidate(e.Item.Bounds);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg == WM_PRINTCLIENT && m.WParam != IntPtr.Zero && Items.Count == 0 && _emptyText.Length > 0)
+            {
+                // DrawToBitmap (capturas) pinta por WM_PRINTCLIENT, no por WM_PAINT.
+                using (Graphics g = Graphics.FromHdc(m.WParam)) PaintEmptyText(g);
+                return;
+            }
+            if (m.Msg != WM_PAINT || !IsHandleCreated) return;
+            if (Items.Count == 0 && _emptyText.Length > 0)
+            {
+                using (Graphics g = CreateGraphics()) PaintEmptyText(g);
+                _emptyShown = true;
+            }
+            else if (_emptyShown)
+            {
+                // Al anadir el primer elemento la lista solo repinta su fila: se borra el aviso.
+                _emptyShown = false;
+                Invalidate();
+            }
+        }
+
+        private int HeaderHeight()
+        {
+            if (HeaderStyle == ColumnHeaderStyle.None || Columns.Count == 0) return 0;
+            IntPtr header = SendMessage(Handle, LVM_GETHEADER, IntPtr.Zero, IntPtr.Zero);
+            if (header == IntPtr.Zero) return 0;
+            RECT rect;
+            if (!GetClientRect(header, out rect)) return 0;
+            return Math.Max(0, rect.Bottom - rect.Top);
+        }
+
+        private void PaintEmptyText(Graphics g)
+        {
+            int top = HeaderHeight();
+            Rectangle area = new Rectangle(Px(16), top + Px(16), ClientSize.Width - Px(32), ClientSize.Height - top - Px(32));
+            if (area.Width <= 0 || area.Height <= 0) return;
+            TextRenderer.DrawText(g, _emptyText, Font, area, Theme.TextSecondary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+        }
+
+        /// <summary>
+        /// La zona de la cabecera a la derecha de la ultima columna la pinta el
+        /// tema del sistema: se repinta plana como el resto.
+        /// </summary>
+        private sealed class HeaderSkin : NativeWindow
+        {
+            private readonly StyledListView _owner;
+
+            public HeaderSkin(StyledListView owner)
+            {
+                _owner = owner;
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                if (Handle == IntPtr.Zero) return;
+                if (m.Msg == WM_PAINT)
+                {
+                    using (Graphics g = Graphics.FromHwnd(Handle)) PaintRest(g);
+                }
+                else if ((m.Msg == WM_PRINT || m.Msg == WM_PRINTCLIENT) && m.WParam != IntPtr.Zero)
+                {
+                    using (Graphics g = Graphics.FromHdc(m.WParam)) PaintRest(g);
+                }
+            }
+
+            private void PaintRest(Graphics g)
+            {
+                RECT client;
+                if (!GetClientRect(Handle, out client)) return;
+                int count = (int)SendMessage(Handle, HDM_GETITEMCOUNT, IntPtr.Zero, IntPtr.Zero);
+                int right = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    RECT item = new RECT();
+                    if (SendMessage(Handle, HDM_GETITEMRECT, (IntPtr)i, ref item) != IntPtr.Zero)
+                        right = Math.Max(right, item.Right);
+                }
+                if (right >= client.Right) return;
+                Rectangle rest = new Rectangle(right, 0, client.Right - right, client.Bottom - client.Top);
+                _owner.PaintHeaderBackground(g, rest);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Tarjeta de resumen de una pagina: icono, titulo, detalle, una pildora de
+    /// estado y, a la derecha, los botones de la pagina (Actions).
+    /// </summary>
+    public class SummaryCard : CardPanel
+    {
+        private readonly IconBadge _badge;
+        private readonly Label _title;
+        private readonly Label _detail;
+        private readonly StatusPill _pill;
+        private readonly FlowLayoutPanel _actions;
+        private bool _layingOut;
+
+        public SummaryCard(string glyph, Color badge, Color glyphColor)
+        {
+            FillColor = Theme.Surface;
+            BackColor = Theme.Background;
+            Dock = DockStyle.Top;
+
+            _badge = new IconBadge();
+            _badge.Glyph = glyph;
+            _badge.BadgeColor = badge;
+            _badge.GlyphColor = glyphColor;
+            _badge.BackColor = Theme.Surface;
+
+            _title = new Label();
+            _title.AutoSize = false;
+            _title.AutoEllipsis = true;
+            _title.Font = Theme.Ui(13f, FontStyle.Bold);
+            _title.ForeColor = Theme.TextPrimary;
+            _title.BackColor = Theme.Surface;
+            _title.TextAlign = ContentAlignment.MiddleLeft;
+
+            _detail = new Label();
+            _detail.AutoSize = false;
+            _detail.Font = Theme.Ui(9.5f, FontStyle.Regular);
+            _detail.ForeColor = Theme.TextSecondary;
+            _detail.BackColor = Theme.Surface;
+
+            _pill = new StatusPill();
+            _pill.BackColor = Theme.Surface;
+            _pill.Visible = false;
+            _pill.TextChanged += delegate { PerformLayout(); };
+
+            _actions = new FlowLayoutPanel();
+            _actions.AutoSize = true;
+            _actions.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            _actions.WrapContents = false;
+            _actions.FlowDirection = FlowDirection.LeftToRight;
+            _actions.BackColor = Theme.Surface;
+            _actions.Margin = Padding.Empty;
+            _actions.Padding = Padding.Empty;
+            _actions.ControlAdded += delegate { PerformLayout(); };
+            _actions.ControlRemoved += delegate { PerformLayout(); };
+
+            Controls.Add(_badge);
+            Controls.Add(_title);
+            Controls.Add(_pill);
+            Controls.Add(_detail);
+            Controls.Add(_actions);
+            Height = Px(96);
+        }
+
+        public string Title
+        {
+            get { return _title.Text; }
+            set { _title.Text = value ?? string.Empty; PerformLayout(); }
+        }
+
+        public string Detail
+        {
+            get { return _detail.Text; }
+            set { _detail.Text = value ?? string.Empty; PerformLayout(); }
+        }
+
+        /// <summary>Pildora de estado junto al titulo; se oculta si no tiene texto.</summary>
+        public StatusPill Pill { get { return _pill; } }
+
+        /// <summary>Botones de la pagina, alineados a la derecha.</summary>
+        public FlowLayoutPanel Actions { get { return _actions; } }
+
+        /// <summary>Icono de la tarjeta (para cambiar icono o colores segun el estado).</summary>
+        public IconBadge Badge { get { return _badge; } }
+
+        private static int Px(int value)
+        {
+            return (int)Math.Round(value * Theme.DpiScale);
+        }
+
+        private static int MeasureHeight(Label label, int width, bool wrap)
+        {
+            if (string.IsNullOrEmpty(label.Text)) return 0;
+            TextFormatFlags flags = TextFormatFlags.NoPrefix | (wrap ? TextFormatFlags.WordBreak : TextFormatFlags.SingleLine);
+            return TextRenderer.MeasureText(label.Text, label.Font, new Size(Math.Max(40, width), int.MaxValue), flags).Height;
+        }
+
+        protected override void OnLayout(LayoutEventArgs levent)
+        {
+            base.OnLayout(levent);
+            if (_layingOut) return;
+            _layingOut = true;
+            try { LayoutContent(); }
+            finally { _layingOut = false; }
+        }
+
+        private void LayoutContent()
+        {
+            int pad = Px(20);
+            int gap = Px(16);
+            int badgeSize = Px(48);
+            int width = Width;
+            _badge.SetBounds(pad, pad, badgeSize, badgeSize);
+
+            bool hasActions = _actions.Controls.Count > 0;
+            _actions.Visible = hasActions;
+            Size actionsSize = hasActions ? _actions.GetPreferredSize(Size.Empty) : Size.Empty;
+            int textLeft = pad + badgeSize + gap;
+            int textRight = width - pad;
+            // Si la tarjeta es estrecha, los botones bajan debajo del texto.
+            bool actionsBelow = hasActions && textRight - actionsSize.Width - gap - textLeft < Px(260);
+            if (hasActions && !actionsBelow) textRight -= actionsSize.Width + gap;
+            int textWidth = Math.Max(40, textRight - textLeft);
+
+            bool hasPill = _pill.Text.Length > 0;
+            if (_pill.Visible != hasPill) _pill.Visible = hasPill;
+            int pillHeight = Px(24);
+            if (_pill.Height != pillHeight) _pill.Height = pillHeight;
+            int pillSpace = hasPill ? _pill.Width + Px(10) : 0;
+
+            int titleHeight = Math.Max(MeasureHeight(_title, textWidth, false), hasPill ? pillHeight : 0);
+            int titleNeeded = string.IsNullOrEmpty(_title.Text) ? 0 :
+                TextRenderer.MeasureText(_title.Text, _title.Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width + Px(4);
+            int titleWidth = Math.Max(0, Math.Min(titleNeeded, textWidth - pillSpace));
+            int detailHeight = MeasureHeight(_detail, textWidth, true);
+            int textHeight = titleHeight + (detailHeight > 0 ? Px(4) + detailHeight : 0);
+
+            int contentHeight = Math.Max(badgeSize, textHeight);
+            if (hasActions && !actionsBelow) contentHeight = Math.Max(contentHeight, actionsSize.Height);
+            int textTop = pad + (contentHeight - textHeight) / 2;
+            _title.SetBounds(textLeft, textTop, titleWidth, titleHeight);
+            if (hasPill) _pill.Location = new Point(textLeft + titleWidth + Px(10), textTop + (titleHeight - pillHeight) / 2);
+            _detail.SetBounds(textLeft, textTop + titleHeight + Px(4), textWidth, detailHeight);
+            _badge.Top = pad + (contentHeight - badgeSize) / 2;
+
+            int height = pad + contentHeight + pad;
+            if (hasActions)
+            {
+                if (actionsBelow)
+                {
+                    _actions.Location = new Point(textLeft, pad + contentHeight + Px(12));
+                    height = _actions.Bottom + pad;
+                }
+                else
+                {
+                    _actions.Location = new Point(width - pad - actionsSize.Width, pad + (contentHeight - actionsSize.Height) / 2);
+                }
+            }
+            if (Height != height) Height = height;
         }
     }
 }

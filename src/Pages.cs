@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace ClamGuard
@@ -11,6 +12,7 @@ namespace ClamGuard
         private string _title = "";
         private string _subtitle = "";
         private bool _appBusy;
+        private bool _actionRunning;
 
         internal event EventHandler HeaderChanged;
 
@@ -41,7 +43,82 @@ namespace ClamGuard
         public virtual void OnPageShown() { }
         public virtual void OnPageHidden() { }
         public virtual bool IsDirty { get { return false; } }
-        public virtual bool SafeToRestart { get { return !IsDirty; } }
+
+        /// <summary>No se reinicia con cambios sin guardar ni con una accion de la pagina en marcha.</summary>
+        public virtual bool SafeToRestart { get { return !IsDirty && !_actionRunning; } }
+
+        /// <summary>
+        /// Lo asigna la ventana principal al registrar la pagina: una accion larga
+        /// de la pagina empieza (true, con el texto de estado) o termina (false), y
+        /// la ventana se marca ocupada mientras tanto.
+        /// </summary>
+        public Action<bool, string> ActionRunningHandler;
+
+        /// <summary>Hay una accion larga de la pagina en marcha.</summary>
+        public bool ActionRunning { get { return _actionRunning; } }
+
+        /// <summary>
+        /// Marca el inicio o el fin de una accion larga: guarda el estado, actualiza
+        /// la pagina (OnActionRunningChanged) y avisa a la ventana principal.
+        /// </summary>
+        protected void ReportActionRunning(bool running, string status)
+        {
+            _actionRunning = running;
+            OnActionRunningChanged(running);
+            Action<bool, string> handler = ActionRunningHandler;
+            if (handler != null) handler(running, status);
+        }
+
+        /// <summary>
+        /// Por defecto, la pagina se deshabilita y muestra el cursor de espera
+        /// mientras dura la accion.
+        /// </summary>
+        protected virtual void OnActionRunningChanged(bool running)
+        {
+            UseWaitCursor = running;
+            Enabled = !running;
+        }
+
+        /// <summary>Una accion de RunAction fallo con una excepcion no controlada.</summary>
+        protected virtual void OnActionFailed(Exception ex)
+        {
+            AppLog.Error("Acción de la página «" + Title + "»: " + (ex == null ? string.Empty : ex.Message));
+        }
+
+        /// <summary>
+        /// Ejecuta una accion larga: avisa al empezar y, pase lo que pase, al
+        /// terminar. Si ya hay una en marcha, no hace nada.
+        /// </summary>
+        protected void RunAction(string status, Func<Task> work)
+        {
+            RunAction(status, work, null);
+        }
+
+        /// <summary>
+        /// Igual que RunAction(status, work); al terminar (con la pagina ya
+        /// habilitada) ejecuta done, salvo si la pagina se ha cerrado.
+        /// </summary>
+        protected async void RunAction(string status, Func<Task> work, Action done)
+        {
+            if (_actionRunning || IsDisposed || work == null) return;
+            ReportActionRunning(true, status);
+            try
+            {
+                await work();
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed) OnActionFailed(ex);
+            }
+            finally
+            {
+                // Con la pagina cerrada (la ventana se esta destruyendo) solo se
+                // limpia el estado: ni la pagina ni la ventana se tocan.
+                if (IsDisposed) _actionRunning = false;
+                else ReportActionRunning(false, null);
+            }
+            if (done != null && !IsDisposed) done();
+        }
         public virtual bool TrySave() { return true; }
         public virtual void Discard() { }
 

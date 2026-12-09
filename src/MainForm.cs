@@ -735,13 +735,13 @@ namespace ClamGuard
             _nav.ItemClicked += OnNavItemClicked;
 
             _pages = new PageHost();
-            _pages.Register("panel", delegate
+            RegisterPage("panel", delegate
             {
                 DashboardPage page = new DashboardPage(_root);
                 page.Subtitle = "Protección antivirus con el motor ClamAV";
                 return page;
             });
-            _pages.Register("settings", CreateSettingsPage);
+            RegisterPage("settings", CreateSettingsPage);
 
             // El que rellena va primero para que el menú se acople a la izquierda.
             Controls.Add(_pages);
@@ -760,21 +760,35 @@ namespace ClamGuard
             };
             actions.CheckUpdates = delegate { CheckUpdates(); };
             actions.RequestUninstall = delegate { ShowUninstall(); };
-            // Iniciar, detener o desinstalar el servicio desde Ajustes ocupa la ventana:
-            // no se puede empezar un análisis ni reiniciar, y el menú lateral lo muestra.
-            actions.ActionRunning = delegate(bool running, string status)
-            {
-                if (running)
-                {
-                    SetBusy(true, status, false);
-                }
-                else
-                {
-                    SetBusy(false, "Listo.", false);
-                    RefreshStatusAsync();
-                }
-            };
             return new SettingsPage(_settings, actions);
+        }
+
+        /// <summary>
+        /// Registra una página. Una acción larga de cualquier página (por ejemplo,
+        /// iniciar o detener el servicio desde Ajustes) ocupa la ventana: no se
+        /// puede empezar un análisis ni reiniciar, y el menú lateral lo muestra.
+        /// </summary>
+        private void RegisterPage(string key, Func<PageBase> factory)
+        {
+            _pages.Register(key, delegate
+            {
+                PageBase page = factory();
+                page.ActionRunningHandler = OnPageActionRunning;
+                return page;
+            });
+        }
+
+        private void OnPageActionRunning(bool running, string status)
+        {
+            if (running)
+            {
+                SetBusy(true, status, false);
+            }
+            else
+            {
+                SetBusy(false, "Listo.", false);
+                RefreshStatusAsync();
+            }
         }
 
         private void OnNavItemClicked(object sender, NavEventArgs e)

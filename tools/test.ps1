@@ -762,6 +762,23 @@ public class TestPage : ClamGuard.PageBase
     public override bool IsDirty { get { return Dirty; } }
     public override bool HostScrolls { get { return Scrolls; } }
 }
+public class ActionTestPage : ClamGuard.PageBase
+{
+    public int Failures;
+    public bool After;
+    public void RunThrowing() { RunAction("Prueba", delegate { throw new InvalidOperationException("fallo"); }); }
+    public void RunFaulted()
+    {
+        RunAction("Prueba", delegate
+        {
+            System.Threading.Tasks.TaskCompletionSource<bool> tcs = new System.Threading.Tasks.TaskCompletionSource<bool>();
+            tcs.SetException(new InvalidOperationException("fallo"));
+            return tcs.Task;
+        }, delegate { After = true; });
+    }
+    public void Report(bool running, string status) { ReportActionRunning(running, status); }
+    protected override void OnActionFailed(Exception ex) { Failures++; }
+}
 "@
 $pageHost = New-Object ClamGuard.PageHost
 $pageHost.Register('a', { New-Object TestPage })
@@ -787,6 +804,49 @@ $pd = $pageHost.Show('d')
 Check 'Pagina que gestiona su scroll: el anfitrion no hace scroll' ($pageHost.ContentArea.AutoScroll -eq $false)
 $null = $pageHost.Show('a')
 Check 'Al volver a una pagina normal se reactiva el scroll' ($pageHost.ContentArea.AutoScroll -eq $true)
+
+# Accion en curso comun (PageBase): RunAction avisa al empezar y al terminar, aunque falle.
+$script:runCalls = New-Object System.Collections.ArrayList
+$ap = New-Object ActionTestPage
+$ap.ActionRunningHandler = [Action[bool, string]]{ param($running, $status) [void]$script:runCalls.Add("$running") }
+Check 'Accion: sin accion se puede reiniciar' ((-not $ap.ActionRunning) -and $ap.SafeToRestart)
+$ap.Report($true, 'Prueba')
+Check 'Accion: en curso no se puede reiniciar' ($ap.ActionRunning -and -not $ap.SafeToRestart -and -not $ap.Enabled)
+$ap.Report($false, $null)
+Check 'Accion: al terminar se puede reiniciar' ((-not $ap.ActionRunning) -and $ap.SafeToRestart -and $ap.Enabled)
+$script:runCalls.Clear()
+$runErr = $null
+try { $ap.RunThrowing() } catch { $runErr = $_.Exception.Message }
+Check 'Accion: una tarea que lanza deja la accion terminada y avisa (true, false)' ($runErr -eq $null -and (-not $ap.ActionRunning) -and ($script:runCalls -join ',') -eq 'True,False' -and $ap.Failures -eq 1) "error=$runErr llamadas=$($script:runCalls -join ',') fallos=$($ap.Failures)"
+$script:runCalls.Clear()
+try { $ap.RunFaulted() } catch { $runErr = $_.Exception.Message }
+Check 'Accion: una tarea con error deja la accion terminada y ejecuta el final' ($runErr -eq $null -and (-not $ap.ActionRunning) -and ($script:runCalls -join ',') -eq 'True,False' -and $ap.Failures -eq 2 -and $ap.After -and $ap.Enabled) "error=$runErr llamadas=$($script:runCalls -join ',') fallos=$($ap.Failures)"
+$ap.Dispose()
+
+Section 'Interfaz: lista y tarjeta de resumen'
+$slv = New-Object ClamGuard.StyledListView
+$slv.Size = New-Object System.Drawing.Size 400, 200
+[void]$slv.Columns.Add('Nombre', 200)
+[void]$slv.Columns.Add('Fecha', 150)
+$slv.EmptyText = 'No hay elementos'
+$paintErr = $null
+try {
+    $bmp = New-Object System.Drawing.Bitmap 400, 200
+    $slv.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle 0, 0, 400, 200))
+    [void]$slv.Items.Add('uno')
+    $slv.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle 0, 0, 400, 200))
+    $bmp.Dispose()
+} catch { $paintErr = $_.Exception.Message }
+Check 'Lista: vacia con texto se pinta sin errores' ($paintErr -eq $null) "$paintErr"
+Check 'Lista: sin borde, detalles y fila completa' ($slv.BorderStyle -eq [System.Windows.Forms.BorderStyle]::None -and $slv.View -eq [System.Windows.Forms.View]::Details -and $slv.FullRowSelect -and $slv.OwnerDraw -and $slv.EmptyText -eq 'No hay elementos')
+Check 'Lista: filas de 32 px logicos' ($slv.SmallImageList -ne $null -and $slv.SmallImageList.ImageSize.Height -eq [int][Math]::Round(32 * [ClamGuard.Theme]::DpiScale)) "$($slv.SmallImageList.ImageSize)"
+$slv.Dispose()
+$sc = New-Object ClamGuard.SummaryCard -ArgumentList ([ClamGuard.Theme]::GlyphShield), ([ClamGuard.Theme]::AccentSoft), ([ClamGuard.Theme]::Accent)
+$sc.Width = 700
+$sc.Title = 'Titulo'
+$sc.Detail = 'Detalle'
+Check 'Resumen: expone Pill y Actions' ($sc.Pill -is [ClamGuard.StatusPill] -and $sc.Actions -is [System.Windows.Forms.FlowLayoutPanel] -and $sc.Title -eq 'Titulo' -and $sc.Detail -eq 'Detalle' -and $sc -is [ClamGuard.CardPanel] -and $sc.Dock -eq [System.Windows.Forms.DockStyle]::Top)
+$sc.Dispose()
 
 Section 'Interfaz: pagina Ajustes'
 $settingsJson = Join-Path $env:CLAMGUARD_DATA 'settings.json'
@@ -849,8 +909,8 @@ try {
     $acts = New-Object ClamGuard.SettingsPageActions
     $acts.RequestUninstall = [Action]{ $script:uninstallAsked = $true }
     $acts.CheckUpdates = [Action]{ $script:updatesAsked = $true }
-    $acts.ActionRunning = [Action[bool, string]]{ param($running, $status) [void]$script:actionCalls.Add("$running") }
     $actPage = New-Object ClamGuard.SettingsPage -ArgumentList $cgSettings, $acts
+    $actPage.ActionRunningHandler = [Action[bool, string]]{ param($running, $status) [void]$script:actionCalls.Add("$running") }
     $actPage.Ask = $askYes
     $actPage.FullUninstallButton.PerformClick()
     $actPage.CheckUpdatesButton.PerformClick()
@@ -877,7 +937,7 @@ if ($actPage -ne $null) {
     $quarOk = $quarOk -and $actPage.OpenQuarantineButton.Enabled
     $noticeOk = $noticeOk -and $actPage.MaintenanceCard.Description.Length -eq 0
     # Accion larga del servicio (simulada): no se puede reiniciar y la ventana principal se entera.
-    $setRunning = [ClamGuard.SettingsPage].GetMethod('SetActionRunning', [Reflection.BindingFlags]'NonPublic,Instance')
+    $setRunning = [ClamGuard.PageBase].GetMethod('ReportActionRunning', [Reflection.BindingFlags]'NonPublic,Instance')
     $setRunning.Invoke($actPage, @($true, 'Prueba'))
     $runOk = $actPage.ActionRunning -and -not $actPage.SafeToRestart -and -not $actPage.IsDirty -and ($script:actionCalls -join ',') -eq 'True'
     $setRunning.Invoke($actPage, @($false, $null))
@@ -888,7 +948,8 @@ Check 'Ajustes: ocupado deshabilita importar y quitar firmas y la lista de archi
 Check 'Ajustes: ocupado deja abrir la cuarentena' $quarOk
 Check 'Ajustes: ocupado explica en Mantenimiento por que no hay acciones' $noticeOk
 Check 'Ajustes: con una accion del servicio en marcha no se reinicia y se avisa a la ventana' $runOk ($script:actionCalls -join ',')
-Check 'SettingsDialog ya no existe' ($asm.GetType('ClamGuard.SettingsDialog') -eq $null)
+Check 'Ajustes: la accion en curso la gestiona PageBase' ([ClamGuard.SettingsPageActions].GetProperty('ActionRunning') -eq $null)
+Check 'SettingsDialog ya no existe'($asm.GetType('ClamGuard.SettingsDialog') -eq $null)
 
 $getState = [System.Windows.Forms.Control].GetMethod('GetState', [Reflection.BindingFlags]'NonPublic,Instance', $null, [Type[]]@([int]), $null)
 function Test-OwnVisible($c) {
@@ -1041,7 +1102,7 @@ try {
     Check 'Ventana: sin cambios se puede reiniciar' ($mf.CanRestartNow() -eq $true)
 
     # Accion larga del servicio desde Ajustes (simulada): la ventana queda ocupada.
-    $setRunningMf = [ClamGuard.SettingsPage].GetMethod('SetActionRunning', $npi)
+    $setRunningMf = [ClamGuard.PageBase].GetMethod('ReportActionRunning', $npi)
     $busyField = $mfType.GetField('_busy', $npi)
     $setRunningMf.Invoke($sp, @($true, 'Deteniendo el servicio residente...'))
     $busyDuring = [bool]$busyField.GetValue($mf)
