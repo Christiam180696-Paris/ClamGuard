@@ -131,6 +131,8 @@ namespace ClamGuard
                 if (!page.IsDirty) throw new InvalidOperationException("Ajustes no quedo con cambios pendientes.");
                 Save(form, outDir, "ajustes-cambios-" + suffix); saved++;
                 page.Discard();
+
+                saved += ShootFirewall(form, outDir, suffix);
             }
             finally
             {
@@ -138,6 +140,77 @@ namespace ClamGuard
                 Pump(200);
             }
             return saved;
+        }
+
+        /// <summary>
+        /// Pagina Cortafuegos con la consulta real (solo lectura; sin permisos de
+        /// administrador tambien funciona), sus tarjetas, el aviso de operacion en
+        /// curso y el estado cuando no se puede consultar.
+        /// </summary>
+        private static int ShootFirewall(MainForm form, string outDir, string suffix)
+        {
+            int saved = 0;
+            form.NavigateTo("firewall", false);
+            FirewallPage page = form.Pages.Current as FirewallPage;
+            if (page == null) throw new InvalidOperationException("No se abrio la pagina Cortafuegos.");
+            Stopwatch watch = Stopwatch.StartNew();
+            Pump(300);
+            while (page.IsLoading && watch.ElapsedMilliseconds < 90000) Pump(200);
+            Pump(400);
+            Save(form, outDir, "cortafuegos-arriba-" + suffix); saved++;
+            page.ShowCard("programas");
+            Pump(300);
+            Save(form, outDir, "cortafuegos-programas-" + suffix); saved++;
+            page.ShowCard("puertos");
+            Pump(300);
+            Save(form, outDir, "cortafuegos-puertos-" + suffix); saved++;
+            page.ShowCard("reglas");
+            Pump(300);
+            Save(form, outDir, "cortafuegos-reglas-" + suffix); saved++;
+
+            page.ShowCard("resumen");
+            page.SetAppBusy(true);
+            Pump(300);
+            Save(form, outDir, "cortafuegos-ocupado-" + suffix); saved++;
+            page.SetAppBusy(false);
+
+            FirewallSnapshot failed = new FirewallSnapshot();
+            failed.Status = "Error: Acceso denegado.";
+            failed.Error = "Acceso denegado.";
+            page.ApplySnapshot(failed);
+            page.ShowCard("resumen");
+            Pump(300);
+            Save(form, outDir, "cortafuegos-sin-datos-" + suffix); saved++;
+
+            // Con reglas de ejemplo (sin permisos de administrador no se pueden leer las reales).
+            FirewallSnapshot sample = new FirewallSnapshot();
+            sample.Elevated = true;
+            sample.Status = "Domain: activo=True, entrada=Block, salida=Allow" + Environment.NewLine +
+                "Private: activo=True, entrada=Block, salida=Allow" + Environment.NewLine +
+                "Public: activo=True, entrada=Block, salida=Allow";
+            sample.Rules.Add(SampleRule("CG-servidor-web", "Inbound", "Allow", @"C:\Program Files\Servidor\server.exe", "", ""));
+            sample.Rules.Add(SampleRule("CG-juego", "Inbound", "Allow", @"C:\Games\juego.exe", "", ""));
+            sample.Rules.Add(SampleRule("CG-Port-8080-TCP", "Inbound", "Allow", "", "TCP", "8080"));
+            sample.Rules.Add(SampleRule("CG-Port-3389-TCP", "Inbound", "Block", "", "TCP", "3389"));
+            sample.Rules.Add(SampleRule("Core Networking - DNS (UDP-Out)", "Outbound", "Allow", "", "UDP", ""));
+            page.ApplySnapshot(sample);
+            page.ShowCard("programas");
+            Pump(300);
+            Save(form, outDir, "cortafuegos-ejemplo-" + suffix); saved++;
+            return saved;
+        }
+
+        private static FirewallRule SampleRule(string name, string direction, string action, string program, string protocol, string port)
+        {
+            FirewallRule rule = new FirewallRule();
+            rule.DisplayName = name;
+            rule.Enabled = true;
+            rule.Direction = direction;
+            rule.Action = action;
+            rule.Program = program;
+            rule.Protocol = protocol;
+            rule.LocalPort = port;
+            return rule;
         }
 
         /// <summary>

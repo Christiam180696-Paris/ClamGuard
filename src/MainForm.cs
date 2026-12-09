@@ -729,7 +729,7 @@ namespace ClamGuard
 
             _nav = new NavSidebar();
             _nav.AddItem("panel", Theme.GlyphShield, "Panel", true);
-            _nav.AddItem("firewall", Theme.GlyphLock, "Cortafuegos", false);
+            _nav.AddItem("firewall", Theme.GlyphLock, "Cortafuegos", true);
             _nav.AddItem("quarantine", Theme.GlyphQuarantine, "Cuarentena", false);
             _nav.AddItem("ioc", Theme.GlyphSearch, "IOC", false);
             _nav.AddItem("audit", Theme.GlyphAudit, "Auditoría", false);
@@ -746,6 +746,7 @@ namespace ClamGuard
                 page.Subtitle = "Protección antivirus con el motor ClamAV";
                 return page;
             });
+            RegisterPage("firewall", delegate { return new FirewallPage(); });
             RegisterPage("settings", CreateSettingsPage);
 
             // El que rellena va primero para que el menú se acople a la izquierda.
@@ -824,7 +825,6 @@ namespace ClamGuard
             // Estas entradas siguen abriendo su ventana (con su comprobación de _busy).
             switch (e.Key)
             {
-                case "firewall": ShowFirewall(); break;
                 case "quarantine": ShowQuarantine(); break;
                 case "ioc": ShowIoc(); break;
                 case "audit": ShowAudit(); break;
@@ -1755,7 +1755,6 @@ namespace ClamGuard
             _btnSignatures.Enabled = !busy;
             _btnResident.Enabled = !busy;
             if (_btnIoc != null) _btnIoc.Enabled = !busy;
-            if (_btnFirewall != null) _btnFirewall.Enabled = !busy;
             if (_btnAudit != null) _btnAudit.Enabled = !busy;
             _bannerButton.Enabled = !busy;
             _lnkChoose.Enabled = !busy;
@@ -2432,13 +2431,13 @@ namespace ClamGuard
             }
         }
 
+        /// <summary>
+        /// Muestra la página Cortafuegos. Se puede visitar aunque haya una operación
+        /// en curso: la página deshabilita entonces sus acciones y lo explica.
+        /// </summary>
         private void ShowFirewall()
         {
-            if (_busy) return;
-            using (FirewallDialog dialog = new FirewallDialog())
-            {
-                dialog.ShowDialog(this);
-            }
+            NavigateTo("firewall", true);
         }
 
         private void ShowAudit()

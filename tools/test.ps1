@@ -1074,6 +1074,147 @@ $eForm.Dispose()
 $cgSettings.ScanRemovableDrives = $origRemovable
 $cgSettings.Save()
 
+Section 'Interfaz: pagina Cortafuegos'
+Check 'FirewallDialog ya no existe' ($asm.GetType('ClamGuard.FirewallDialog') -eq $null)
+function New-FwRule($name, $enabled, $dir, $action, $program, $proto, $port) {
+    $r = New-Object ClamGuard.FirewallRule
+    $r.Id = [Guid]::NewGuid().ToString(); $r.DisplayName = $name; $r.Enabled = $enabled
+    $r.Direction = $dir; $r.Action = $action; $r.Program = $program; $r.Protocol = $proto; $r.LocalPort = $port
+    return $r
+}
+function New-FwSnapshot {
+    $s = New-Object ClamGuard.FirewallSnapshot
+    $s.Status = "Domain: activo=True, entrada=Block, salida=Allow`r`nPrivate: activo=True, entrada=Block, salida=Allow`r`nPublic: activo=True, entrada=NotConfigured, salida=NotConfigured"
+    $s.Elevated = $false
+    $s.Rules.Add((New-FwRule 'CG-app' $true 'Inbound' 'Allow' 'C:\app.exe' '' ''))
+    $s.Rules.Add((New-FwRule 'CG-app (salida)' $true 'Outbound' 'Allow' 'C:\app.exe' '' ''))
+    $s.Rules.Add((New-FwRule 'Web' $true 'Inbound' 'Allow' 'Any' 'TCP' '80'))
+    $s.Rules.Add((New-FwRule 'Telnet' $true 'Inbound' 'Block' 'Any' 'TCP' '23'))
+    $s.Rules.Add((New-FwRule 'Viejo' $false 'Inbound' 'Allow' 'Any' 'UDP' '5000'))
+    return $s
+}
+$fwProfiles = [ClamGuard.FirewallPage]::ParseProfiles((New-FwSnapshot).Status)
+Check 'Cortafuegos: lee los tres perfiles' ($fwProfiles.Count -eq 3 -and $fwProfiles[0].Name -eq 'Domain' -and $fwProfiles[0].Enabled -and $fwProfiles[2].Inbound -eq 'NotConfigured') "perfiles=$($fwProfiles.Count)"
+Check 'Cortafuegos: detecta el modo Normal' ([ClamGuard.FirewallPage]::DetectMode($fwProfiles) -eq 'active')
+$fwBlock = [ClamGuard.FirewallPage]::ParseProfiles("Domain: activo=True, entrada=Block, salida=Block`r`nPublic: activo=True, entrada=Block, salida=Block")
+$fwAllow = [ClamGuard.FirewallPage]::ParseProfiles("Domain: activo=True, entrada=Allow, salida=Allow")
+$fwMixed = [ClamGuard.FirewallPage]::ParseProfiles("Domain: activo=True, entrada=Allow, salida=Allow`r`nPublic: activo=False, entrada=Block, salida=Allow")
+Check 'Cortafuegos: detecta Bloquear todo, Permitir todo y personalizado' ([ClamGuard.FirewallPage]::DetectMode($fwBlock) -eq 'blockall' -and [ClamGuard.FirewallPage]::DetectMode($fwAllow) -eq 'allowall' -and [ClamGuard.FirewallPage]::DetectMode($fwMixed) -eq 'custom')
+Check 'Cortafuegos: un error no da perfiles' (([ClamGuard.FirewallPage]::ParseProfiles('Error: acceso denegado')).Count -eq 0)
+
+$fwPage = $null
+try {
+    $fwPage = New-Object ClamGuard.FirewallPage
+    $script:askCount = 0
+    $fwPage.Ask = $askYes
+    Check 'Cortafuegos: pagina con titulo y estado' ($fwPage -is [ClamGuard.PageBase] -and $fwPage.Title -eq 'Cortafuegos' -and $fwPage.Subtitle.Length -gt 0 -and -not $fwPage.HostScrolls)
+    Check 'Cortafuegos: listas con estilo y texto si estan vacias' ($fwPage.ProgramsList -is [ClamGuard.StyledListView] -and $fwPage.PortsList -is [ClamGuard.StyledListView] -and $fwPage.RulesList -is [ClamGuard.StyledListView] -and $fwPage.ProgramsList.EmptyText.Length -gt 0)
+    Check 'Cortafuegos: tarjeta de resumen' ($fwPage.Summary -is [ClamGuard.SummaryCard] -and $fwPage.Summary.Title.Length -gt 0)
+    $fwPage.ApplySnapshot((New-FwSnapshot))
+    Check 'Cortafuegos: programas con regla de entrada (sin repetir)' ($fwPage.ProgramsList.Items.Count -eq 1 -and $fwPage.ProgramsList.Items[0].Text -eq 'CG-app') "n=$($fwPage.ProgramsList.Items.Count)"
+    Check 'Cortafuegos: puertos de entrada activos' ($fwPage.PortsList.Items.Count -eq 2) "n=$($fwPage.PortsList.Items.Count)"
+    Check 'Cortafuegos: reglas activas' ($fwPage.RulesList.Items.Count -eq 4) "n=$($fwPage.RulesList.Items.Count)"
+    Check 'Cortafuegos: modo actual y seleccionado' ($fwPage.CurrentMode -eq 'active' -and $fwPage.SelectedMode -eq 'active') "actual=$($fwPage.CurrentMode) sel=$($fwPage.SelectedMode)"
+    Check 'Cortafuegos: estado activo en el resumen' ($fwPage.Summary.Pill.Text -eq 'Activo') "pill=$($fwPage.Summary.Pill.Text)"
+    $fwPage.PortFilter = 'allow'
+    $nAllow = $fwPage.PortsList.Items.Count
+    $fwPage.PortFilter = 'block'
+    $nBlock = $fwPage.PortsList.Items.Count
+    $fwPage.PortFilter = 'all'
+    Check 'Cortafuegos: filtro de puertos abiertos y cerrados' ($nAllow -eq 1 -and $nBlock -eq 1 -and $fwPage.PortsList.Items.Count -eq 2) "abiertos=$nAllow cerrados=$nBlock"
+
+    $web = @($fwPage.PortsList.Items | Where-Object { $_.Text -eq 'Web' })[0]
+    $web.Selected = $true
+    $onClick.Invoke($fwPage.EditPortButton, @([EventArgs]::Empty))
+    Check 'Cortafuegos: editar carga el puerto y el protocolo' ($fwPage.PortBox.Text -eq '80' -and [string]$fwPage.ProtocolBox.SelectedItem -eq 'TCP' -and $fwPage.EditingRuleName -eq 'Web') "puerto=$($fwPage.PortBox.Text) regla=$($fwPage.EditingRuleName)"
+
+    $fwPage.PortBox.Text = 'abc'
+    $script:askCount = 0
+    $onClick.Invoke($fwPage.OpenPortButton, @([EventArgs]::Empty))
+    Check 'Cortafuegos: puerto no valido avisa y no hace nada' ($script:askCount -eq 1 -and -not $fwPage.ActionRunning) "avisos=$($script:askCount)"
+
+    if (-not [ClamGuard.Firewall]::IsElevated) {
+        $script:askCount = 0
+        $onClick.Invoke($fwPage.ApplyModeButton, @([EventArgs]::Empty))
+        Check 'Cortafuegos: sin permisos, aplicar modo avisa y no hace nada' ($script:askCount -eq 1 -and -not $fwPage.ActionRunning) "avisos=$($script:askCount)"
+    }
+
+    $fwPage.SelectedMode = 'allowall'
+    Check 'Cortafuegos: se puede elegir otro modo' ($fwPage.SelectedMode -eq 'allowall')
+
+    $fwButtons = @($fwPage.ApplyModeButton, $fwPage.ResetDefaultsButton, $fwPage.AddProgramButton, $fwPage.RemoveProgramButton, $fwPage.OpenPortButton, $fwPage.ClosePortButton, $fwPage.EditPortButton, $fwPage.SavePortButton)
+    Check 'Cortafuegos: libre sin aviso de operacion' ((-not $fwPage.BusyNoticeShown) -and $fwPage.ApplyModeButton.Enabled -and $fwPage.AddProgramButton.Enabled -and $fwPage.OpenPortButton.Enabled -and $fwPage.ResetDefaultsButton.Enabled)
+    $fwPage.SetAppBusy($true)
+    $enabledBusy = @($fwButtons | Where-Object { $_.Enabled })
+    Check 'Cortafuegos: ocupado deshabilita las acciones y muestra el aviso' ($enabledBusy.Count -eq 0 -and $fwPage.BusyNoticeShown) "habilitados=$($enabledBusy.Count) aviso=$($fwPage.BusyNoticeShown)"
+    $fwPage.SetAppBusy($false)
+    Check 'Cortafuegos: al terminar se habilitan otra vez' ((-not $fwPage.BusyNoticeShown) -and $fwPage.ApplyModeButton.Enabled -and $fwPage.OpenPortButton.Enabled)
+
+    $errSnap = New-Object ClamGuard.FirewallSnapshot
+    $errSnap.Status = 'Error: acceso denegado'
+    $errSnap.Error = 'acceso denegado'
+    $fwPage.ApplySnapshot($errSnap)
+    Check 'Cortafuegos: si no se puede consultar lo dice' ($fwPage.Summary.Pill.Text -ne 'Activo' -and $fwPage.Summary.Detail.Contains('acceso denegado') -and $fwPage.ProgramsList.Items.Count -eq 0) "pill=$($fwPage.Summary.Pill.Text) detalle=$($fwPage.Summary.Detail)"
+
+    $fwForm = New-Object System.Windows.Forms.Form
+    $fwForm.ClientSize = New-Object System.Drawing.Size 1000, 800
+    $fwPage.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $fwForm.Controls.Add($fwPage)
+    $fwPage.ApplySnapshot((New-FwSnapshot))
+    $fwForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
+    $fwForm.PerformLayout()
+    $fwCards = @(Get-Descendants $fwPage | Where-Object { $_ -is [ClamGuard.SectionCard] })
+    $fwOverflow = New-Object System.Collections.ArrayList
+    foreach ($card in $fwCards) { foreach ($o in (Get-CardOverflow $card)) { [void]$fwOverflow.Add($card.Title + ': ' + $o) } }
+    Check 'Cortafuegos: tarjetas Modo, Programas, Puertos y Reglas' ($fwCards.Count -eq 4) "tarjetas=$($fwCards.Count)"
+    Check 'Cortafuegos: nada se sale de su tarjeta al 150 %' ($fwCards.Count -gt 0 -and $fwOverflow.Count -eq 0) (($fwOverflow | Select-Object -First 3) -join ' / ')
+    $fwForm.Dispose()
+} catch {
+    Check 'Cortafuegos: las pruebas de la pagina se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($fwPage -ne $null) { $fwPage.Dispose() }
+}
+
+# Barrido en ingles: ningun texto visible en espanol.
+$fwEnForm = $null
+try {
+    [ClamGuard.L10n]::Load('en')
+    $fwEnForm = New-Object System.Windows.Forms.Form
+    $fwEnForm.ClientSize = New-Object System.Drawing.Size 1000, 800
+    $fwEn = New-Object ClamGuard.FirewallPage
+    $fwEn.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $fwEnForm.Controls.Add($fwEn)
+    foreach ($c in (Get-Descendants $fwEn)) { $null = $c.Handle }
+    [ClamGuard.L10n]::Apply($fwEnForm)
+    $fwEn.ApplySnapshot((New-FwSnapshot))
+    $fwEn.SetAppBusy($true)
+    $spanish = @('Modo', 'Programas', 'Puertos', 'Reglas activas', 'Aplicar modo', 'Restaurar por defecto', 'Actualizar', 'Todos', 'Abiertos', 'Cerrados',
+        'Activo', 'Bloquear todo', 'Permitir todo', 'Regla', 'Programa', 'Protocolo', 'Puerto', 'Entrada', 'Salida', 'Permitir', 'Bloquear', 'Recomendado')
+    $fwUntranslated = New-Object System.Collections.ArrayList
+    $fwTexts = New-Object System.Collections.ArrayList
+    foreach ($c in (Get-Descendants $fwEn)) {
+        if ($c -is [System.Windows.Forms.TextBoxBase]) { continue }
+        [void]$fwTexts.Add([string]$c.Text)
+        if ($c -is [ClamGuard.FirewallModeTile]) { [void]$fwTexts.Add($c.Description); [void]$fwTexts.Add($c.Badge) }
+        if ($c -is [System.Windows.Forms.ListView]) {
+            [void]$fwTexts.Add($c.EmptyText)
+            foreach ($col in $c.Columns) { [void]$fwTexts.Add($col.Text) }
+            foreach ($it in $c.Items) { foreach ($sub in $it.SubItems) { [void]$fwTexts.Add($sub.Text) } }
+        }
+    }
+    [void]$fwTexts.Add($fwEn.Title); [void]$fwTexts.Add($fwEn.Subtitle)
+    foreach ($t in $fwTexts) {
+        if ([string]::IsNullOrEmpty($t)) { continue }
+        if ($t.IndexOfAny($accents) -ge 0 -or $spanish -contains $t) { [void]$fwUntranslated.Add($t) }
+    }
+    Check 'Cortafuegos: todo traducido al ingles' ($fwUntranslated.Count -eq 0 -and $fwTexts.Count -gt 20) ("sin traducir: " + (($fwUntranslated | Select-Object -First 4) -join ' / '))
+} catch {
+    Check 'Cortafuegos: la prueba en ingles se ejecuta sin errores' $false $_.Exception.Message
+} finally {
+    if ($fwEnForm -ne $null) { $fwEnForm.Dispose() }
+    [ClamGuard.L10n]::Load('es-ES')
+}
+
 Section 'Interfaz: ventana principal'
 $mfType = $asm.GetType('ClamGuard.MainForm')
 $npi = [Reflection.BindingFlags]'NonPublic,Instance'
@@ -1188,6 +1329,24 @@ try {
     $mfType.GetMethod('OnKeyDown', $npi).Invoke($mf, [object[]]@($escArgs))
     Check 'Ventana: Escape detiene la operacion desde Ajustes' ($mf.Pages.CurrentKey -eq 'settings' -and $cts.IsCancellationRequested)
     $opField.SetValue($mf, $null)
+
+    # Cortafuegos es una pagina: se visita tambien con una operacion en curso.
+    $null = $mf.NavigateTo('panel', $true)
+    $fwItem = @($mf.Nav.Controls | Where-Object { $_ -is [ClamGuard.NavItem] -and $_.Key -eq 'firewall' })[0]
+    $mfType.GetMethod('ShowFirewall', $npi).Invoke($mf, @())
+    $fwp = $mf.Pages.Current
+    Check 'Ventana: Cortafuegos se abre como pagina' ($fwItem.IsPage -and $fwp -is [ClamGuard.FirewallPage] -and $mf.Pages.CurrentKey -eq 'firewall' -and $mf.Nav.SelectedKey -eq 'firewall') "pagina=$($mf.Pages.CurrentKey) menu=$($mf.Nav.SelectedKey)"
+    $null = $mf.NavigateTo('panel', $true)
+    $setBusy.Invoke($mf, @($true, 'Analizando...', $true))
+    $okFw = $mf.NavigateTo('firewall', $true)
+    $fwBusyOk = $okFw -and $mf.Pages.CurrentKey -eq 'firewall' -and $fwp.BusyNoticeShown -and -not $fwp.ApplyModeButton.Enabled -and -not $fwp.OpenPortButton.Enabled
+    $setBusy.Invoke($mf, @($false, 'Listo.', $false))
+    Check 'Ventana: ocupado se visita Cortafuegos con las acciones deshabilitadas y el aviso' $fwBusyOk
+    Check 'Ventana: al terminar Cortafuegos habilita sus acciones' ((-not $fwp.BusyNoticeShown) -and $fwp.ApplyModeButton.Enabled)
+    $null = $mf.NavigateTo('panel', $true)
+    $btnFw = $mfType.GetField('_btnFirewall', $npi).GetValue($mf)
+    $onClick.Invoke($btnFw, @([EventArgs]::Empty))
+    Check 'Ventana: la tarjeta Abrir cortafuegos del Panel lleva a la pagina' ($mf.Pages.CurrentKey -eq 'firewall' -and $mf.Nav.SelectedKey -eq 'firewall')
 
     $null = $mf.NavigateTo('panel', $true)
     $disk = [ClamGuard.AppSettings]::Load()
