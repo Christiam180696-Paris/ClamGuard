@@ -713,6 +713,18 @@ $host700.Width = 700; $host700.Padding = New-Object System.Windows.Forms.Padding
 $card2 = New-Object ClamGuard.SectionCard 'Seccion', 'Texto'
 $host700.Controls.Add($card2); $host700.PerformLayout()
 Check 'Tarjeta ocupa el ancho del contenedor' ($card2.Width -eq ($host700.ClientSize.Width - 20)) "$($card2.Width) vs $($host700.ClientSize.Width)"
+$onClick = [System.Windows.Forms.Control].GetMethod('OnClick', [Reflection.BindingFlags]'NonPublic,Instance')
+$tRow = New-Object ClamGuard.SettingRow 'Titulo', 'Descripcion', (New-Object ClamGuard.ToggleSwitch)
+$onClick.Invoke($tRow.TitleLabel, @([EventArgs]::Empty))
+$afterTitle = $tRow.Editor.Checked
+$onClick.Invoke($tRow.DescriptionLabel, @([EventArgs]::Empty))
+Check 'Fila: pulsar el titulo o la descripcion cambia el interruptor' ($afterTitle -and -not $tRow.Editor.Checked)
+$tRow.Editor.Enabled = $false
+$onClick.Invoke($tRow.TitleLabel, @([EventArgs]::Empty))
+Check 'Fila: pulsar el texto no cambia un interruptor deshabilitado' (-not $tRow.Editor.Checked)
+$bRow = New-Object ClamGuard.SettingRow 'Titulo', 'Descripcion', (New-Object System.Windows.Forms.Button)
+$onClick.Invoke($bRow.TitleLabel, @([EventArgs]::Empty))
+Check 'Fila: pulsar el texto sin interruptor no falla' ($true)
 
 Section 'Interfaz: menu lateral'
 $nav = New-Object ClamGuard.NavSidebar
@@ -831,11 +843,13 @@ Check 'Ajustes: libre habilita Guardar' ($sPage.SaveButton.Enabled -eq $true)
 
 $script:uninstallAsked = $false
 $script:updatesAsked = $false
+$script:actionCalls = New-Object System.Collections.ArrayList
 $actPage = $null
 try {
     $acts = New-Object ClamGuard.SettingsPageActions
     $acts.RequestUninstall = [Action]{ $script:uninstallAsked = $true }
     $acts.CheckUpdates = [Action]{ $script:updatesAsked = $true }
+    $acts.ActionRunning = [Action[bool, string]]{ param($running, $status) [void]$script:actionCalls.Add("$running") }
     $actPage = New-Object ClamGuard.SettingsPage -ArgumentList $cgSettings, $acts
     $actPage.Ask = $askYes
     $actPage.FullUninstallButton.PerformClick()
@@ -849,9 +863,31 @@ if ($actPage -ne $null) {
     $busyOk = (-not $actPage.CheckUpdatesButton.Enabled) -and (-not $actPage.FullUninstallButton.Enabled)
     $actPage.SetAppBusy($false)
     $busyOk = $busyOk -and $actPage.CheckUpdatesButton.Enabled -and $actPage.FullUninstallButton.Enabled
-    $actPage.Dispose()
 }
 Check 'Ajustes: ocupado deshabilita los botones de accion' $busyOk
+$sigOk = $false; $quarOk = $false; $noticeOk = $false; $runOk = $false
+if ($actPage -ne $null) {
+    $sigButtons = @($actPage.ImportSignaturesButton, $actPage.RemoveSignaturesButton, $actPage.AllowListButton)
+    $actPage.SetAppBusy($true)
+    $sigOk = @($sigButtons | Where-Object { $_.Enabled }).Count -eq 0
+    $quarOk = $actPage.OpenQuarantineButton.Enabled
+    $noticeOk = $actPage.MaintenanceCard.Description.Length -gt 0
+    $actPage.SetAppBusy($false)
+    $sigOk = $sigOk -and @($sigButtons | Where-Object { -not $_.Enabled }).Count -eq 0
+    $quarOk = $quarOk -and $actPage.OpenQuarantineButton.Enabled
+    $noticeOk = $noticeOk -and $actPage.MaintenanceCard.Description.Length -eq 0
+    # Accion larga del servicio (simulada): no se puede reiniciar y la ventana principal se entera.
+    $setRunning = [ClamGuard.SettingsPage].GetMethod('SetActionRunning', [Reflection.BindingFlags]'NonPublic,Instance')
+    $setRunning.Invoke($actPage, @($true, 'Prueba'))
+    $runOk = $actPage.ActionRunning -and -not $actPage.SafeToRestart -and -not $actPage.IsDirty -and ($script:actionCalls -join ',') -eq 'True'
+    $setRunning.Invoke($actPage, @($false, $null))
+    $runOk = $runOk -and (-not $actPage.ActionRunning) -and $actPage.SafeToRestart -and $actPage.Enabled -and ($script:actionCalls -join ',') -eq 'True,False'
+    $actPage.Dispose()
+}
+Check 'Ajustes: ocupado deshabilita importar y quitar firmas y la lista de archivos seguros' $sigOk
+Check 'Ajustes: ocupado deja abrir la cuarentena' $quarOk
+Check 'Ajustes: ocupado explica en Mantenimiento por que no hay acciones' $noticeOk
+Check 'Ajustes: con una accion del servicio en marcha no se reinicia y se avisa a la ventana' $runOk ($script:actionCalls -join ',')
 Check 'SettingsDialog ya no existe' ($asm.GetType('ClamGuard.SettingsDialog') -eq $null)
 
 $getState = [System.Windows.Forms.Control].GetMethod('GetState', [Reflection.BindingFlags]'NonPublic,Instance', $null, [Type[]]@([int]), $null)
@@ -884,6 +920,33 @@ function Get-CardOverflow($card) {
     }
     return ,$bad
 }
+# Rueda del raton sobre un campo sin foco: no cambia el ajuste (desplaza la pagina).
+$npiW = [Reflection.BindingFlags]'NonPublic,Instance'
+$null = $sForm.Handle
+$combo = $sPage.ThreatActionBox
+$null = $combo.Handle
+$comboBefore = $combo.SelectedIndex
+$pt = $combo.PointToScreen((New-Object System.Drawing.Point 5, 5))
+$wheelMsg = [System.Windows.Forms.Message]::Create($combo.Handle, 0x020A, [IntPtr](-120 * 65536), [IntPtr](($pt.Y * 65536) + ($pt.X -band 0xFFFF)))
+$combo.GetType().GetMethod('WndProc', $npiW).Invoke($combo, [object[]]@($wheelMsg))
+$num = $sPage.MaxFileSizeBox
+$numBefore = $num.Value
+$wheelArgs = [System.Windows.Forms.HandledMouseEventArgs]::new([System.Windows.Forms.MouseButtons]::None, 0, 5, 5, -120)
+$num.GetType().GetMethod('OnMouseWheel', $npiW).Invoke($num, [object[]]@($wheelArgs))
+Check 'Ajustes: la rueda sobre una lista sin foco no cambia el ajuste' ($combo -is [ClamGuard.WheelSafeComboBox] -and $combo.SelectedIndex -eq $comboBefore -and -not $sPage.IsDirty) "antes=$comboBefore despues=$($combo.SelectedIndex)"
+Check 'Ajustes: la rueda sobre un numero sin foco no cambia el ajuste' ($num.Value -eq $numBefore -and -not $sPage.IsDirty) "antes=$numBefore despues=$($num.Value)"
+
+# Un numero escrito sin confirmar (sin Intro ni salir del campo) ya cuenta como cambio.
+$numEdit = @($num.Controls | Where-Object { $_ -is [System.Windows.Forms.TextBox] })[0]
+$typed = [string]([int]$num.Value + 7)
+$numEdit.Text = $typed
+Check 'Ajustes: un numero escrito sin confirmar cuenta como cambio' ($sPage.IsDirty -and (Test-OwnVisible $sPage.SaveButton.Parent) -and $num.Text -eq $typed) "dirty=$($sPage.IsDirty) texto=$($num.Text)"
+$sPage.Discard()
+Check 'Ajustes: descartar quita el numero escrito' ((-not $sPage.IsDirty) -and $num.Text -eq [string]$numBefore) "texto=$($num.Text)"
+$numEdit.Text = ''
+Check 'Ajustes: un numero vacio mientras se escribe no se reescribe ni cuenta como cambio' ((-not $sPage.IsDirty) -and $num.Text -eq '') "texto=$($num.Text)"
+$sPage.Discard()
+
 $sForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
 $sForm.PerformLayout()
 $cards = @(Get-Descendants $sPage | Where-Object { $_ -is [ClamGuard.SectionCard] })
@@ -899,6 +962,8 @@ $eForm = $pair[0]; $ePage = $pair[1]
 # Con ventana real (identificadores creados) las listas desplegables muestran el texto traducido.
 foreach ($c in (Get-Descendants $ePage)) { $null = $c.Handle }
 [ClamGuard.L10n]::Apply($ePage)
+# Ocupado: el aviso de Mantenimiento y Actualizaciones tambien se traduce.
+$ePage.SetAppBusy($true)
 $accents = [char[]]@(0x00E1, 0x00E9, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00BF, 0x00A1)
 $untranslated = New-Object System.Collections.ArrayList
 foreach ($c in (Get-Descendants $ePage)) {
@@ -909,6 +974,7 @@ foreach ($c in (Get-Descendants $ePage)) {
     if ($text.IndexOfAny($accents) -ge 0) { [void]$untranslated.Add($text) }
 }
 Check 'Ajustes: todo traducido al ingles' ($untranslated.Count -eq 0) (($untranslated | Select-Object -First 3) -join ' / ')
+$ePage.SetAppBusy($false)
 $eForm.Dispose()
 [ClamGuard.L10n]::Load('es-ES')
 $cgSettings.ScanRemovableDrives = $origRemovable
@@ -964,6 +1030,17 @@ try {
     Check 'Ventana: no se reinicia con cambios sin guardar' ($mf.CanRestartNow() -eq $false)
     $sp.Discard()
     Check 'Ventana: sin cambios se puede reiniciar' ($mf.CanRestartNow() -eq $true)
+
+    # Accion larga del servicio desde Ajustes (simulada): la ventana queda ocupada.
+    $setRunningMf = [ClamGuard.SettingsPage].GetMethod('SetActionRunning', $npi)
+    $busyField = $mfType.GetField('_busy', $npi)
+    $setRunningMf.Invoke($sp, @($true, 'Deteniendo el servicio residente...'))
+    $busyDuring = [bool]$busyField.GetValue($mf)
+    $restartDuring = $mf.CanRestartNow()
+    $activityDuring = $mf.Nav.ActivityText
+    $setRunningMf.Invoke($sp, @($false, $null))
+    Check 'Ventana: una accion del servicio desde Ajustes ocupa la ventana y no deja reiniciar' ($busyDuring -and -not $restartDuring -and $activityDuring -eq 'Deteniendo el servicio residente...') "ocupada=$busyDuring reinicio=$restartDuring actividad=$activityDuring"
+    Check 'Ventana: al terminar la accion del servicio la ventana queda libre' ((-not [bool]$busyField.GetValue($mf)) -and $mf.CanRestartNow() -and $mf.Nav.ActivityText -eq '' -and $sp.Enabled)
 
     $mf.Size = $mf.MinimumSize
     $sp.RemovableToggle.Toggle()

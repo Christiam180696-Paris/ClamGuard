@@ -156,7 +156,16 @@ namespace ClamGuard
             Controls.Add(TitleLabel);
             Controls.Add(DescriptionLabel);
             Controls.Add(Editor);
+            // Con un interruptor, pulsar el titulo o la descripcion lo cambia (como en Windows).
+            TitleLabel.Click += OnTextClick;
+            DescriptionLabel.Click += OnTextClick;
             Height = 64;
+        }
+
+        private void OnTextClick(object sender, EventArgs e)
+        {
+            ToggleSwitch toggle = Editor as ToggleSwitch;
+            if (toggle != null && toggle.Enabled) toggle.Toggle();
         }
 
         /// <summary>Dibuja la linea inferior; la tarjeta la quita en la ultima fila.</summary>
@@ -338,6 +347,123 @@ namespace ClamGuard
             _title.SetBounds(pad, Px(16), Math.Max(40, width), titleHeight);
             _description.SetBounds(pad, Px(16) + titleHeight + Px(2), Math.Max(40, width), descHeight);
             base.OnLayout(levent);
+        }
+    }
+
+    /// <summary>
+    /// La rueda del raton sobre un control sin foco desplaza el contenedor en
+    /// lugar de cambiar su valor: asi no se cambia un ajuste sin querer al
+    /// desplazar una pagina larga.
+    /// </summary>
+    internal static class WheelGuard
+    {
+        public const int WM_MOUSEWHEEL = 0x020A;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        /// <summary>Contenedor con scroll mas cercano (null si no hay).</summary>
+        public static ScrollableControl ScrollParent(Control control)
+        {
+            for (Control p = control == null ? null : control.Parent; p != null; p = p.Parent)
+            {
+                ScrollableControl scrollable = p as ScrollableControl;
+                if (scrollable != null && scrollable.AutoScroll) return scrollable;
+            }
+            return null;
+        }
+
+        /// <summary>Envia la rueda al contenedor con scroll; si no lo hay, se ignora.</summary>
+        public static void Forward(Control control, ref Message m)
+        {
+            ScrollableControl target = ScrollParent(control);
+            if (target != null && target.IsHandleCreated) SendMessage(target.Handle, m.Msg, m.WParam, m.LParam);
+            m.Result = IntPtr.Zero;
+        }
+    }
+
+    /// <summary>Lista desplegable que solo cambia con la rueda si tiene el foco o esta abierta.</summary>
+    public class WheelSafeComboBox : ComboBox
+    {
+        public bool AcceptsWheel { get { return Focused || DroppedDown; } }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WheelGuard.WM_MOUSEWHEEL && !AcceptsWheel)
+            {
+                WheelGuard.Forward(this, ref m);
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (!AcceptsWheel)
+            {
+                HandledMouseEventArgs handled = e as HandledMouseEventArgs;
+                if (handled != null) handled.Handled = true;
+                return;
+            }
+            base.OnMouseWheel(e);
+        }
+    }
+
+    /// <summary>
+    /// Campo numerico que solo cambia con la rueda si tiene el foco, y que deja
+    /// leer lo que se esta escribiendo sin confirmarlo (PendingValue).
+    /// </summary>
+    public class WheelSafeNumericUpDown : NumericUpDown
+    {
+        public bool AcceptsWheel { get { return ContainsFocus; } }
+
+        /// <summary>
+        /// Valor escrito aunque aun no se haya confirmado (limitado al rango); si el
+        /// texto no es un numero, el ultimo valor confirmado. No cambia el texto.
+        /// </summary>
+        public decimal PendingValue
+        {
+            get
+            {
+                if (!UserEdit) return Value;
+                decimal typed;
+                if (decimal.TryParse(Text, System.Globalization.NumberStyles.Number,
+                    System.Globalization.CultureInfo.CurrentCulture, out typed))
+                    return Math.Max(Minimum, Math.Min(Maximum, typed));
+                // Value confirmaria el texto (y lo reescribiria) si UserEdit es true.
+                UserEdit = false;
+                try { return Value; }
+                finally { UserEdit = true; }
+            }
+        }
+
+        /// <summary>Fija el valor (limitado al rango) y descarta lo escrito sin confirmar.</summary>
+        public void Reset(decimal value)
+        {
+            UserEdit = false;
+            Value = Math.Max(Minimum, Math.Min(Maximum, value));
+            UpdateEditText();
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WheelGuard.WM_MOUSEWHEEL && !AcceptsWheel)
+            {
+                WheelGuard.Forward(this, ref m);
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (!AcceptsWheel)
+            {
+                HandledMouseEventArgs handled = e as HandledMouseEventArgs;
+                if (handled != null) handled.Handled = true;
+                return;
+            }
+            base.OnMouseWheel(e);
         }
     }
 }

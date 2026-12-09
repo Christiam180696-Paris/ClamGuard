@@ -724,13 +724,13 @@ namespace ClamGuard
             _nav = new NavSidebar();
             _nav.AddItem("panel", Theme.GlyphShield, "Panel", true);
             _nav.AddItem("firewall", Theme.GlyphLock, "Cortafuegos", false);
-            _nav.AddItem("quarantine", Theme.GlyphQuarantine, L10n.T("menu.quarantine"), false);
+            _nav.AddItem("quarantine", Theme.GlyphQuarantine, "Cuarentena", false);
             _nav.AddItem("ioc", Theme.GlyphSearch, "IOC", false);
             _nav.AddItem("audit", Theme.GlyphAudit, "Auditoría", false);
             _nav.AddItem("history", Theme.GlyphHistory, "Historial", false);
             _nav.AddSeparator();
             _nav.AddItem("settings", Theme.GlyphSettings, "Ajustes", true);
-            _nav.AddItem("about", Theme.GlyphInfo, L10n.T("menu.about"), false);
+            _nav.AddItem("about", Theme.GlyphInfo, "Acerca de", false);
             _nav.ItemClicked += OnNavItemClicked;
 
             _pages = new PageHost();
@@ -759,6 +759,20 @@ namespace ClamGuard
             };
             actions.CheckUpdates = delegate { CheckUpdates(); };
             actions.RequestUninstall = delegate { ShowUninstall(); };
+            // Iniciar, detener o desinstalar el servicio desde Ajustes ocupa la ventana:
+            // no se puede empezar un análisis ni reiniciar, y el menú lateral lo muestra.
+            actions.ActionRunning = delegate(bool running, string status)
+            {
+                if (running)
+                {
+                    SetBusy(true, status, false);
+                }
+                else
+                {
+                    SetBusy(false, "Listo.", false);
+                    RefreshStatusAsync();
+                }
+            };
             return new SettingsPage(_settings, actions);
         }
 

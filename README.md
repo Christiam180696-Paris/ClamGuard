@@ -77,8 +77,8 @@ ClamGuard se inicia **siempre** solo al iniciar sesión, minimizado en la bandej
 y **sin aviso de UAC**. Lo hace el mismo `ClamGuard.exe` de Archivos de programa,
 con el argumento `--tray`, mediante una tarea programada por usuario llamada
 `ClamGuard Bandeja (<SID del usuario>)`. Cada vez que se abre ClamGuard la tarea
-se vuelve a registrar, por si se borró o cambió la ruta. La casilla
-correspondiente de la configuración aparece marcada y no se puede desactivar.
+se vuelve a registrar, por si se borró o cambió la ruta. El interruptor
+correspondiente de Ajustes aparece activado y no se puede desactivar.
 
 ## Uso diario
 
@@ -218,8 +218,8 @@ Lo que **no** hace: no impide que se cifren los primeros archivos antes de que s
 toque una trampa ni restaura lo cifrado. Para recuperar, usa el historial de
 versiones de OneDrive o copias de seguridad fuera del equipo.
 
-Se desactiva en **Ajustes → Protección avanzada** (casilla «Protección
-anti-ransomware»). Al desactivarla se borran las trampas y el vigilante se
+Se desactiva en **Ajustes → Protección avanzada** (interruptor «Protección
+anti-ransomware»). Al desactivarlo se borran las trampas y el vigilante se
 detiene. El desinstalador también las elimina.
 
 ## Convivencia con Windows Defender

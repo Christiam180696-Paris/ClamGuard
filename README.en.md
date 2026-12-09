@@ -75,7 +75,7 @@ ClamGuard **always** starts by itself at logon, minimized to the tray and
 Files, with the `--tray` argument, through a per-user scheduled task named
 `ClamGuard Bandeja (<user SID>)`. Every time ClamGuard opens, the task is
 registered again in case it was deleted or the path changed. The corresponding
-settings checkbox is shown checked and cannot be turned off.
+Settings toggle is shown on and cannot be turned off.
 
 ## Daily use
 
@@ -212,7 +212,7 @@ encrypted. To recover, use OneDrive version history or backups kept off the
 computer.
 
 It is turned off in **Settings → Advanced protection** (the "Anti-ransomware
-protection" checkbox). Turning it off deletes the decoys and stops the watcher.
+protection" toggle switch). Turning it off deletes the decoys and stops the watcher.
 The uninstaller also removes them.
 
 ## Windows Defender coexistence

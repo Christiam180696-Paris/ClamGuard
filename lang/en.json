@@ -999,5 +999,8 @@
   "Panel": "Dashboard",
   "IOC": "IOC",
   "Hay cambios sin guardar en Ajustes.\n\n¿Quieres guardarlos?": "There are unsaved changes in Settings.\n\nDo you want to save them?",
-  "Hay una tarea en curso. Si sales ahora, la tarea se cancelará y se perderán los cambios sin guardar de Ajustes.\n\n¿Salir de todos modos?": "A task is in progress. If you exit now, the task will be canceled and the unsaved changes in Settings will be lost.\n\nExit anyway?"
+  "Hay una tarea en curso. Si sales ahora, la tarea se cancelará y se perderán los cambios sin guardar de Ajustes.\n\n¿Salir de todos modos?": "A task is in progress. If you exit now, the task will be canceled and the unsaved changes in Settings will be lost.\n\nExit anyway?",
+  "Acerca de": "About",
+  "Hay una operación en curso: estas acciones se habilitarán cuando termine.": "An operation is in progress: these actions will be enabled when it finishes.",
+  "Desinstalando el servicio residente…": "Uninstalling the resident service…"
 }

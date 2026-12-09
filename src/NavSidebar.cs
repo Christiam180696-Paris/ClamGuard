@@ -145,6 +145,9 @@ namespace ClamGuard
 
         public string SelectedKey { get { return _selectedKey; } }
 
+        /// <summary>Texto de la actividad en curso (vacio si no hay ninguna).</summary>
+        public string ActivityText { get { return _activityText.Text; } }
+
         public NavItem AddItem(string key, string glyph, string text, bool isPage)
         {
             NavItem item = new NavItem(key, glyph, text, isPage);

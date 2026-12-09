@@ -23,6 +23,13 @@ namespace ClamGuard
         public Action Saved { get; set; }
         public Action CheckUpdates { get; set; }
         public Action RequestUninstall { get; set; }
+
+        /// <summary>
+        /// Una accion larga de la pagina (iniciar, detener o desinstalar el servicio)
+        /// empieza (true, con el texto de estado) o termina (false): la ventana
+        /// principal se marca ocupada mientras tanto.
+        /// </summary>
+        public Action<bool, string> ActionRunning { get; set; }
     }
 
     /// <summary>
@@ -47,16 +54,18 @@ namespace ClamGuard
         private string _snapshot;
         private bool _loading;
         private bool _layingOut;
+        private bool _actionRunning;
+        private int _engineQuery;
 
         // General
         private TextBox _txtClamDir;
         private Label _lblEngineInfo;
         private ToggleSwitch _tglOnAccess;
         private ToggleSwitch _tglRemovable;
-        private NumericUpDown _numMaxFile;
+        private WheelSafeNumericUpDown _numMaxFile;
         private ComboBox _cboAction;
-        private NumericUpDown _numInterval;
-        private NumericUpDown _numPort;
+        private WheelSafeNumericUpDown _numInterval;
+        private WheelSafeNumericUpDown _numPort;
         private ComboBox _cboLanguage;
         private ToggleSwitch _tglContextMenu;
 
@@ -69,21 +78,28 @@ namespace ClamGuard
         private ToggleSwitch _tglAntiRansomware;
         private ToggleSwitch _tglSchedule;
         private ComboBox _cboScheduleDay;
-        private NumericUpDown _numScheduleHour;
+        private WheelSafeNumericUpDown _numScheduleHour;
         private ListBox _lstExcluded;
         private TextBox _txtExtensions;
         private TextBox _txtSignatureUrls;
         private ListBox _lstCustomSignatures;
-        private NumericUpDown _numThreads;
+        private WheelSafeNumericUpDown _numThreads;
         private ToggleSwitch _tglAllProfiles;
         private ToggleSwitch _tglLowPrivilege;
-        private NumericUpDown _numQuarantineDays;
-        private NumericUpDown _numQuarantineMB;
+        private WheelSafeNumericUpDown _numQuarantineDays;
+        private WheelSafeNumericUpDown _numQuarantineMB;
 
         // Mantenimiento y actualizaciones
         private Label _lblServiceState;
         private RoundedButton _fullUninstall;
         private RoundedButton _checkUpdates;
+        private RoundedButton _importSignatures;
+        private RoundedButton _removeSignatures;
+        private RoundedButton _allowList;
+        private RoundedButton _openQuarantine;
+        private SectionCard _maintenanceCard;
+        private SectionCard _updatesCard;
+        private string _updatesDescription;
         // Botones que lanzan acciones: se deshabilitan mientras la aplicacion esta ocupada.
         private readonly List<RoundedButton> _actionButtons = new List<RoundedButton>();
 
@@ -182,6 +198,33 @@ namespace ClamGuard
         // Tambien para pruebas
         public RoundedButton CheckUpdatesButton { get { return _checkUpdates; } }
 
+        // Tambien para pruebas
+        public RoundedButton ImportSignaturesButton { get { return _importSignatures; } }
+
+        // Tambien para pruebas
+        public RoundedButton RemoveSignaturesButton { get { return _removeSignatures; } }
+
+        // Tambien para pruebas
+        public RoundedButton AllowListButton { get { return _allowList; } }
+
+        // Tambien para pruebas
+        public RoundedButton OpenQuarantineButton { get { return _openQuarantine; } }
+
+        // Tambien para pruebas
+        public WheelSafeNumericUpDown MaxFileSizeBox { get { return _numMaxFile; } }
+
+        // Tambien para pruebas
+        public ComboBox ThreatActionBox { get { return _cboAction; } }
+
+        // Tambien para pruebas
+        public bool SaveBarShown { get { return _saveBar.Visible; } }
+
+        // Tambien para pruebas
+        public SectionCard MaintenanceCard { get { return _maintenanceCard; } }
+
+        /// <summary>Hay una accion larga de la pagina en marcha (por ejemplo, detener el servicio).</summary>
+        public bool ActionRunning { get { return _actionRunning; } }
+
         public override bool HostScrolls { get { return false; } }
 
         /// <summary>
@@ -204,11 +247,37 @@ namespace ClamGuard
             get { return _snapshot != null && !string.Equals(_snapshot, CaptureState(), StringComparison.Ordinal); }
         }
 
+        /// <summary>No se reinicia con cambios sin guardar ni con una accion del servicio en marcha.</summary>
+        public override bool SafeToRestart
+        {
+            get { return !IsDirty && !_actionRunning; }
+        }
+
         public override void SetAppBusy(bool busy)
         {
             base.SetAppBusy(busy);
             for (int i = 0; i < _actionButtons.Count; i++) _actionButtons[i].Enabled = !busy;
+            UpdateBusyNotice();
             UpdateSaveBar();
+        }
+
+        /// <summary>
+        /// Con una operacion en curso, las tarjetas con botones deshabilitados
+        /// explican por que (aunque no haya cambios y no se vea la barra inferior).
+        /// </summary>
+        private void UpdateBusyNotice()
+        {
+            const string notice = "Hay una operación en curso: estas acciones se habilitarán cuando termine.";
+            if (_maintenanceCard != null)
+            {
+                string text = AppBusy ? notice : string.Empty;
+                if (_maintenanceCard.Description != text) _maintenanceCard.Description = text;
+            }
+            if (_updatesCard != null)
+            {
+                string text = AppBusy ? _updatesDescription + "\n" + notice : _updatesDescription;
+                if (_updatesCard.Description != text) _updatesCard.Description = text;
+            }
         }
 
         /// <summary>Desplaza el area de contenido hasta la tarjeta indicada.</summary>
@@ -258,20 +327,22 @@ namespace ClamGuard
             return toggle;
         }
 
-        private NumericUpDown NewNumber(int min, int max, int width)
+        private WheelSafeNumericUpDown NewNumber(int min, int max, int width)
         {
-            NumericUpDown number = new NumericUpDown();
+            WheelSafeNumericUpDown number = new WheelSafeNumericUpDown();
             number.Minimum = min;
             number.Maximum = max;
             number.Font = Theme.Ui(9f, FontStyle.Regular);
             number.Width = width;
             number.ValueChanged += OnValueChanged;
+            // Lo escrito cuenta como cambio antes de confirmarlo (Intro o salir del campo).
+            number.TextChanged += OnValueChanged;
             return number;
         }
 
         private ComboBox NewCombo(int width, params object[] items)
         {
-            ComboBox combo = new ComboBox();
+            ComboBox combo = new WheelSafeComboBox();
             combo.DropDownStyle = ComboBoxStyle.DropDownList;
             combo.Font = Theme.Ui(9f, FontStyle.Regular);
             combo.Items.AddRange(items);
@@ -495,7 +566,8 @@ namespace ClamGuard
                 _txtSignatureUrls));
 
             _lstCustomSignatures = NewList(64);
-            RoundedButton import = NewButton("Importar…", ButtonStyle.Secondary, 108);
+            RoundedButton import = GateWhileBusy(NewButton("Importar…", ButtonStyle.Secondary, 108));
+            _importSignatures = import;
             import.Click += delegate
             {
                 using (OpenFileDialog dialog = new OpenFileDialog())
@@ -512,7 +584,8 @@ namespace ClamGuard
                     }
                 }
             };
-            RoundedButton removeSig = NewButton("Quitar", ButtonStyle.Ghost, 108);
+            RoundedButton removeSig = GateWhileBusy(NewButton("Quitar", ButtonStyle.Ghost, 108));
+            _removeSignatures = removeSig;
             removeSig.Click += delegate
             {
                 if (_lstCustomSignatures.SelectedIndex < 0) return;
@@ -555,7 +628,8 @@ namespace ClamGuard
             AddRow(card, new SettingRow("Espacio máximo de la cuarentena:", string.Empty,
                 new InlineEditor(_numQuarantineMB, NewUnit("MB (se borran los más antiguos)"))));
 
-            RoundedButton allowed = NewButton("Ver", ButtonStyle.Secondary, 96);
+            RoundedButton allowed = GateWhileBusy(NewButton("Ver", ButtonStyle.Secondary, 96));
+            _allowList = allowed;
             allowed.Click += delegate
             {
                 using (AllowListDialog dialog = new AllowListDialog()) dialog.ShowDialog(FindForm());
@@ -569,6 +643,12 @@ namespace ClamGuard
             RoundedButton button = NewButton(text, style, width);
             button.Height = 34;
             button.Click += click;
+            return GateWhileBusy(button);
+        }
+
+        /// <summary>El boton se deshabilita mientras la aplicacion esta ocupada.</summary>
+        private RoundedButton GateWhileBusy(RoundedButton button)
+        {
             button.Enabled = !AppBusy;
             _actionButtons.Add(button);
             return button;
@@ -577,6 +657,7 @@ namespace ClamGuard
         private SectionCard BuildMaintenanceCard()
         {
             SectionCard card = new SectionCard("Mantenimiento", string.Empty);
+            _maintenanceCard = card;
 
             RoundedButton start = NewActionButton("Iniciar", ButtonStyle.Secondary, 100, delegate { ServiceAction(true); });
             RoundedButton stop = NewActionButton("Detener", ButtonStyle.Secondary, 100, delegate { ServiceAction(false); });
@@ -592,10 +673,14 @@ namespace ClamGuard
                 delegate { ShowDataFolder(AppPaths.LogsDir); });
             RoundedButton data = NewActionButton("Abrir carpeta de datos", ButtonStyle.Secondary, 170,
                 delegate { ShowDataFolder(AppPaths.DataDir); });
-            RoundedButton quarantine = NewActionButton("Abrir cuarentena", ButtonStyle.Secondary, 150, delegate
+            // La cuarentena se puede abrir durante una operacion (como desde el menu lateral).
+            RoundedButton quarantine = NewButton("Abrir cuarentena", ButtonStyle.Secondary, 150);
+            quarantine.Height = 34;
+            quarantine.Click += delegate
             {
                 using (QuarantineDialog dialog = new QuarantineDialog()) dialog.ShowDialog(FindForm());
-            });
+            };
+            _openQuarantine = quarantine;
             AddRow(card, new BlockRow("Datos y registros", string.Empty, new ActionsEditor(null, logs, data, quarantine)));
 
             RoundedButton uninstall = NewActionButton("Desinstalar servicio residente", ButtonStyle.Secondary, 220, Uninstall_Click);
@@ -620,8 +705,9 @@ namespace ClamGuard
 
         private SectionCard BuildUpdatesCard()
         {
-            SectionCard card = new SectionCard("Actualizaciones",
-                "Comprueba si hay una versión nueva de ClamGuard en GitHub.");
+            _updatesDescription = "Comprueba si hay una versión nueva de ClamGuard en GitHub.";
+            SectionCard card = new SectionCard("Actualizaciones", _updatesDescription);
+            _updatesCard = card;
             _checkUpdates = NewActionButton("Buscar actualizaciones", ButtonStyle.Secondary, 180, delegate
             {
                 if (_actions.CheckUpdates != null) _actions.CheckUpdates();
@@ -652,10 +738,24 @@ namespace ClamGuard
 
         // Arrancar el servicio puede tardar hasta 2 minutos: se hace fuera del hilo
         // de la interfaz para que la ventana no deje de responder.
+        /// <summary>
+        /// Marca el inicio o el fin de una accion larga del servicio: la pagina se
+        /// deshabilita, no se permite reiniciar y la ventana principal queda ocupada
+        /// (no deja empezar un analisis y el menu lateral muestra la accion).
+        /// </summary>
+        private void SetActionRunning(bool running, string status)
+        {
+            _actionRunning = running;
+            UseWaitCursor = running;
+            Enabled = !running;
+            Action<bool, string> notify = _actions.ActionRunning;
+            if (notify != null) notify(running, status);
+        }
+
         private async void ServiceAction(bool start)
         {
-            UseWaitCursor = true;
-            Enabled = false;
+            if (_actionRunning || AppBusy) return;
+            SetActionRunning(true, start ? "Iniciando el servicio residente…" : "Deteniendo el servicio residente…");
             string error = string.Empty;
             bool ok = false;
             try
@@ -672,9 +772,12 @@ namespace ClamGuard
             {
                 error = ex.Message;
             }
-            if (IsDisposed) return;
-            Enabled = true;
-            UseWaitCursor = false;
+            if (IsDisposed)
+            {
+                _actionRunning = false;
+                return;
+            }
+            SetActionRunning(false, null);
             if (!ok && !string.IsNullOrEmpty(error))
                 AskUser(error, "Servicio residente", MessageBoxButtons.OK, MessageBoxIcon.Error);
             UpdateServiceState();
@@ -682,6 +785,7 @@ namespace ClamGuard
 
         private async void Uninstall_Click(object sender, EventArgs e)
         {
+            if (_actionRunning || AppBusy) return;
             if (ResidentService.GetState() == ResidentState.NotInstalled)
             {
                 AskUser("El servicio residente no está instalado.", "Desinstalar",
@@ -695,8 +799,7 @@ namespace ClamGuard
                 "Desinstalar protección residente", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (confirm != DialogResult.Yes) return;
 
-            UseWaitCursor = true;
-            Enabled = false;
+            SetActionRunning(true, "Desinstalando el servicio residente…");
             string error = string.Empty;
             bool ok = false;
             try
@@ -713,9 +816,12 @@ namespace ClamGuard
             {
                 error = ex.Message;
             }
-            if (IsDisposed) return;
-            Enabled = true;
-            UseWaitCursor = false;
+            if (IsDisposed)
+            {
+                _actionRunning = false;
+                return;
+            }
+            SetActionRunning(false, null);
             if (!ok)
                 AskUser(error, "Desinstalar", MessageBoxButtons.OK, MessageBoxIcon.Error);
             UpdateServiceState();
@@ -743,9 +849,10 @@ namespace ClamGuard
         // Valores
         // ------------------------------------------------------------------
 
-        private static void SetNumber(NumericUpDown number, int value)
+        private static void SetNumber(WheelSafeNumericUpDown number, int value)
         {
-            number.Value = Math.Max(number.Minimum, Math.Min(number.Maximum, value));
+            // Tambien descarta lo escrito sin confirmar (al descartar o releer).
+            number.Reset(value);
         }
 
         private static void FillList(ListBox list, List<string> items)
@@ -807,10 +914,10 @@ namespace ClamGuard
             add(_txtClamDir.Text);
             add(_tglOnAccess.Checked);
             add(_tglRemovable.Checked);
-            add(_numMaxFile.Value);
+            add(_numMaxFile.PendingValue);
             add(_cboAction.SelectedIndex);
-            add(_numInterval.Value);
-            add(_numPort.Value);
+            add(_numInterval.PendingValue);
+            add(_numPort.PendingValue);
             add(_cboLanguage.SelectedIndex);
             add(_tglContextMenu.Checked);
             AppendList(sb, _lstMonitor);
@@ -819,15 +926,15 @@ namespace ClamGuard
             add(_tglAntiRansomware.Checked);
             add(_tglSchedule.Checked);
             add(_cboScheduleDay.SelectedIndex);
-            add(_numScheduleHour.Value);
+            add(_numScheduleHour.PendingValue);
             AppendList(sb, _lstExcluded);
             add(_txtExtensions.Text);
             add(_txtSignatureUrls.Text);
             add(_tglAllProfiles.Checked);
             add(_tglLowPrivilege.Checked);
-            add(_numThreads.Value);
-            add(_numQuarantineDays.Value);
-            add(_numQuarantineMB.Value);
+            add(_numThreads.PendingValue);
+            add(_numQuarantineDays.PendingValue);
+            add(_numQuarantineMB.PendingValue);
             return sb.ToString();
         }
 
@@ -869,24 +976,42 @@ namespace ClamGuard
             });
         }
 
-        private void UpdateEngineInfo()
+        /// <summary>
+        /// Muestra la carpeta del motor al momento y su version cuando la da
+        /// clamscan --version, que se ejecuta en segundo plano para no bloquear la
+        /// ventana. No afecta a los cambios pendientes (la etiqueta no es un ajuste).
+        /// </summary>
+        private async void UpdateEngineInfo()
         {
             string dir = AppPaths.FindClamAvDirectory(_txtClamDir.Text);
             _engineDir = dir;
+            int query = ++_engineQuery;
             if (dir == null)
             {
                 _lblEngineInfo.Text = "No se detecta una instalación válida de ClamAV.";
                 _lblEngineInfo.ForeColor = Theme.Warning;
+                return;
             }
-            else
+            // «Detectado: » es una sola palabra: la traduccion automatica de
+            // fragmentos no la cambia dentro de otro texto, se traduce aqui.
+            string detected = L10n.T("Detectado: ") + dir;
+            _lblEngineInfo.Text = detected;
+            _lblEngineInfo.ForeColor = Theme.Success;
+
+            AppSettings settings = _settings;
+            EngineInfo info;
+            try
             {
-                EngineInfo info = ClamAv.QueryEngine(_settings);
-                // «Detectado: » es una sola palabra: la traduccion automatica de
-                // fragmentos no la cambia dentro de otro texto, se traduce aqui.
-                _lblEngineInfo.Text = L10n.T("Detectado: ") + dir +
-                    (string.IsNullOrEmpty(info.Version) ? string.Empty : L10n.T("  ·  versión ") + info.Version);
-                _lblEngineInfo.ForeColor = Theme.Success;
+                info = await Task.Run(delegate { return ClamAv.QueryEngine(settings); });
             }
+            catch
+            {
+                return;
+            }
+            // Solo la ultima consulta, en el hilo de la interfaz y con la pagina viva.
+            if (IsDisposed || _lblEngineInfo.IsDisposed || query != _engineQuery || InvokeRequired) return;
+            if (info == null || string.IsNullOrEmpty(info.Version)) return;
+            _lblEngineInfo.Text = detected + L10n.T("  ·  versión ") + info.Version;
         }
 
         private static List<string> CollectList(ListBox list)

@@ -43,7 +43,10 @@ Write-Host "Compilando el arnes de capturas..."
 if ($LASTEXITCODE -ne 0) { throw "La compilacion fallo con codigo $LASTEXITCODE." }
 
 if (-not (Test-Path $Out)) { New-Item -ItemType Directory -Path $Out | Out-Null }
-Get-ChildItem (Join-Path $Out '*.png') -ErrorAction SilentlyContinue | Remove-Item -Force
+# Solo se borran las capturas que genera esta herramienta, no otros PNG de la carpeta.
+foreach ($pattern in @('panel-*.png', 'ajustes-*.png')) {
+    Get-ChildItem (Join-Path $Out $pattern) -ErrorAction SilentlyContinue | Remove-Item -Force
+}
 
 $data = Join-Path ([IO.Path]::GetTempPath()) ('ClamGuardShots-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $data | Out-Null
@@ -66,5 +69,5 @@ try {
 }
 if ($code -ne 0) { throw "El arnes de capturas termino con codigo $code." }
 
-$count = @(Get-ChildItem (Join-Path $Out '*.png')).Count
+$count = @(Get-ChildItem (Join-Path $Out 'panel-*.png')).Count + @(Get-ChildItem (Join-Path $Out 'ajustes-*.png')).Count
 Write-Host "Capturas guardadas en ${Out}: $count PNG"
