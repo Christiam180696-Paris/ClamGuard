@@ -250,6 +250,141 @@ namespace ClamGuard
         }
     }
 
+    /// <summary>Unidad fija para las herramientas de disco.</summary>
+    public sealed class ToolDrive
+    {
+        /// <summary>Letra con dos puntos («C:»).</summary>
+        public string Letter;
+        public string Label;
+        /// <summary>Sistema de archivos («NTFS», «FAT32»…).</summary>
+        public string Format;
+        public long SizeBytes;
+        /// <summary>«SSD», «HDD» o vacío si no se sabe.</summary>
+        public string MediaType;
+
+        public bool IsNtfs
+        {
+            get { return string.Equals(Format, "NTFS", StringComparison.OrdinalIgnoreCase); }
+        }
+
+        /// <summary>Texto del selector: «C: Windows · NTFS · 476 GB · SSD» (sin nombre: «E: exFAT · 60 GB»).</summary>
+        public override string ToString()
+        {
+            List<string> parts = new List<string>();
+            if (!string.IsNullOrEmpty(Label)) parts.Add(Label);
+            if (!string.IsNullOrEmpty(Format)) parts.Add(Format);
+            if (SizeBytes > 0) parts.Add(ClamAv.FormatBytes(SizeBytes));
+            if (!string.IsNullOrEmpty(MediaType)) parts.Add(MediaType);
+            string letter = Letter ?? string.Empty;
+            if (parts.Count == 0) return letter;
+            return letter + " " + string.Join(" · ", parts.ToArray());
+        }
+    }
+
+    /// <summary>Unidades fijas del equipo y su tipo (SSD o HDD) si Windows lo sabe.</summary>
+    public static class ToolDrives
+    {
+        private const string StorageNamespace = @"root\Microsoft\Windows\Storage";
+
+        /// <summary>Unidades fijas listas (DriveInfo), sin el tipo de disco.</summary>
+        public static IList<ToolDrive> FromSystem()
+        {
+            List<ToolDrive> drives = new List<ToolDrive>();
+            DriveInfo[] all;
+            try { all = DriveInfo.GetDrives(); }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Herramientas: no se pudieron enumerar las unidades: " + ex.Message);
+                return drives;
+            }
+            foreach (DriveInfo info in all)
+            {
+                try
+                {
+                    if (info.DriveType != DriveType.Fixed || !info.IsReady) continue;
+                    ToolDrive drive = new ToolDrive();
+                    drive.Letter = info.Name.Substring(0, 2).ToUpperInvariant();
+                    drive.Label = info.VolumeLabel ?? string.Empty;
+                    drive.Format = info.DriveFormat ?? string.Empty;
+                    drive.SizeBytes = info.TotalSize;
+                    drive.MediaType = string.Empty;
+                    drives.Add(drive);
+                }
+                catch (Exception)
+                {
+                    // Una unidad que deja de responder mientras se mira se omite.
+                }
+            }
+            return drives;
+        }
+
+        /// <summary>
+        /// «C:» → «SSD»/«HDD» con MSFT_Partition (letra → disco) y
+        /// MSFT_PhysicalDisk (MediaType 3 = HDD, 4 = SSD). Si algo falla, un
+        /// diccionario vacío: el selector no muestra el tipo. Es lento: no se
+        /// llama desde el hilo de la interfaz.
+        /// </summary>
+        public static IDictionary<string, string> DetectMediaTypes()
+        {
+            Dictionary<string, string> result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                Dictionary<string, string> diskTypes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (System.Management.ManagementBaseObject o in Query("SELECT DeviceId, MediaType FROM MSFT_PhysicalDisk"))
+                {
+                    using (o)
+                    {
+                        object id = o["DeviceId"];
+                        object media = o["MediaType"];
+                        if (id == null || media == null) continue;
+                        int type = Convert.ToInt32(media, CultureInfo.InvariantCulture);
+                        string name = type == 4 ? "SSD" : type == 3 ? "HDD" : string.Empty;
+                        if (name.Length > 0) diskTypes[Convert.ToString(id, CultureInfo.InvariantCulture)] = name;
+                    }
+                }
+                if (diskTypes.Count == 0) return result;
+                foreach (System.Management.ManagementBaseObject o in Query("SELECT DriveLetter, DiskNumber FROM MSFT_Partition"))
+                {
+                    using (o)
+                    {
+                        object letter = o["DriveLetter"];
+                        object disk = o["DiskNumber"];
+                        if (letter == null || disk == null) continue;
+                        char c = Convert.ToChar(letter, CultureInfo.InvariantCulture);
+                        if (!char.IsLetter(c)) continue;
+                        string type;
+                        if (diskTypes.TryGetValue(Convert.ToString(disk, CultureInfo.InvariantCulture), out type))
+                            result[char.ToUpperInvariant(c) + ":"] = type;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Herramientas: no se pudo saber el tipo de los discos: " + ex.Message);
+                result.Clear();
+            }
+            return result;
+        }
+
+        private static List<System.Management.ManagementBaseObject> Query(string wql)
+        {
+            List<System.Management.ManagementBaseObject> list = new List<System.Management.ManagementBaseObject>();
+            System.Management.ManagementScope scope = new System.Management.ManagementScope(StorageNamespace);
+            scope.Options.Timeout = TimeSpan.FromSeconds(20);
+            System.Management.EnumerationOptions options = new System.Management.EnumerationOptions();
+            options.Timeout = TimeSpan.FromSeconds(20);
+            options.ReturnImmediately = true;
+            options.Rewindable = false;
+            using (System.Management.ManagementObjectSearcher searcher = new System.Management.ManagementObjectSearcher(
+                scope, new System.Management.ObjectQuery(wql), options))
+            using (System.Management.ManagementObjectCollection results = searcher.Get())
+            {
+                foreach (System.Management.ManagementBaseObject o in results) list.Add(o);
+            }
+            return list;
+        }
+    }
+
     /// <summary>
     /// Último resultado de cada herramienta (tools.json en la carpeta de datos),
     /// guardado con el mismo mecanismo que la configuración (JsonStore).

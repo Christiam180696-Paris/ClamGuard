@@ -13,8 +13,10 @@ namespace ClamGuard
     /// espacio», que analiza en segundo plano cuanto ocupa cada categoria y borra
     /// las marcadas (RunAction: la aplicacion queda ocupada mientras borra).
     /// Despues, «Reparación de Windows» (SFC y DISM), que trabajan con un estado
-    /// propio de la pagina (no ocupan la aplicacion y se pueden cancelar). Solo
-    /// corre una herramienta a la vez.
+    /// propio de la pagina (no ocupan la aplicacion y se pueden cancelar). Luego
+    /// «Disco» (chkdsk /scan, reparar al reiniciar y defrag /O) y «Red» (vaciar la
+    /// caché DNS y restablecer Winsock), por el mismo camino. Solo corre una
+    /// herramienta a la vez.
     /// </summary>
     public sealed class ToolsPage : PageBase
     {
@@ -24,6 +26,15 @@ namespace ClamGuard
         private const string Caption = "Liberar espacio";
         /// <summary>SFC y DISM pueden tardar mucho en equipos lentos.</summary>
         public const int RepairTimeoutMs = 2 * 60 * 60 * 1000;
+        /// <summary>Optimizar un disco duro grande puede llevar horas.</summary>
+        public const int DefragTimeoutMs = 6 * 60 * 60 * 1000;
+        /// <summary>ipconfig, netsh y fsutil terminan enseguida.</summary>
+        public const int QuickTimeoutMs = 2 * 60 * 1000;
+
+        public const string OfflineRepairScheduled = "La reparación se hará la próxima vez que reinicies el equipo.";
+        public const string OfflineRepairFailed = "No se pudo programar la reparación.";
+        public const string RestartToComplete = "Reinicia el equipo para completar el cambio.";
+        private const string OfflineRepairCaption = "Reparar al reiniciar";
 
         private readonly IToolRunner _runner;
         private readonly Func<CleanupEngine> _cleanupFactory;
@@ -65,10 +76,40 @@ namespace ClamGuard
         private readonly Panel _repairSeparator;
         private readonly RepairTool _sfc;
         private readonly RepairTool _dism;
-        private RepairTool _repairing;
-        private CancellationTokenSource _repairCts;
+        /// <summary>Herramienta en marcha (SFC, DISM, chkdsk, fsutil, defrag, ipconfig o netsh).</summary>
+        private ToolRun _current;
         private int _repairRun;
         private Task _repairTask;
+
+        // Disco
+        private readonly SectionCard _diskCard;
+        private readonly LayoutRow _diskRow;
+        private readonly Label _driveCaption;
+        private readonly WheelSafeComboBox _drives;
+        private readonly Panel _diskSeparator1;
+        private readonly Panel _diskSeparator2;
+        private readonly RepairTool _chkdsk;
+        private readonly RepairTool _defrag;
+        private readonly RoundedButton _offlineRepair;
+        /// <summary>Unidad («C:») cuyo ultimo chkdsk pidio reparar sin conexion.</summary>
+        private string _offlineRepairDrive;
+        private Func<IList<ToolDrive>> _driveSource;
+        private int _driveGeneration;
+        private bool _fillingDrives;
+        private bool _mediaPending;
+
+        // Red
+        private readonly SectionCard _networkCard;
+        private readonly LayoutRow _networkRow;
+        private readonly Panel _networkSeparator;
+        private readonly RepairTool _dns;
+        private readonly RepairTool _winsock;
+
+        /// <summary>
+        /// Tipo de disco (SSD/HDD) por letra; se llama fuera del hilo de la
+        /// interfaz. Por defecto, WMI. Las pruebas lo sustituyen (null: no se mira).
+        /// </summary>
+        public Func<IDictionary<string, string>> MediaTypeSource;
 
         /// <summary>
         /// Preguntas y avisos de la pagina (por defecto, Msg.Show; las preguntas
@@ -194,12 +235,12 @@ namespace ClamGuard
             _repairCard = NewCard("Reparación de Windows",
                 "Comprueba y repara los archivos de Windows con las herramientas del propio sistema. Puedes seguir usando ClamGuard mientras trabajan.");
             _repairRow = new LayoutRow(ArrangeRepair);
-            _sfc = new RepairTool(this, ToolResultStore.Sfc, "sfc.exe", "/scannow",
+            _sfc = new RepairTool(this, ToolResultStore.Sfc, "sfc.exe", "/scannow", false, true, RepairTimeoutMs,
                 "Comprobar archivos del sistema",
                 "Busca archivos de Windows dañados o modificados y los sustituye por la copia correcta (sfc /scannow). Suele tardar entre 10 y 30 minutos.",
                 "Comprobar", "Comprobando los archivos del sistema…", "Comprobando los archivos del sistema… {0} %",
                 ToolParsers.Sfc);
-            _dism = new RepairTool(this, ToolResultStore.Dism, "DISM.exe", "/Online /Cleanup-Image /RestoreHealth",
+            _dism = new RepairTool(this, ToolResultStore.Dism, "DISM.exe", "/Online /Cleanup-Image /RestoreHealth", false, true, RepairTimeoutMs,
                 "Reparar la imagen de Windows",
                 "Repara la copia de Windows de la que SFC toma los archivos buenos; puede descargar lo necesario de Windows Update (DISM /RestoreHealth). Puede tardar bastante.",
                 "Reparar", "Reparando la imagen de Windows…", "Reparando la imagen de Windows… {0} %",
@@ -213,6 +254,73 @@ namespace ClamGuard
             _repairRow.Ready = true;
             _repairCard.AddRow(_repairRow);
             _scroll.Controls.Add(_repairCard);
+
+            // --- Disco ---------------------------------------------------------
+            _diskCard = NewCard("Disco",
+                "Comprueba el sistema de archivos y optimiza las unidades del equipo. Puedes seguir usando ClamGuard mientras trabajan.");
+            _diskRow = new LayoutRow(ArrangeDisk);
+            _driveCaption = NewLabel("Unidad", 9f, FontStyle.Bold, Theme.TextPrimary);
+            _drives = new WheelSafeComboBox();
+            _drives.DropDownStyle = ComboBoxStyle.DropDownList;
+            _drives.Font = Theme.Ui(9f, FontStyle.Regular);
+            _drives.SelectedIndexChanged += delegate
+            {
+                if (_fillingDrives) return;
+                UpdateState();
+                RelayoutTools();
+            };
+            _chkdsk = new RepairTool(this, ToolResultStore.Chkdsk, "chkdsk.exe", "{0} /scan", true, true, RepairTimeoutMs,
+                "Comprobar el disco",
+                "Busca errores en el sistema de archivos de la unidad sin dejar de usarla (chkdsk /scan). Si hay algo que reparar sin conexión, te propone hacerlo al reiniciar.",
+                "Comprobar errores", "Comprobando la unidad {0}…", "Comprobando la unidad {1}… {0} %",
+                ToolParsers.ChkdskScan);
+            _offlineRepair = NewButton(OfflineRepairCaption, ButtonStyle.Primary, 150);
+            _offlineRepair.Visible = false;
+            _offlineRepair.Click += delegate { ScheduleOfflineRepair(); };
+            _chkdsk.Extra = _offlineRepair;
+            _defrag = new RepairTool(this, ToolResultStore.Defrag, "defrag.exe", "{0} /O", true, true, DefragTimeoutMs,
+                "Optimizar la unidad",
+                "Desfragmenta los discos duros y envía TRIM a los SSD, según el tipo de unidad (defrag /O). En discos grandes puede tardar bastante.",
+                "Optimizar unidad", "Optimizando la unidad {0}…", "Optimizando la unidad {1}… {0} %",
+                ToolParsers.Generic);
+            _diskSeparator1 = NewSeparator();
+            _diskSeparator2 = NewSeparator();
+            _diskRow.Controls.Add(_driveCaption);
+            _diskRow.Controls.Add(_drives);
+            _diskRow.Controls.Add(_diskSeparator1);
+            _chkdsk.AddTo(_diskRow);
+            _diskRow.Controls.Add(_diskSeparator2);
+            _defrag.AddTo(_diskRow);
+            _diskRow.Ready = true;
+            _diskCard.AddRow(_diskRow);
+            _scroll.Controls.Add(_diskCard);
+
+            // --- Red -----------------------------------------------------------
+            _networkCard = NewCard("Red",
+                "Arregla problemas de conexión habituales con las herramientas de red de Windows.");
+            _networkRow = new LayoutRow(ArrangeNetwork);
+            _dns = new RepairTool(this, ToolResultStore.Dns, "ipconfig.exe", "/flushdns", false, false, QuickTimeoutMs,
+                "Caché DNS",
+                "Borra las direcciones de sitios web que Windows tiene guardadas. Útil si una página no carga o se abre una versión antigua (ipconfig /flushdns).",
+                "Vaciar caché DNS", "Vaciando la caché DNS…", "Vaciando la caché DNS…",
+                ToolParsers.Generic);
+            _winsock = new RepairTool(this, ToolResultStore.Winsock, "netsh.exe", "winsock reset", false, false, QuickTimeoutMs,
+                "Winsock",
+                "Devuelve la configuración de red de Windows a su estado inicial; arregla conexiones estropeadas por programas que la modifican (netsh winsock reset). Después hay que reiniciar el equipo.",
+                "Restablecer Winsock", "Restableciendo Winsock…", "Restableciendo Winsock…",
+                ToolParsers.Generic);
+            _winsock.SuccessHint = RestartToComplete;
+            _networkSeparator = NewSeparator();
+            _dns.AddTo(_networkRow);
+            _networkRow.Controls.Add(_networkSeparator);
+            _winsock.AddTo(_networkRow);
+            _networkRow.Ready = true;
+            _networkCard.AddRow(_networkRow);
+            _scroll.Controls.Add(_networkCard);
+
+            MediaTypeSource = ToolDrives.DetectMediaTypes;
+            _driveSource = ToolDrives.FromSystem;
+            ReloadDrives();
 
             ShowNotAnalyzed();
             UpdateSummary();
@@ -252,8 +360,64 @@ namespace ClamGuard
         /// <summary>Fila «Reparar la imagen de Windows» (DISM /RestoreHealth).</summary>
         public RepairTool Dism { get { return _dism; } }
 
+        /// <summary>Tarjeta «Disco».</summary>
+        public SectionCard DiskCard { get { return _diskCard; } }
+
+        /// <summary>Tarjeta «Red».</summary>
+        public SectionCard NetworkCard { get { return _networkCard; } }
+
+        /// <summary>Selector de unidad de la tarjeta «Disco».</summary>
+        public ComboBox DriveList { get { return _drives; } }
+
+        /// <summary>Unidad elegida (null si no hay ninguna).</summary>
+        public ToolDrive SelectedDrive { get { return _drives.SelectedItem as ToolDrive; } }
+
+        /// <summary>Fila «Comprobar el disco» (chkdsk X: /scan).</summary>
+        public RepairTool Chkdsk { get { return _chkdsk; } }
+
+        /// <summary>«Reparar al reiniciar» (fsutil dirty set X:), solo tras un chkdsk que lo pide.</summary>
+        public RoundedButton OfflineRepairButton { get { return _offlineRepair; } }
+
+        /// <summary>Fila «Optimizar la unidad» (defrag X: /O).</summary>
+        public RepairTool Defrag { get { return _defrag; } }
+
+        /// <summary>Fila «Caché DNS» (ipconfig /flushdns).</summary>
+        public RepairTool Dns { get { return _dns; } }
+
+        /// <summary>Fila «Winsock» (netsh winsock reset).</summary>
+        public RepairTool Winsock { get { return _winsock; } }
+
+        /// <summary>
+        /// Unidades fijas que ofrece el selector (por defecto, DriveInfo). Al
+        /// cambiarla se vuelve a cargar la lista; las pruebas pasan una propia.
+        /// </summary>
+        public Func<IList<ToolDrive>> DriveSource
+        {
+            get { return _driveSource; }
+            set
+            {
+                _driveSource = value;
+                ReloadDrives();
+            }
+        }
+
+        /// <summary>Elige la unidad con esa letra («C:»); false si no esta en la lista.</summary>
+        public bool SelectDrive(string letter)
+        {
+            for (int i = 0; i < _drives.Items.Count; i++)
+            {
+                ToolDrive drive = _drives.Items[i] as ToolDrive;
+                if (drive != null && string.Equals(drive.Letter, letter, StringComparison.OrdinalIgnoreCase))
+                {
+                    _drives.SelectedIndex = i;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /// <summary>Hay una herramienta de la pagina en marcha (solo una a la vez).</summary>
-        public bool ToolRunning { get { return CleanupRunning || _repairing != null; } }
+        public bool ToolRunning { get { return CleanupRunning || _current != null; } }
 
         /// <summary>El analisis o la limpieza estan en marcha.</summary>
         private bool CleanupRunning { get { return _analyzing || _cleaning; } }
@@ -268,21 +432,29 @@ namespace ClamGuard
 
         /// <summary>
         /// El analisis y la limpieza se detienen entre un archivo y el siguiente;
-        /// SFC y DISM terminan su proceso.
+        /// SFC, DISM, chkdsk y defrag terminan su proceso. ipconfig, netsh y fsutil
+        /// terminan enseguida y no se cancelan.
         /// </summary>
         public override bool CanCancelAction
         {
-            get { return (_repairing != null && _repairCts != null) || (CleanupRunning && _cts != null); }
+            get { return (_current != null && _current.Cancellable) || (CleanupRunning && _cts != null); }
+        }
+
+        /// <summary>Con ipconfig, netsh o fsutil en marcha se espera a que terminen (unos segundos).</summary>
+        public override bool BlocksExit
+        {
+            get { return base.BlocksExit || (_current != null && !_current.Cancellable); }
         }
 
         public override bool CancelAction()
         {
             if (!CanCancelAction) return false;
-            if (_repairing != null)
+            ToolRun run = _current;
+            if (run != null)
             {
-                try { _repairCts.Cancel(); }
+                try { run.Cts.Cancel(); }
                 catch (ObjectDisposedException) { }
-                _repairing.ShowCanceling();
+                run.Tool.ShowCanceling();
                 UpdateState();
                 return true;
             }
@@ -295,19 +467,21 @@ namespace ClamGuard
         }
 
         /// <summary>
-        /// Escape: SFC y DISM tardan mucho, asi que antes de cancelarlos se
-        /// pregunta (por defecto «No»). El analisis y la limpieza se cancelan sin mas.
+        /// Escape: SFC, DISM, chkdsk y defrag tardan mucho, asi que antes de
+        /// cancelarlos se pregunta (por defecto «No»). El analisis y la limpieza se
+        /// cancelan sin mas.
         /// </summary>
         public override bool CancelActionByUser()
         {
-            RepairTool tool = _repairing;
-            if (tool != null && _repairCts != null)
+            ToolRun run = _current;
+            if (run != null)
             {
-                DialogResult answer = AskUser(L10n.T("¿Cancelar «{0}»? Tendrás que volver a empezar desde el principio.", tool.Title),
-                    tool.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (!run.Cancellable) return false;
+                DialogResult answer = AskUser(L10n.T("¿Cancelar «{0}»? Tendrás que volver a empezar desde el principio.", run.Tool.Title),
+                    run.Tool.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (answer != DialogResult.Yes) return false;
                 // Mientras se preguntaba pudo terminar.
-                if (_repairing != tool) return false;
+                if (_current != run) return false;
             }
             return CancelAction();
         }
@@ -432,15 +606,16 @@ namespace ClamGuard
                     try { cts.Cancel(); }
                     catch (ObjectDisposedException) { }
                 }
-                // SFC o DISM: el ejecutor termina su proceso al cancelar.
-                CancellationTokenSource repair = _repairCts;
-                if (repair != null)
+                // SFC, DISM, chkdsk o defrag: el ejecutor termina su proceso al cancelar.
+                ToolRun run = _current;
+                if (run != null && run.Cancellable)
                 {
-                    try { repair.Cancel(); }
+                    try { run.Cts.Cancel(); }
                     catch (ObjectDisposedException) { }
                 }
                 // Se espera a que el ejecutor termine el proceso (Kill espera hasta 5 s)
-                // para no dejar sfc.exe o DISM.exe huerfanos al salir.
+                // para no dejar sfc.exe o DISM.exe huerfanos al salir; ipconfig, netsh
+                // y fsutil terminan solos en ese tiempo.
                 Task repairTask = _repairTask;
                 if (repairTask != null && !repairTask.IsCompleted)
                 {
@@ -477,6 +652,14 @@ namespace ClamGuard
             card.Dock = DockStyle.None;
             card.SizeChanged += delegate { if (!_layingOut) _scroll.PerformLayout(); };
             return card;
+        }
+
+        private static Panel NewSeparator()
+        {
+            Panel separator = new Panel();
+            separator.BackColor = Theme.Border;
+            separator.Height = 1;
+            return separator;
         }
 
         private static CardPanel NewNotice(string text)
@@ -553,7 +736,8 @@ namespace ClamGuard
         private void LayoutColumn()
         {
             // Durante la construccion las tarjetas aun no existen.
-            if (_layingOut || _cleanupCard == null || _cleanupRow == null || _repairCard == null || _repairRow == null) return;
+            if (_layingOut || _cleanupCard == null || _cleanupRow == null || _repairCard == null || _repairRow == null ||
+                _diskCard == null || _diskRow == null || _networkCard == null || _networkRow == null) return;
             _layingOut = true;
             try
             {
@@ -579,6 +763,12 @@ namespace ClamGuard
 
                 PlaceCard(_repairCard, _repairRow, x, y, width);
                 y += _repairCard.Height + Px(CardGap);
+
+                PlaceCard(_diskCard, _diskRow, x, y, width);
+                y += _diskCard.Height + Px(CardGap);
+
+                PlaceCard(_networkCard, _networkRow, x, y, width);
+                y += _networkCard.Height + Px(CardGap);
             }
             finally
             {
@@ -734,7 +924,8 @@ namespace ClamGuard
 
         private void UpdateState()
         {
-            if (_cancel == null || _sfc == null || _dism == null) return;
+            if (_cancel == null || _sfc == null || _dism == null || _chkdsk == null || _defrag == null ||
+                _dns == null || _winsock == null) return;
             bool running = CleanupRunning;
             bool any = ToolRunning;
             _analyze.Enabled = !any && !ActionRunning;
@@ -748,9 +939,14 @@ namespace ClamGuard
                 _bar.IsIndeterminate = false;
                 _bar.Visible = false;
             }
-            // SFC y DISM no dependen de AppBusy: solo de que no corra otra herramienta.
-            _sfc.UpdateButtons(!any && !ActionRunning);
-            _dism.UpdateButtons(!any && !ActionRunning);
+            // Las herramientas de Windows no dependen de AppBusy: solo de que no corra
+            // otra herramienta.
+            bool canStart = !any && !ActionRunning;
+            _sfc.UpdateButtons(canStart);
+            _dism.UpdateButtons(canStart);
+            if (UpdateDiskState(canStart)) layout = true;
+            _dns.UpdateButtons(canStart);
+            _winsock.UpdateButtons(canStart);
 
             if (any)
             {
@@ -773,6 +969,7 @@ namespace ClamGuard
             if (layout)
             {
                 _cleanupRow.PerformLayout();
+                _diskRow.PerformLayout();
                 _scroll.PerformLayout();
             }
         }
@@ -1032,41 +1229,309 @@ namespace ClamGuard
 
         private void RelayoutRepair()
         {
-            if (_repairRow == null || _layingOut) return;
+            RelayoutTools();
+        }
+
+        private void RelayoutTools()
+        {
+            if (_repairRow == null || _diskRow == null || _networkRow == null || _layingOut) return;
             _repairRow.PerformLayout();
+            _diskRow.PerformLayout();
+            _networkRow.PerformLayout();
             _scroll.PerformLayout();
         }
 
         private void UpdateRepairLast()
         {
-            if (_sfc == null || _dism == null) return;
+            if (_sfc == null || _dism == null || _chkdsk == null || _defrag == null || _dns == null || _winsock == null) return;
             _sfc.UpdateLast();
             _dism.UpdateLast();
-            RelayoutRepair();
+            _chkdsk.UpdateLast();
+            _defrag.UpdateLast();
+            _dns.UpdateLast();
+            _winsock.UpdateLast();
+            RelayoutTools();
+        }
+
+        // ------------------------------------------------------------------
+        // Disco y Red
+        // ------------------------------------------------------------------
+
+        private int ArrangeDisk(int width, bool apply)
+        {
+            int pad = Px(20);
+            int inner = Math.Max(Px(120), width - pad * 2);
+            int y = Px(10);
+            int captionWidth = TextRenderer.MeasureText(_driveCaption.Text, _driveCaption.Font).Width + Px(8);
+            int comboHeight = _drives.Height;
+            bool comboBelow = captionWidth + Px(12) + Px(200) > inner;
+            int comboLeft = comboBelow ? pad : pad + captionWidth + Px(12);
+            int comboWidth = Math.Max(Px(120), Math.Min(Px(460), pad + inner - comboLeft));
+            if (apply)
+            {
+                _driveCaption.SetBounds(pad, y, captionWidth, comboBelow ? Px(22) : comboHeight);
+                _drives.SetBounds(comboLeft, comboBelow ? y + Px(24) : y, comboWidth, comboHeight);
+            }
+            y += (comboBelow ? Px(24) : 0) + comboHeight + Px(16);
+            if (apply) _diskSeparator1.SetBounds(pad, y, inner, 1);
+            y += 1 + Px(16);
+            y = _chkdsk.Arrange(pad, y, inner, apply);
+            y += Px(16);
+            if (apply) _diskSeparator2.SetBounds(pad, y, inner, 1);
+            y += 1 + Px(16);
+            y = _defrag.Arrange(pad, y, inner, apply);
+            return y + Px(18);
+        }
+
+        private int ArrangeNetwork(int width, bool apply)
+        {
+            int pad = Px(20);
+            int inner = Math.Max(Px(120), width - pad * 2);
+            int y = Px(10);
+            y = _dns.Arrange(pad, y, inner, apply);
+            y += Px(16);
+            if (apply) _networkSeparator.SetBounds(pad, y, inner, 1);
+            y += 1 + Px(16);
+            y = _winsock.Arrange(pad, y, inner, apply);
+            return y + Px(18);
         }
 
         /// <summary>
-        /// SFC o DISM en segundo plano sin ocupar la aplicacion (como la busqueda
-        /// de IOC): se pueden cancelar y el antivirus sigue disponible. Las lineas
-        /// y el final vuelven a la interfaz con BeginInvoke, sin depender del
-        /// contexto de sincronizacion del hilo.
+        /// Botones de la tarjeta Disco segun la unidad elegida. Devuelve true si
+        /// cambio algo que mueve la distribucion.
         /// </summary>
-        private void StartRepair(RepairTool tool)
+        private bool UpdateDiskState(bool canStart)
         {
-            if (tool == null || ToolRunning || ActionRunning || IsDisposed || !IsHandleCreated) return;
-            CancellationTokenSource cts = new CancellationTokenSource();
-            CancellationToken token = cts.Token;
-            int run = ++_repairRun;
-            _repairing = tool;
-            _repairCts = cts;
-            tool.Begin();
+            ToolDrive drive = SelectedDrive;
+            bool ntfs = drive != null && drive.IsNtfs;
+            string text = drive != null && !ntfs ? L10n.T("Solo unidades NTFS") : L10n.T("Comprobar errores");
+            bool layout = false;
+            if (_chkdsk.Button.Text != text)
+            {
+                _chkdsk.Button.Text = text;
+                layout = true;
+            }
+            _chkdsk.UpdateButtons(canStart && ntfs);
+            _defrag.UpdateButtons(canStart && drive != null);
+            _drives.Enabled = !ToolRunning && _drives.Items.Count > 0;
+            bool offline = !_chkdsk.Running && drive != null && _offlineRepairDrive != null &&
+                string.Equals(_offlineRepairDrive, drive.Letter, StringComparison.OrdinalIgnoreCase);
+            if (_chkdsk.ExtraShown != offline)
+            {
+                _chkdsk.ExtraShown = offline;
+                layout = true;
+            }
+            _offlineRepair.Enabled = offline && canStart;
+            return layout;
+        }
+
+        /// <summary>Letra sin los dos puntos para los textos («la unidad C»); vacio si no hay.</summary>
+        public static string DriveName(string letter)
+        {
+            return string.IsNullOrEmpty(letter) ? string.Empty : letter.TrimEnd(':');
+        }
+
+        /// <summary>Letra de la unidad elegida («C:») o null.</summary>
+        private string SelectedLetter()
+        {
+            ToolDrive drive = SelectedDrive;
+            return drive != null && !string.IsNullOrEmpty(drive.Letter) ? drive.Letter : null;
+        }
+
+        /// <summary>Vuelve a leer las unidades (DriveSource) conservando la elegida.</summary>
+        public void ReloadDrives()
+        {
+            if (_drives == null) return;
+            int generation = ++_driveGeneration;
+            IList<ToolDrive> drives = null;
+            Func<IList<ToolDrive>> source = _driveSource;
+            if (source != null)
+            {
+                try { drives = source(); }
+                catch (Exception ex) { AppLog.Warn("Herramientas: no se pudieron leer las unidades: " + ex.Message); }
+            }
+            string previous = SelectedLetter();
+            FillDrives(drives, previous);
+            _mediaPending = false;
+            bool unknown = false;
+            if (drives != null)
+            {
+                foreach (ToolDrive drive in drives)
+                    if (drive != null && string.IsNullOrEmpty(drive.MediaType)) unknown = true;
+            }
+            if (unknown && MediaTypeSource != null)
+            {
+                if (IsHandleCreated) StartMediaDetection(generation);
+                else _mediaPending = true;
+            }
             UpdateState();
-            RelayoutRepair();
-            AppLog.Info("Herramientas: " + tool.Exe + " " + tool.Arguments + " iniciado.");
+            RelayoutTools();
+        }
+
+        private void FillDrives(IList<ToolDrive> drives, string select)
+        {
+            _fillingDrives = true;
+            try
+            {
+                _drives.BeginUpdate();
+                _drives.Items.Clear();
+                int index = -1;
+                if (drives != null)
+                {
+                    foreach (ToolDrive drive in drives)
+                    {
+                        if (drive == null || string.IsNullOrEmpty(drive.Letter)) continue;
+                        int added = _drives.Items.Add(drive);
+                        if (index < 0 && select != null && string.Equals(drive.Letter, select, StringComparison.OrdinalIgnoreCase))
+                            index = added;
+                    }
+                }
+                if (index < 0 && _drives.Items.Count > 0) index = 0;
+                _drives.SelectedIndex = index;
+            }
+            finally
+            {
+                _drives.EndUpdate();
+                _fillingDrives = false;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (_mediaPending)
+            {
+                _mediaPending = false;
+                StartMediaDetection(_driveGeneration);
+            }
+        }
+
+        /// <summary>El tipo de disco se pregunta a WMI en otro hilo y vuelve con BeginInvoke.</summary>
+        private void StartMediaDetection(int generation)
+        {
+            Func<IDictionary<string, string>> source = MediaTypeSource;
+            if (source == null) return;
+            Task.Run(delegate
+            {
+                IDictionary<string, string> types = null;
+                try { types = source(); }
+                catch (Exception ex) { AppLog.Warn("Herramientas: tipo de disco: " + ex.Message); }
+                if (types == null || types.Count == 0 || IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate { ApplyMediaTypes(generation, types); });
+                }
+                // Tambien ObjectDisposedException: la pagina se cerro mientras tanto.
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        private void ApplyMediaTypes(int generation, IDictionary<string, string> types)
+        {
+            if (IsDisposed || generation != _driveGeneration) return;
+            List<ToolDrive> drives = new List<ToolDrive>();
+            bool changed = false;
+            foreach (object item in _drives.Items)
+            {
+                ToolDrive drive = item as ToolDrive;
+                if (drive == null) continue;
+                string type;
+                if (string.IsNullOrEmpty(drive.MediaType) && types.TryGetValue(drive.Letter, out type) && !string.IsNullOrEmpty(type))
+                {
+                    drive.MediaType = type;
+                    changed = true;
+                }
+                drives.Add(drive);
+            }
+            // El texto de cada elemento se toma al añadirlo: se vuelve a llenar.
+            if (changed) FillDrives(drives, SelectedLetter());
+        }
+
+        /// <summary>
+        /// «Reparar al reiniciar»: solo tras un chkdsk de esta unidad que pidio
+        /// reparar sin conexion. Pregunta (por defecto «No») y marca el volumen
+        /// para que Windows lo repare al arrancar (fsutil dirty set X:).
+        /// </summary>
+        private void ScheduleOfflineRepair()
+        {
+            string letter = SelectedLetter();
+            if (letter == null || ToolRunning || ActionRunning || IsDisposed ||
+                !string.Equals(letter, _offlineRepairDrive, StringComparison.OrdinalIgnoreCase)) return;
+            string question = L10n.T("Windows reparará la unidad {0} la próxima vez que reinicies el equipo. La reparación puede tardar y mientras tanto no podrás usar el equipo.", DriveName(letter)) +
+                "\n\n" + L10n.T("¿Continuar?");
+            if (AskUser(question, L10n.T(OfflineRepairCaption), MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            // Mientras se preguntaba pudo empezar otra herramienta o cambiar la unidad.
+            if (ToolRunning || ActionRunning || !string.Equals(letter, SelectedLetter(), StringComparison.OrdinalIgnoreCase)) return;
+            ToolRun run = new ToolRun();
+            run.Tool = _chkdsk;
+            run.Exe = "fsutil.exe";
+            run.Arguments = "dirty set " + letter;
+            run.Target = letter;
+            run.Parser = ToolParsers.Generic;
+            run.TimeoutMs = QuickTimeoutMs;
+            run.Cancellable = false;
+            run.ScheduleRepair = true;
+            run.StatusText = L10n.T("Programando la reparación de la unidad {0}…", DriveName(letter));
+            StartRun(run);
+        }
+
+        // ------------------------------------------------------------------
+        // Ejecucion de las herramientas de Windows
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Boton de una herramienta: Winsock pregunta antes (por defecto «No»)
+        /// porque hay que reiniciar; chkdsk y defrag usan la unidad elegida.
+        /// </summary>
+        private void OnToolClick(RepairTool tool)
+        {
+            if (tool == null || ToolRunning || ActionRunning || IsDisposed) return;
+            string target = null;
+            if (tool.NeedsDrive)
+            {
+                target = SelectedLetter();
+                if (target == null) return;
+                if (tool == _chkdsk && !SelectedDrive.IsNtfs) return;
+            }
+            if (tool == _winsock)
+            {
+                string question = L10n.T("Restablecer Winsock devuelve la configuración de red de Windows a su estado inicial. Algunos programas de red (VPN, cortafuegos de otros fabricantes) pueden dejar de funcionar hasta que los reinstales, y hay que reiniciar el equipo para completar el cambio.") +
+                    "\n\n" + L10n.T("¿Continuar?");
+                if (AskUser(question, L10n.T("Restablecer Winsock"), MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                if (ToolRunning || ActionRunning || IsDisposed) return;
+            }
+            ToolRun run = new ToolRun();
+            run.Tool = tool;
+            run.Exe = tool.Exe;
+            run.Arguments = tool.ArgumentsFor(target);
+            run.Target = target;
+            run.Parser = tool.Parse;
+            run.TimeoutMs = tool.TimeoutMs;
+            run.Cancellable = tool.Cancellable;
+            run.SaveKey = tool.Key;
+            StartRun(run);
+        }
+
+        /// <summary>
+        /// Una herramienta en segundo plano sin ocupar la aplicacion (como la
+        /// busqueda de IOC): SFC, DISM, chkdsk y defrag se pueden cancelar y el
+        /// antivirus sigue disponible. Las lineas y el final vuelven a la interfaz
+        /// con BeginInvoke, sin depender del contexto de sincronizacion del hilo.
+        /// </summary>
+        private void StartRun(ToolRun run)
+        {
+            if (run == null || ToolRunning || ActionRunning || IsDisposed || !IsHandleCreated) return;
+            run.Cts = new CancellationTokenSource();
+            CancellationToken token = run.Cts.Token;
+            run.Id = ++_repairRun;
+            _current = run;
+            run.Tool.Begin(run.Target, run.StatusText, run.Cancellable);
+            UpdateState();
+            RelayoutTools();
+            AppLog.Info("Herramientas: " + run.Exe + " " + run.Arguments + " iniciado.");
 
             IToolRunner runner = _runner;
-            string exe = tool.Exe;
-            string arguments = tool.Arguments;
+            int id = run.Id;
             // El porcentaje se lee en el hilo del ejecutor y solo se avisa a la
             // interfaz cuando cambia (DISM repite su linea de progreso muchas veces).
             int[] lastPercent = new int[] { -1 };
@@ -1074,7 +1539,7 @@ namespace ClamGuard
             {
                 int percent = ToolParsers.ParsePercent(line);
                 if (percent < 0 || Interlocked.Exchange(ref lastPercent[0], percent) == percent) return;
-                PostRepairPercent(run, percent);
+                PostRepairPercent(id, percent);
             };
             _repairTask = Task.Run(delegate
             {
@@ -1082,36 +1547,36 @@ namespace ClamGuard
                 Exception error = null;
                 try
                 {
-                    result = runner.Run(exe, arguments, RealToolRunner.EncodingFor(exe), RepairTimeoutMs, token, onLine);
+                    result = runner.Run(run.Exe, run.Arguments, RealToolRunner.EncodingFor(run.Exe), run.TimeoutMs, token, onLine);
                 }
                 catch (Exception ex)
                 {
                     error = ex;
                 }
-                PostRepairDone(tool, cts, result, error);
+                PostRepairDone(run, result, error);
             });
         }
 
-        private void PostRepairDone(RepairTool tool, CancellationTokenSource cts, ProcessResult result, Exception error)
+        private void PostRepairDone(ToolRun run, ProcessResult result, Exception error)
         {
             if (IsDisposed || !IsHandleCreated) return;
             try
             {
-                BeginInvoke((MethodInvoker)delegate { FinishRepair(tool, cts, result, error); });
+                BeginInvoke((MethodInvoker)delegate { FinishRepair(run, result, error); });
             }
             // Tambien ObjectDisposedException: la pagina se cerro mientras tanto.
             catch (InvalidOperationException) { }
         }
 
-        private void FinishRepair(RepairTool tool, CancellationTokenSource cts, ProcessResult result, Exception error)
+        private void FinishRepair(ToolRun run, ProcessResult result, Exception error)
         {
-            string exe = tool.Exe;
+            RepairTool tool = run.Tool;
+            string exe = run.Exe;
             // Si el proceso ya habia terminado, un Cancelar tardio no descarta su resultado.
-            bool canceled = result != null ? result.Canceled : cts.IsCancellationRequested;
+            bool canceled = result != null ? result.Canceled : run.Cts.IsCancellationRequested;
             _repairTask = null;
-            if (_repairing == tool) _repairing = null;
-            if (_repairCts == cts) _repairCts = null;
-            cts.Dispose();
+            if (_current == run) _current = null;
+            run.Cts.Dispose();
             if (IsDisposed) return;
 
             ToolReport report;
@@ -1119,22 +1584,37 @@ namespace ClamGuard
             {
                 string message = error != null ? error.Message : ToolParsers.GenericFailed;
                 AppLog.Error("Herramientas: " + exe + ": " + message);
-                report = tool.Parse(-1, message, canceled);
+                report = run.Parser(-1, message, canceled);
             }
             else
             {
                 string output = result.Output ?? string.Empty;
                 if (!string.IsNullOrEmpty(result.Error)) output += Environment.NewLine + result.Error;
                 if (result.TimedOut) AppLog.Warn("Herramientas: " + exe + " superó el tiempo máximo y se detuvo.");
-                report = tool.Parse(result.ExitCode, output, canceled);
+                report = run.Parser(result.ExitCode, output, canceled);
+            }
+
+            if (run.ScheduleRepair)
+            {
+                // fsutil dirty set: no es una comprobacion, no sustituye el resultado de chkdsk.
+                bool ok = report.Outcome == ToolOutcome.Ok;
+                report.Summary = ok ? OfflineRepairScheduled : OfflineRepairFailed;
+                if (!ok && report.Outcome != ToolOutcome.Canceled) report.Outcome = ToolOutcome.Failed;
+                if (ok && string.Equals(_offlineRepairDrive, run.Target, StringComparison.OrdinalIgnoreCase)) _offlineRepairDrive = null;
+            }
+            else if (tool == _chkdsk && report.Outcome != ToolOutcome.Canceled)
+            {
+                if (report.Outcome == ToolOutcome.NeedsOfflineRepair) _offlineRepairDrive = run.Target;
+                else if (string.Equals(_offlineRepairDrive, run.Target, StringComparison.OrdinalIgnoreCase)) _offlineRepairDrive = null;
             }
             // Una cancelacion no dice nada del sistema: se conserva el ultimo resultado.
-            if (report.Outcome != ToolOutcome.Canceled) ToolResultStore.Save(tool.Key, DateTime.UtcNow, report.Summary);
-            AppLog.Info("Herramientas: " + exe + " terminó (" + report.Outcome + ", código " + report.ExitCode + "): " + report.Summary);
-            tool.Finish(report);
+            if (run.SaveKey != null && report.Outcome != ToolOutcome.Canceled)
+                ToolResultStore.Save(run.SaveKey, DateTime.UtcNow, report.Summary);
+            AppLog.Info("Herramientas: " + exe + " " + run.Arguments + " terminó (" + report.Outcome + ", código " + report.ExitCode + "): " + report.Summary);
+            tool.Finish(report, run.Target);
             tool.UpdateLast();
             UpdateState();
-            RelayoutRepair();
+            RelayoutTools();
         }
 
         /// <summary>
@@ -1154,9 +1634,30 @@ namespace ClamGuard
 
         private void OnRepairPercent(int run, int percent)
         {
-            RepairTool tool = _repairing;
-            if (IsDisposed || tool == null || run != _repairRun) return;
-            tool.ShowPercent(percent);
+            ToolRun current = _current;
+            if (IsDisposed || current == null || run != current.Id) return;
+            current.Tool.ShowPercent(percent);
+        }
+
+        /// <summary>Una ejecucion de herramienta: el comando, como se interpreta y si se cancela.</summary>
+        private sealed class ToolRun
+        {
+            public RepairTool Tool;
+            public string Exe;
+            public string Arguments;
+            /// <summary>Unidad («C:») de chkdsk, fsutil y defrag; null en las demas.</summary>
+            public string Target;
+            public Func<int, string, bool, ToolReport> Parser;
+            public int TimeoutMs;
+            public bool Cancellable;
+            /// <summary>Clave en ToolResultStore (null: no se guarda).</summary>
+            public string SaveKey;
+            /// <summary>fsutil dirty set (reparar al reiniciar).</summary>
+            public bool ScheduleRepair;
+            /// <summary>Texto mientras corre (null: el de la herramienta).</summary>
+            public string StatusText;
+            public CancellationTokenSource Cts;
+            public int Id;
         }
 
         private void DefaultShowReport(string title, string text)
@@ -1177,9 +1678,10 @@ namespace ClamGuard
         }
 
         /// <summary>
-        /// Una herramienta de reparacion (SFC o DISM) dentro de la tarjeta: titulo,
-        /// descripcion, ultimo resultado guardado, boton, «Cancelar», progreso y
-        /// resultado con «Ver detalles».
+        /// Una herramienta de Windows dentro de su tarjeta (SFC, DISM, chkdsk,
+        /// defrag, ipconfig o netsh): titulo, descripcion, ultimo resultado
+        /// guardado, boton (y uno extra opcional), «Cancelar», progreso y resultado
+        /// con «Ver detalles».
         /// </summary>
         public sealed class RepairTool
         {
@@ -1187,6 +1689,7 @@ namespace ClamGuard
             private readonly Func<int, string, bool, ToolReport> _parser;
             private readonly string _runningText;
             private readonly string _percentText;
+            private readonly string _argumentsFormat;
 
             private readonly Label _title;
             private readonly Label _description;
@@ -1205,16 +1708,22 @@ namespace ClamGuard
             private bool _cancelRequested;
             private bool _resultShown;
             private bool _hintShown;
+            private bool _runCancellable;
+            private string _target;
             private ToolReport _report;
 
-            internal RepairTool(ToolsPage page, string key, string exe, string arguments, string title,
-                string description, string buttonText, string runningText, string percentText,
-                Func<int, string, bool, ToolReport> parser)
+            /// <param name="arguments">Argumentos; con una unidad, «{0}» es su letra («C:»).</param>
+            internal RepairTool(ToolsPage page, string key, string exe, string arguments, bool needsDrive,
+                bool cancellable, int timeoutMs, string title, string description, string buttonText,
+                string runningText, string percentText, Func<int, string, bool, ToolReport> parser)
             {
                 _page = page;
                 Key = key;
                 Exe = exe;
-                Arguments = arguments;
+                _argumentsFormat = arguments;
+                NeedsDrive = needsDrive;
+                Cancellable = cancellable;
+                TimeoutMs = timeoutMs;
                 _parser = parser;
                 _runningText = runningText;
                 _percentText = percentText;
@@ -1233,7 +1742,7 @@ namespace ClamGuard
                 _bar.BackColor = Theme.Surface;
                 _bar.Visible = false;
                 _button = NewButton(buttonText, ButtonStyle.Secondary, 110);
-                _button.Click += delegate { _page.StartRepair(this); };
+                _button.Click += delegate { _page.OnToolClick(this); };
                 _cancel = NewButton("Cancelar", ButtonStyle.Secondary, 100);
                 _cancel.Visible = false;
                 _cancel.Click += delegate { _page.CancelAction(); };
@@ -1269,7 +1778,41 @@ namespace ClamGuard
             /// <summary>Clave en ToolResultStore («sfc» o «dism»).</summary>
             public string Key { get; private set; }
             public string Exe { get; private set; }
-            public string Arguments { get; private set; }
+
+            /// <summary>Argumentos con la unidad elegida (chkdsk y defrag) o los fijos.</summary>
+            public string Arguments { get { return ArgumentsFor(NeedsDrive ? _page.SelectedLetter() : null); } }
+
+            /// <summary>chkdsk y defrag trabajan sobre la unidad elegida.</summary>
+            public bool NeedsDrive { get; private set; }
+
+            /// <summary>SFC, DISM, chkdsk y defrag se cancelan; ipconfig y netsh no hace falta.</summary>
+            public bool Cancellable { get; private set; }
+
+            public int TimeoutMs { get; private set; }
+
+            /// <summary>Aviso bajo un resultado correcto (Winsock: reiniciar).</summary>
+            public string SuccessHint { get; set; }
+
+            /// <summary>Boton extra junto al principal (chkdsk: «Reparar al reiniciar»).</summary>
+            internal RoundedButton Extra { get; set; }
+
+            /// <summary>El boton extra esta a la vista (nunca mientras corre).</summary>
+            internal bool ExtraShown
+            {
+                get { return _extraShown; }
+                set
+                {
+                    _extraShown = value;
+                    if (Extra != null) Extra.Visible = value && !_running;
+                }
+            }
+            private bool _extraShown;
+
+            internal string ArgumentsFor(string target)
+            {
+                if (!NeedsDrive) return _argumentsFormat;
+                return string.Format(_argumentsFormat, target ?? string.Empty);
+            }
 
             public string Title { get { return _title.Text; } }
             public RoundedButton Button { get { return _button; } }
@@ -1302,6 +1845,7 @@ namespace ClamGuard
                 parent.Controls.Add(_title);
                 parent.Controls.Add(_description);
                 parent.Controls.Add(_cancel);
+                if (Extra != null) parent.Controls.Add(Extra);
                 parent.Controls.Add(_button);
                 parent.Controls.Add(_last);
                 parent.Controls.Add(_status);
@@ -1318,8 +1862,9 @@ namespace ClamGuard
             internal void UpdateButtons(bool canStart)
             {
                 _button.Enabled = canStart;
-                _cancel.Visible = _running;
-                _cancel.Enabled = _running && !_cancelRequested;
+                _cancel.Visible = _running && _runCancellable;
+                _cancel.Enabled = _running && _runCancellable && !_cancelRequested;
+                if (Extra != null) Extra.Visible = _extraShown && !_running;
             }
 
             internal void UpdateLast()
@@ -1331,15 +1876,20 @@ namespace ClamGuard
                     : L10n.T("Aún no se ha ejecutado en este equipo.");
             }
 
-            internal void Begin()
+            /// <param name="target">Unidad («C:») o null.</param>
+            /// <param name="statusText">Texto mientras corre (null: el de la herramienta).</param>
+            internal void Begin(string target, string statusText, bool cancellable)
             {
                 _running = true;
+                _runCancellable = cancellable;
+                _target = target;
                 _cancelRequested = false;
                 _report = null;
                 _bar.Value = 0;
                 _bar.IsIndeterminate = true;
                 _bar.Visible = true;
-                _status.Text = L10n.T(_runningText);
+                if (Extra != null) Extra.Visible = false;
+                _status.Text = statusText ?? L10n.T(_runningText, DriveName(target));
                 _status.Visible = true;
                 _last.Visible = false;
                 _resultShown = false;
@@ -1353,7 +1903,7 @@ namespace ClamGuard
                 if (!_running) return;
                 _bar.IsIndeterminate = false;
                 _bar.Value = percent;
-                if (!_cancelRequested) _status.Text = L10n.T(_percentText, percent);
+                if (!_cancelRequested) _status.Text = L10n.T(_percentText, percent, DriveName(_target));
             }
 
             internal void ShowCanceling()
@@ -1362,7 +1912,8 @@ namespace ClamGuard
                 _status.Text = L10n.T("Cancelando…");
             }
 
-            internal void Finish(ToolReport report)
+            /// <param name="target">Unidad («C:») que precede al resumen, o null.</param>
+            internal void Finish(ToolReport report, string target)
             {
                 _running = false;
                 _cancelRequested = false;
@@ -1373,7 +1924,8 @@ namespace ClamGuard
 
                 // Siempre el resumen del interprete: «reparacion pendiente» comparte
                 // resultado con «ya hay otra en marcha» pero no el texto.
-                _resultText.Text = L10n.Tr(report.Summary ?? string.Empty);
+                string summary = L10n.Tr(report.Summary ?? string.Empty);
+                _resultText.Text = string.IsNullOrEmpty(target) ? summary : L10n.T("Unidad {0}", DriveName(target)) + " · " + summary;
                 Color fill, border, glyphColor;
                 string glyph;
                 if (report.Outcome == ToolOutcome.Ok || report.Outcome == ToolOutcome.FixedProblems)
@@ -1401,8 +1953,14 @@ namespace ClamGuard
                 _result.Invalidate();
 
                 // SFC que no pudo reparar: primero DISM y luego otra vez SFC.
-                _hintShown = Key == ToolResultStore.Sfc && report.Outcome == ToolOutcome.ProblemsNotFixed;
-                _hint.Text = _hintShown ? L10n.T("Ejecuta «Reparar la imagen de Windows» y vuelve a comprobar.") : string.Empty;
+                // Winsock correcto: hay que reiniciar.
+                string hint = null;
+                if (Key == ToolResultStore.Sfc && report.Outcome == ToolOutcome.ProblemsNotFixed)
+                    hint = L10n.T("Ejecuta «Reparar la imagen de Windows» y vuelve a comprobar.");
+                else if (!string.IsNullOrEmpty(SuccessHint) && report.Outcome == ToolOutcome.Ok)
+                    hint = L10n.T(SuccessHint);
+                _hintShown = hint != null;
+                _hint.Text = hint ?? string.Empty;
                 _hint.Visible = _hintShown;
                 _last.Visible = !_resultShown;
             }
@@ -1454,7 +2012,11 @@ namespace ClamGuard
                 int gap = Px(8);
                 FitButton(_button);
                 FitButton(_cancel);
-                int buttonsWidth = _button.Width + (_running ? _cancel.Width + gap : 0);
+                bool cancelShown = _running && _runCancellable;
+                bool extraShown = Extra != null && _extraShown && !_running;
+                if (Extra != null) FitButton(Extra);
+                int buttonsWidth = _button.Width + (cancelShown ? _cancel.Width + gap : 0) +
+                    (extraShown ? Extra.Width + gap : 0);
                 // Si el titulo no cabe junto a los botones (ventana estrecha), los botones bajan.
                 int titleNeed = TextRenderer.MeasureText(_title.Text, _title.Font).Width + Px(8);
                 bool buttonsBelow = titleNeed + Px(16) + buttonsWidth > width;
@@ -1471,10 +2033,15 @@ namespace ClamGuard
                     _title.SetBounds(left, y, textWidth, titleHeight);
                     _description.SetBounds(left, y + titleHeight + Px(2), textWidth, descHeight);
                     int x = buttonsBelow ? left : left + width - buttonsWidth;
-                    if (_running)
+                    if (cancelShown)
                     {
                         _cancel.Location = new Point(x, buttonsTop);
                         x += _cancel.Width + gap;
+                    }
+                    if (extraShown)
+                    {
+                        Extra.Location = new Point(x, buttonsTop);
+                        x += Extra.Width + gap;
                     }
                     _button.Location = new Point(x, buttonsTop);
                 }

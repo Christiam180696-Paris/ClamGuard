@@ -510,6 +510,51 @@ namespace ClamGuard
             Pump(400);
             Save(form, outDir, "herramientas-reparacion-resultado-" + suffix); saved++;
 
+            // Disco y Red: unidades de ejemplo (no se mira el equipo de verdad).
+            page.MediaTypeSource = null;
+            List<ToolDrive> drives = new List<ToolDrive>();
+            drives.Add(SampleDrive("C:", "Windows", "NTFS", 511101108224L, "SSD"));
+            drives.Add(SampleDrive("D:", "Datos", "NTFS", 1000202039296L, "HDD"));
+            drives.Add(SampleDrive("E:", "", "exFAT", 64021856256L, ""));
+            page.DriveSource = delegate { return drives; };
+            page.Ask = delegate { return DialogResult.Yes; };
+            ScrollableControl toolsScroll = page.DiskCard.Parent as ScrollableControl;
+
+            // chkdsk pide reparar sin conexion; Winsock restablecido (pide reiniciar).
+            runner.Lines = new string[] { "Progress: 100 of 100 done; Stage: 100%; Total: 100%" };
+            runner.Output = "Windows has scanned the file system and found problems.\r\nRun CHKDSK with the /spotfix option to fix the problems.";
+            runner.ExitCode = 3;
+            page.Chkdsk.Button.PerformClick();
+            WaitFor(delegate { return !page.ToolRunning; });
+            runner.Lines = new string[0];
+            runner.Output = "Sucessfully reset the Winsock Catalog.";
+            runner.ExitCode = 0;
+            page.Winsock.Button.PerformClick();
+            WaitFor(delegate { return !page.ToolRunning; });
+            if (toolsScroll != null) toolsScroll.ScrollControlIntoView(page.NetworkCard);
+            if (toolsScroll != null) toolsScroll.ScrollControlIntoView(page.DiskCard);
+            Pump(400);
+            Save(form, outDir, "herramientas-disco-red-resultado-" + suffix); saved++;
+
+            // Optimizando D: al 37 %.
+            page.SelectDrive("D:");
+            runner.Lines = new string[] { "Invoking defragmentation on Datos (D:)...", "Pre-Optimization: 37% complete..." };
+            runner.Block = true;
+            page.Defrag.Button.PerformClick();
+            WaitFor(delegate { return page.Defrag.Percent == 37; });
+            if (toolsScroll != null) toolsScroll.ScrollControlIntoView(page.DiskCard);
+            Pump(400);
+            Save(form, outDir, "herramientas-disco-red-curso-" + suffix); saved++;
+            page.CancelAction();
+            WaitFor(delegate { return !page.ToolRunning; });
+            runner.Block = false;
+
+            // Unidad que no es NTFS y final de la pagina.
+            page.SelectDrive("E:");
+            if (toolsScroll != null) toolsScroll.AutoScrollPosition = new Point(0, toolsScroll.DisplayRectangle.Height);
+            Pump(400);
+            Save(form, outDir, "herramientas-disco-red-final-" + suffix); saved++;
+
             try { File.Delete(AppPaths.ToolResultsFile); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
@@ -532,6 +577,7 @@ namespace ClamGuard
         {
             public string[] Lines = new string[0];
             public string Output = string.Empty;
+            public int ExitCode;
             public bool Block;
 
             public ProcessResult Run(string exe, string arguments, System.Text.Encoding outputEncoding, int timeoutMs,
@@ -541,12 +587,24 @@ namespace ClamGuard
                 if (Block) token.WaitHandle.WaitOne(60000);
                 ProcessResult result = new ProcessResult();
                 result.Output = Output;
+                result.ExitCode = ExitCode;
                 result.Canceled = token.IsCancellationRequested;
                 return result;
             }
         }
 
-        private static CleanupCategory SampleCategory(CleanupKind kind, long bytes, int files)
+        private static ToolDrive SampleDrive(string letter, string label, string format, long size, string media)
+        {
+            ToolDrive drive = new ToolDrive();
+            drive.Letter = letter;
+            drive.Label = label;
+            drive.Format = format;
+            drive.SizeBytes = size;
+            drive.MediaType = media;
+            return drive;
+        }
+
+                private static CleanupCategory SampleCategory(CleanupKind kind, long bytes, int files)
         {
             CleanupCategory cat = new CleanupCategory();
             cat.Kind = kind;
