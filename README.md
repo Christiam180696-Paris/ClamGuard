@@ -86,9 +86,12 @@ correspondiente de Ajustes aparece activado y no se puede desactivar.
 
 A la izquierda, un **menú lateral** reúne todas las secciones: **Panel**,
 **Cortafuegos**, **Cuarentena**, **IOC**, **Auditoría**, **Historial** y, abajo,
-**Ajustes** y **Acerca de**. **Panel** y **Ajustes** son páginas de la propia
-ventana; las demás entradas abren su ventana como antes. Mientras hay una tarea
-en curso, el menú muestra su progreso.
+**Ajustes** y **Acerca de**. Cada entrada es una página de la propia ventana
+(no se abren ventanas aparte): arriba, una tarjeta de resumen con el estado y
+las cifras clave, y debajo tarjetas por tema. Mientras hay una tarea en curso,
+el menú muestra su progreso; puedes seguir visitando las páginas, pero las
+acciones de Cortafuegos, IOC y Auditoría esperan a que termine (Cuarentena e
+Historial siguen funcionando).
 
 - **Panel**: tarjetas de análisis, protección residente, firmas, IOC,
   cortafuegos y auditoría, y el registro de actividad.
@@ -98,6 +101,19 @@ en curso, el menú muestra su progreso.
   **Descartar**; nada se aplica hasta guardar. Si sales de Ajustes, ocultas la
   ventana o cierras ClamGuard con cambios sin guardar, se pregunta si quieres
   guardarlos.
+- **Cortafuegos**: estado de los perfiles, modo (Normal, Bloquear todo, Permitir
+  todo) en tarjetas seleccionables y listas de programas, puertos y reglas
+  activas (ver [Cortafuegos de Windows](#cortafuegos-de-windows)).
+- **Cuarentena**: archivos aislados con restaurar, eliminar y consulta en
+  VirusTotal. Al terminar un análisis la lista se actualiza sola.
+- **IOC**: indicadores disponibles, búsqueda en el equipo (que se puede detener)
+  y resultados (ver [Indicadores de compromiso](#indicadores-de-compromiso-ioc)).
+- **Auditoría**: estado de la auditoría de Windows, carpeta y accesos que se
+  registran, y los eventos leídos, que se actualizan cada minuto mientras la
+  página está a la vista (ver [Auditoría de archivos](#auditoría-de-archivos)).
+- **Historial**: todas las detecciones con exportación a CSV o HTML (ver
+  [Amenazas y cuarentena](#amenazas-y-cuarentena)).
+- **Acerca de**: versión, enlaces, licencia y convivencia con Windows.
 
 ### Análisis
 
@@ -575,9 +591,11 @@ antigua.
 Compila `dist\ClamGuard.Shots.Test.exe` (todo `src\*.cs` más
 `tools\UiShots.cs`) y lo ejecuta con una carpeta de datos temporal y
 `CLAMGUARD_NO_ELEVATE=1`. No pide permisos de administrador ni instala, despliega
-o arranca nada: la ventana se crea sin su trabajo de arranque. Guarda el Panel y
-Ajustes (arriba, Carpetas, Protección avanzada, Mantenimiento y con cambios sin
-guardar) en español e inglés, a escala 1.0 y 1.5 (`Form.Scale`, aproximada) y
+o arranca nada: la ventana se crea sin su trabajo de arranque. Guarda todas las
+páginas del menú lateral (Panel; Ajustes arriba, en Carpetas, Protección
+avanzada, Mantenimiento y con cambios sin guardar; Cortafuegos, Cuarentena, IOC,
+Auditoría, Historial y Acerca de en varios estados, con datos de ejemplo) en
+español e inglés, a escala 1.0 y 1.5 (`Form.Scale`, aproximada) y
 con el DPI real de la pantalla (`-dpi<ppp>`, la referencia para revisar el
 escalado). `dist\` no se sube al repositorio.
 

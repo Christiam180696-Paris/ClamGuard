@@ -83,9 +83,11 @@ Settings toggle is shown on and cannot be turned off.
 
 A **side menu** on the left holds every section: **Dashboard**, **Firewall**,
 **Quarantine**, **IOC**, **Audit**, **History** and, at the bottom, **Settings**
-and **About**. **Dashboard** and **Settings** are pages of the window itself; the
-other entries open their own window as before. While a task is running, the menu
-shows its progress.
+and **About**. Every entry is a page of the window itself (no separate windows
+open): a summary card with the status and key figures at the top, and cards by
+topic below. While a task is running, the menu shows its progress; you can keep
+visiting the pages, but the Firewall, IOC and Audit actions wait until it ends
+(Quarantine and History keep working).
 
 - **Dashboard**: cards for scanning, resident protection, signatures, IOC,
   firewall and auditing, plus the activity log.
@@ -95,6 +97,19 @@ shows its progress.
   at the bottom; nothing is applied until you save. If you leave Settings, hide
   the window or exit ClamGuard with unsaved changes, you are asked whether to
   save them.
+- **Firewall**: profile status, mode (Normal, Block all, Allow all) as selectable
+  cards, and lists of programs, ports and enabled rules (see
+  [Windows Firewall](#windows-firewall)).
+- **Quarantine**: isolated files with restore, delete and VirusTotal lookup. The
+  list refreshes by itself when a scan ends.
+- **IOC**: available indicators, computer search (which can be stopped) and
+  results (see [Indicators of compromise](#indicators-of-compromise-ioc)).
+- **Audit**: Windows auditing status, the folder and kinds of access recorded,
+  and the events read, refreshed every minute while the page is in view (see
+  [File auditing](#file-auditing)).
+- **History**: every detection, with CSV or HTML export (see
+  [Threats and quarantine](#threats-and-quarantine)).
+- **About**: version, links, license and coexistence with Windows.
 
 ### Scans
 
@@ -567,8 +582,10 @@ It builds `dist\ClamGuard.Shots.Test.exe` (all of `src\*.cs` plus
 `tools\UiShots.cs`) and runs it with a temporary data folder and
 `CLAMGUARD_NO_ELEVATE=1`. It does not ask for administrator rights and does not
 install, deploy or start anything: the window is created without its startup
-work. It saves the Dashboard and Settings (top, Folders, Advanced protection,
-Maintenance and with unsaved changes) in Spanish and English, at scale 1.0 and
+work. It saves every side-menu page (Dashboard; Settings at the top, Folders,
+Advanced protection, Maintenance and with unsaved changes; Firewall, Quarantine,
+IOC, Audit, History and About in several states, with sample data) in Spanish and
+English, at scale 1.0 and
 1.5 (`Form.Scale`, approximate) and at the screen's real DPI (`-dpi<dpi>`, the
 reference for checking scaling). `dist\` is not committed.
 
