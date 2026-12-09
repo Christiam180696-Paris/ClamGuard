@@ -32,6 +32,8 @@ sustituirlo.
   motor ClamAV y de las firmas.
 - Búsqueda de indicadores de compromiso (IOC), auditoría de archivos y
   administrador del cortafuegos de Windows.
+- Herramientas de Windows (versión 1.3.0): liberar espacio, comprobar y reparar
+  los archivos del sistema, comprobar y optimizar discos y arreglar la red.
 - Interfaz en español y en inglés.
 
 ## Requisitos
@@ -85,7 +87,8 @@ correspondiente de Ajustes aparece activado y no se puede desactivar.
 ### Ventana principal
 
 A la izquierda, un **menú lateral** reúne todas las secciones: **Panel**,
-**Cortafuegos**, **Cuarentena**, **IOC**, **Auditoría**, **Historial** y, abajo,
+**Cortafuegos**, **Cuarentena**, **IOC**, **Auditoría**, **Historial**,
+**Herramientas** y, abajo,
 **Ajustes** y **Acerca de**. Cada entrada es una página de la propia ventana
 (no se abren ventanas aparte): arriba, una tarjeta de resumen con el estado y
 las cifras clave, y debajo tarjetas por tema. Mientras hay una tarea en curso,
@@ -113,6 +116,8 @@ Historial siguen funcionando).
   página está a la vista (ver [Auditoría de archivos](#auditoría-de-archivos)).
 - **Historial**: todas las detecciones con exportación a CSV o HTML (ver
   [Amenazas y cuarentena](#amenazas-y-cuarentena)).
+- **Herramientas**: utilidades de Windows para liberar espacio y comprobar el
+  sistema (ver [Herramientas de Windows](#herramientas-de-windows)).
 - **Acerca de**: versión, enlaces, licencia y convivencia con Windows.
 
 ### Análisis
@@ -374,6 +379,50 @@ Administrador sencillo del cortafuegos de Windows (similar a TinyWall):
 Los nombres de regla se limpian de caracteres especiales antes de pasarlos a
 `netsh`.
 
+## Herramientas de Windows
+
+Novedad de la versión **1.3.0**. La página **Herramientas** reúne utilidades del
+propio Windows para que no tengas que abrir una consola de administrador. Arriba,
+un resumen con la última limpieza; debajo, cuatro tarjetas. Solo corre una
+herramienta a la vez, y cada fila recuerda su último resultado («Última vez: …»)
+con **Ver detalles** para leer la salida completa.
+
+- **Liberar espacio**: **Analizar** calcula, sin borrar nada, cuánto ocupa cada
+  categoría: temporales de Windows (`%WINDIR%\Temp`), temporales de cada usuario
+  (`AppData\Local\Temp` de cada perfil), papelera de reciclaje, caché de Windows
+  Update (`SoftwareDistribution\Download`), miniaturas (`thumbcache_*.db`) e
+  informes de errores de Windows (WER). Todo queda marcado salvo la papelera.
+  **Limpiar seleccionado** pregunta antes de borrar, con la cantidad aproximada
+  (la real puede variar), y se puede cancelar entre un archivo y el siguiente.
+  Los archivos en uso se saltan. Para borrar la caché de Update se detiene
+  Windows Update y después se vuelve a arrancar.
+- **Reparación de Windows**: **Comprobar archivos del sistema** (`sfc /scannow`)
+  y **Reparar la imagen de Windows** (`DISM /Online /Cleanup-Image
+  /RestoreHealth`), con su porcentaje. Si SFC no puede reparar algo, propone
+  ejecutar DISM y volver a comprobar.
+- **Disco**: eliges la unidad (con su tipo, SSD o HDD, si Windows lo sabe).
+  **Comprobar errores** (`chkdsk X: /scan`, solo NTFS) busca errores sin dejar
+  de usar la unidad; si hay algo que reparar sin conexión, aparece **Reparar al
+  reiniciar** (`fsutil dirty set X:`), que pregunta antes. **Optimizar unidad**
+  (`defrag X: /O`) desfragmenta los discos duros y envía TRIM a los SSD. Cada
+  unidad muestra su propio resultado.
+- **Red**: **Vaciar caché DNS** (`ipconfig /flushdns`) y **Restablecer Winsock**
+  (`netsh winsock reset`, pregunta antes; luego hay que reiniciar).
+
+SFC, DISM, chkdsk y la optimización no ocupan ClamGuard: puedes seguir usándolo
+y cancelarlos (Escape pregunta antes). Si sales con uno en marcha, ClamGuard
+pregunta y lo termina. Los comandos se ejecutan desde `System32` con su ruta
+completa, sin consola y sin ventana.
+
+**La limpieza nunca toca tus archivos personales ni los datos de ClamGuard**:
+solo trabaja dentro de las carpetas de las categorías anteriores, nunca entra en
+la carpeta de datos de ClamGuard (`%ProgramData%\ClamGuard`) ni en nada cuyo nombre
+empiece por «ClamGuard», y no sigue uniones ni enlaces simbólicos. Cada carpeta y
+archivo se abre sin seguir puntos de reanálisis y se comprueba que su ruta real
+está dentro de la categoría antes de borrarlo con ese mismo identificador; las
+carpetas que recorre quedan bloqueadas contra cambios de nombre mientras tanto.
+Lo que no supera esas comprobaciones se salta.
+
 ## Configuración avanzada
 
 En **Ajustes → Protección avanzada**:
@@ -470,6 +519,7 @@ Administradores tienen acceso a esta carpeta. El programa está en
 | `defender-state.json` | Marca de pausa de Windows Defender de versiones anteriores (se elimina al reactivarlo). |
 | `allowlist.txt` | Archivos marcados como seguros (SHA-256). |
 | `firewall-state.txt` | Reglas activas guardadas al usar «Bloquear todo». |
+| `tools.json` | Último resultado de cada herramienta de la página Herramientas. |
 | `logs\clamguard.log` | Registro de la interfaz. |
 | `logs\resident.log` | Registro del servicio residente. |
 | `logs\msi-install.log` | Registro de la instalación del MSI de ClamAV. |
@@ -594,7 +644,8 @@ Compila `dist\ClamGuard.Shots.Test.exe` (todo `src\*.cs` más
 o arranca nada: la ventana se crea sin su trabajo de arranque. Guarda todas las
 páginas del menú lateral (Panel; Ajustes arriba, en Carpetas, Protección
 avanzada, Mantenimiento y con cambios sin guardar; Cortafuegos, Cuarentena, IOC,
-Auditoría, Historial y Acerca de en varios estados, con datos de ejemplo) en
+Auditoría, Historial, Herramientas y Acerca de en varios estados, con datos de
+ejemplo) en
 español e inglés, a escala 1.0 y 1.5 (`Form.Scale`, aproximada) y
 con el DPI real de la pantalla (`-dpi<ppp>`, la referencia para revisar el
 escalado). `dist\` no se sube al repositorio.

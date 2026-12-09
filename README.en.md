@@ -30,6 +30,8 @@ ClamGuard is designed to **work alongside Windows Defender**, not to replace it.
   the signatures.
 - Indicator of compromise (IOC) search, file auditing and a Windows Firewall
   manager.
+- Windows tools (version 1.3.0): free up space, check and repair system files,
+  check and optimize drives and fix the network.
 - Interface in Spanish and English.
 
 ## Requirements
@@ -82,7 +84,8 @@ Settings toggle is shown on and cannot be turned off.
 ### Main window
 
 A **side menu** on the left holds every section: **Dashboard**, **Firewall**,
-**Quarantine**, **IOC**, **Audit**, **History** and, at the bottom, **Settings**
+**Quarantine**, **IOC**, **Audit**, **History**, **Tools** and, at the bottom,
+**Settings**
 and **About**. Every entry is a page of the window itself (no separate windows
 open): a summary card with the status and key figures at the top, and cards by
 topic below. While a task is running, the menu shows its progress; you can keep
@@ -109,6 +112,8 @@ visiting the pages, but the Firewall, IOC and Audit actions wait until it ends
   [File auditing](#file-auditing)).
 - **History**: every detection, with CSV or HTML export (see
   [Threats and quarantine](#threats-and-quarantine)).
+- **Tools**: Windows utilities to free up space and check the system (see
+  [Windows tools](#windows-tools)).
 - **About**: version, links, license and coexistence with Windows.
 
 ### Scans
@@ -367,6 +372,49 @@ A simple Windows Firewall manager (similar to TinyWall):
 
 Rule names are stripped of special characters before being passed to `netsh`.
 
+## Windows tools
+
+New in version **1.3.0**. The **Tools** page brings together Windows' own
+utilities so you do not have to open an administrator console. At the top, a
+summary with the last cleanup; below it, four cards. Only one tool runs at a
+time, and every row remembers its last result ("Last run: …") with **View
+details** to read the full output.
+
+- **Free up space**: **Analyze** works out, without deleting anything, how much
+  each category takes up: Windows temporary files (`%WINDIR%\Temp`), every
+  user's temporary files (`AppData\Local\Temp` of each profile), the Recycle
+  Bin, the Windows Update cache (`SoftwareDistribution\Download`), thumbnails
+  (`thumbcache_*.db`) and Windows error reports (WER). Everything is checked
+  except the Recycle Bin. **Clean selected** asks before deleting, showing the
+  approximate amount (the real one may differ), and can be canceled between one
+  file and the next. Files in use are skipped. To delete the Update cache,
+  Windows Update is stopped and started again afterwards.
+- **Windows repair**: **Check system files** (`sfc /scannow`) and **Repair the
+  Windows image** (`DISM /Online /Cleanup-Image /RestoreHealth`), with their
+  percentage. If SFC cannot repair something, it suggests running DISM and
+  checking again.
+- **Disk**: you choose the drive (with its type, SSD or HDD, when Windows knows
+  it). **Check for errors** (`chkdsk X: /scan`, NTFS only) looks for errors while
+  you keep using the drive; if something must be repaired offline, **Repair on
+  restart** (`fsutil dirty set X:`) appears and asks first. **Optimize drive**
+  (`defrag X: /O`) defragments hard disks and sends TRIM to SSDs. Each drive
+  shows its own result.
+- **Network**: **Flush DNS cache** (`ipconfig /flushdns`) and **Reset Winsock**
+  (`netsh winsock reset`, asks first; a restart is needed afterwards).
+
+SFC, DISM, chkdsk and optimization do not keep ClamGuard busy: you can keep using
+it and cancel them (Escape asks first). If you exit while one is running,
+ClamGuard asks and ends it. The commands run from `System32` with their full
+path, without a console or a window.
+
+**Cleanup never touches your personal files or ClamGuard's data**: it only works
+inside the folders of the categories above, never enters ClamGuard's data folder
+(`%ProgramData%\ClamGuard`) or anything whose name starts with "ClamGuard", and
+does not follow junctions or symbolic links. Every folder and file is opened
+without following reparse points, and its real path is checked to be inside the
+category before it is deleted through that same handle; the folders being walked
+cannot be renamed meanwhile. Anything that fails these checks is skipped.
+
 ## Advanced settings
 
 In **Settings → Advanced protection**:
@@ -461,6 +509,7 @@ Administrators can access this folder. The program lives in
 | `defender-state.json` | Windows Defender pause marker from earlier versions (deleted when Defender is turned back on). |
 | `allowlist.txt` | Files marked as safe (SHA-256). |
 | `firewall-state.txt` | Active rules saved when using "Block all". |
+| `tools.json` | Last result of each tool on the Tools page. |
 | `logs\clamguard.log` | Interface log. |
 | `logs\resident.log` | Resident service log. |
 | `logs\msi-install.log` | ClamAV MSI installation log. |
@@ -584,7 +633,8 @@ It builds `dist\ClamGuard.Shots.Test.exe` (all of `src\*.cs` plus
 install, deploy or start anything: the window is created without its startup
 work. It saves every side-menu page (Dashboard; Settings at the top, Folders,
 Advanced protection, Maintenance and with unsaved changes; Firewall, Quarantine,
-IOC, Audit, History and About in several states, with sample data) in Spanish and
+IOC, Audit, History, Tools and About in several states, with sample data) in
+Spanish and
 English, at scale 1.0 and
 1.5 (`Form.Scale`, approximate) and at the screen's real DPI (`-dpi<dpi>`, the
 reference for checking scaling). `dist\` is not committed.
