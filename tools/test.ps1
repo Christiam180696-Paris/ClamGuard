@@ -2290,6 +2290,9 @@ try {
         $null = $closingMethod.Invoke($mf, [object[]]@($mf, $ev))
         return $ev
     }
+    # Sin residente (salvo donde se diga): cerrar sale de verdad.
+    $mf.ResidentRunningCheck = [Func[bool]]{ $false }
+    $mfType.GetField('_trayHintShown', $npi).SetValue($mf, $true)
     # Accion de Ajustes (servicio): no se puede cancelar, hay que esperar.
     $setRunningMf.Invoke($sp, @($true, 'Deteniendo el servicio residente...'))
     $script:exitMsgs.Clear()
@@ -2301,6 +2304,31 @@ try {
     $setRunningMf.Invoke($sp, @($false, $null))
     Check 'Ventana: cerrar con una accion de pagina que no se cancela pide esperar' ($exitBlocked -and $ev.Cancel -and $script:exitMsgs.Count -eq 1 -and $exitMsg -eq $waitText -and -not $evShutdown.Cancel) "bloquea=$exitBlocked cancelado=$($ev.Cancel) mensajes=$($script:exitMsgs -join ' | ') apagado=$($evShutdown.Cancel)"
     Check 'Ventana: al terminar la accion ya no se bloquea la salida' (-not $mf.PageWorkBlocksExit())
+
+    # Con el residente activo, cerrar con una accion que no se cancela solo oculta la ventana.
+    $mf.ResidentRunningCheck = [Func[bool]]{ $true }
+    $mf.Show()
+    $setRunningMf.Invoke($sp, @($true, 'Deteniendo el servicio residente...'))
+    $script:exitMsgs.Clear()
+    $ev = Invoke-MfClosing ([System.Windows.Forms.CloseReason]::UserClosing)
+    $hidVisible = $mf.Visible
+    $hidRunning = $sp.ActionRunning
+    $setRunningMf.Invoke($sp, @($false, $null))
+    Check 'Ventana: con el residente activo cerrar con una accion de pagina oculta sin preguntar' ($ev.Cancel -and -not $hidVisible -and $hidRunning -and $script:exitMsgs.Count -eq 0 -and -not $mf.IsDisposed -and -not [bool]$allowCloseField.GetValue($mf)) "cancelado=$($ev.Cancel) visible=$hidVisible mensajes=$($script:exitMsgs -join ' | ')"
+    $mf.ResidentRunningCheck = [Func[bool]]{ $false }
+
+    # Salir desde la bandeja: un segundo Salir no empieza otra salida y cada salida abortada libera la guarda.
+    $exitingField = $mfType.GetField('_exiting', $npi)
+    $trayExit = $mfType.GetMethod('TrayExit', $npi)
+    $exitingField.SetValue($mf, $true)
+    $script:exitMsgs.Clear()
+    $null = $trayExit.Invoke($mf, @())
+    $reentrantMsgs = $script:exitMsgs.Count
+    $exitingField.SetValue($mf, $false)
+    $setRunningMf.Invoke($sp, @($true, 'Deteniendo el servicio residente...'))
+    $null = $trayExit.Invoke($mf, @())
+    $setRunningMf.Invoke($sp, @($false, $null))
+    Check 'Ventana: Salir de la bandeja no se repite mientras sale y libera la guarda al abortar' ($reentrantMsgs -eq 0 -and $script:exitMsgs.Count -eq 1 -and $script:exitMsgs[0] -eq $waitText -and -not [bool]$exitingField.GetValue($mf) -and -not $mf.IsDisposed) "repetida=$reentrantMsgs mensajes=$($script:exitMsgs.Count) guarda=$($exitingField.GetValue($mf))"
 
     # Cuarentena restaurando: no se reinicia ni se sale.
     $qpmWorking = [ClamGuard.QuarantinePage].GetMethod('SetWorking', $npi)
@@ -2338,10 +2366,21 @@ try {
     $ev = Invoke-MfClosing ([System.Windows.Forms.CloseReason]::UserClosing)
     $allowCloseField.SetValue($mf, $false)
     Check 'Ventana: cerrar durante una busqueda de IOC con Si la cancela' ($script:exitMsgs.Count -eq 1 -and $ctsI2.IsCancellationRequested) "mensajes=$($script:exitMsgs.Count)"
+    # Con el residente activo y solo una busqueda de IOC: se oculta sin preguntar y la busqueda sigue.
+    $ctsI3 = New-Object System.Threading.CancellationTokenSource
+    $ipmCts.SetValue($ipm, $ctsI3)
+    $mf.ResidentRunningCheck = [Func[bool]]{ $true }
+    $mf.Show()
+    $script:exitMsgs.Clear()
+    $iBlocks3 = $mf.PageWorkBlocksExit()
+    $ev = Invoke-MfClosing ([System.Windows.Forms.CloseReason]::UserClosing)
+    $iHidVisible = $mf.Visible
+    Check 'Ventana: con el residente activo cerrar durante una busqueda de IOC oculta y no la cancela' ((-not $iBlocks3) -and $ev.Cancel -and -not $iHidVisible -and $script:exitMsgs.Count -eq 0 -and -not $ctsI3.IsCancellationRequested) "visible=$iHidVisible mensajes=$($script:exitMsgs.Count) cancelada=$($ctsI3.IsCancellationRequested)"
     $ipmSearching.SetValue($ipm, $false)
     $ipmCts.SetValue($ipm, $null)
     $setRunningMf.Invoke($ipm, @($false, $null))
     $mf.Ask = $null
+    $mf.ResidentRunningCheck = $null
 
     # Un MessageBox o un dialogo de archivo de una pagina deshabilita la ventana: no se reinicia.
     $null = $mf.Handle

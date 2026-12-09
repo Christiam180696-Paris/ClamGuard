@@ -38,6 +38,14 @@ namespace ClamGuard
         /// </summary>
         public Func<string, string, MessageBoxButtons, MessageBoxIcon, DialogResult> Ask;
 
+        /// <summary>
+        /// Comprueba si el servicio residente está activo; si es null, se consulta
+        /// el servicio. Tambien para pruebas.
+        /// </summary>
+        public Func<bool> ResidentRunningCheck;
+
+        private bool _exiting;
+
         private const string WaitForActionMessage = "Hay una acción en curso. Espera a que termine y vuelve a intentarlo.";
 
         private TableLayoutPanel _root;
@@ -549,7 +557,28 @@ namespace ClamGuard
             ShowUninstall();
         }
 
+        private bool IsResidentRunning()
+        {
+            Func<bool> check = ResidentRunningCheck;
+            return check != null ? check() : ResidentService.IsRunning();
+        }
+
         private async void TrayExit()
+        {
+            // Mientras se pregunta o se espera, un segundo Salir no empieza otra salida.
+            if (_exiting) return;
+            _exiting = true;
+            try
+            {
+                await TrayExitCore();
+            }
+            finally
+            {
+                _exiting = false;
+            }
+        }
+
+        private async Task TrayExitCore()
         {
             // Una acción de página que no se puede cancelar (cortafuegos, auditoría,
             // servicio) o una restauración de la cuarentena: hay que esperar.
@@ -574,7 +603,7 @@ namespace ClamGuard
                 return;
             }
 
-            if (ResidentService.IsRunning())
+            if (IsResidentRunning())
             {
                 // Salir de la ventana ya no detiene la protección: el residente es
                 // un servicio de Windows y sigue funcionando sin la interfaz.
@@ -606,6 +635,8 @@ namespace ClamGuard
                     AskUser(null, WaitForActionMessage, "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
+                // Mientras se esperaba pudo empezar una operación de la ventana.
+                if (_operation != null) return;
                 SetBusy(true, "Deteniendo el servicio residente…", false);
                 string error = string.Empty;
                 bool ok = false;
@@ -2702,18 +2733,27 @@ namespace ClamGuard
             }
 
             // Una acción de página que no se puede cancelar (cortafuegos, auditoría,
-            // servicio) o una restauración de la cuarentena: hay que esperar.
+            // servicio) o una restauración de la cuarentena: con el residente activo
+            // la ventana solo se oculta (no se pierde nada); si no, hay que esperar.
             if (PageWorkBlocksExit())
             {
                 e.Cancel = true;
-                AskUser(this, WaitForActionMessage, "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                if (IsResidentRunning()) HideToTray();
+                else AskUser(this, WaitForActionMessage, "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
             if (_busy)
             {
                 // Con el residente activo la ventana solo se oculta: Ajustes conserva sus cambios.
-                bool residentRunning = ResidentService.IsRunning();
+                bool residentRunning = IsResidentRunning();
+                if (residentRunning && _operation == null)
+                {
+                    // Solo hay acciones de página: siguen en marcha y la ventana se oculta.
+                    e.Cancel = true;
+                    HideToTray();
+                    return;
+                }
                 DialogResult answer = AskUser(this, BusyExitMessage(!residentRunning),
                     "Salir de ClamGuard", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (answer != DialogResult.Yes)
@@ -2722,7 +2762,8 @@ namespace ClamGuard
                     return;
                 }
                 StopOperation();
-                CancelPageActions();
+                // Al ocultarse en la bandeja las acciones de página siguen en marcha.
+                if (!residentRunning) CancelPageActions();
                 if (residentRunning)
                 {
                     e.Cancel = true;
@@ -2737,7 +2778,7 @@ namespace ClamGuard
 
             // Con la protección residente activa, cerrar la ventana oculta
             // ClamGuard en la bandeja para que el icono siga visible.
-            if (ResidentService.IsRunning())
+            if (IsResidentRunning())
             {
                 e.Cancel = true;
                 HideToTray();
