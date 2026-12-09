@@ -700,7 +700,19 @@ Check 'Fila: el texto no invade el control' ($row.DescriptionLabel.Right -le $ro
 Check 'Fila: el control queda dentro' ($row.Editor.Right -le $row.Width)
 $card = New-Object ClamGuard.SectionCard 'Seccion', 'Texto'
 $card.Width = 600; $card.AddRow($row); $card.PerformLayout()
-Check 'Tarjeta crece con sus filas' ($card.Height -ge $row.Height) "$($card.Height) < $($row.Height)"
+$longText = 'Descripcion muy larga. ' * 12
+$row.DescriptionLabel.Text = $longText; $row.PerformLayout()
+$row2 = New-Object ClamGuard.SettingRow 'Titulo', 'Corta', (New-Object ClamGuard.ToggleSwitch)
+$row2.Width = 500; $row2.PerformLayout()
+Check 'Fila: la descripcion larga se parte y la fila crece' ($row.Height -gt $row2.Height) "$($row.Height) <= $($row2.Height)"
+$card.AddRow($row2); $card.PerformLayout()
+$rowsTotal = $row.Height + $row2.Height
+Check 'Tarjeta crece con sus filas' ($card.Height -ge ($card.Padding.Top + $rowsTotal)) "$($card.Height) < $($card.Padding.Top) + $rowsTotal"
+$host700 = New-Object System.Windows.Forms.Panel
+$host700.Width = 700; $host700.Padding = New-Object System.Windows.Forms.Padding 10
+$card2 = New-Object ClamGuard.SectionCard 'Seccion', 'Texto'
+$host700.Controls.Add($card2); $host700.PerformLayout()
+Check 'Tarjeta ocupa el ancho del contenedor' ($card2.Width -eq ($host700.ClientSize.Width - 20)) "$($card2.Width) vs $($host700.ClientSize.Width)"
 
 Section 'Anti-ransomware: ajustes'
 $s = New-Object ClamGuard.AppSettings

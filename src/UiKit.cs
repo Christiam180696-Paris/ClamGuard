@@ -22,7 +22,7 @@ namespace ClamGuard
             TabStop = true;
             BackColor = Theme.Surface;
             Cursor = Cursors.Hand;
-            Size = new Size(44, 24);
+            Size = DefaultSize;
         }
 
         public bool Checked
@@ -46,7 +46,11 @@ namespace ClamGuard
 
         protected override Size DefaultSize
         {
-            get { return new Size(44, 24); }
+            get
+            {
+                double scale = DeviceDpi / 96.0;
+                return new Size((int)Math.Round(44 * scale), (int)Math.Round(24 * scale));
+            }
         }
 
         protected override void OnClick(EventArgs e)
@@ -89,7 +93,9 @@ namespace ClamGuard
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(BackColor);
 
-            Rectangle track = new Rectangle(0, 0, Width - 1, Height - 1);
+            // La pista deja 2 px libres alrededor para el anillo de foco, que
+            // tiene que dibujarse dentro del area del control.
+            Rectangle track = new Rectangle(2, 2, Width - 5, Height - 5);
             if (track.Width <= 0 || track.Height <= 0) return;
 
             Color trackColor = _checked ? Theme.Accent : Theme.BorderStrong;
@@ -99,16 +105,16 @@ namespace ClamGuard
             using (SolidBrush brush = new SolidBrush(trackColor))
                 g.FillPath(brush, path);
 
-            int margin = Math.Max(2, Height / 8);
-            int diameter = Height - 1 - margin * 2;
-            int x = _checked ? Width - 1 - margin - diameter : margin;
-            Rectangle knob = new Rectangle(x, margin, diameter, diameter);
+            int margin = Math.Max(2, track.Height / 8);
+            int diameter = track.Height - margin * 2;
+            int x = _checked ? track.Right - margin - diameter : track.X + margin;
+            Rectangle knob = new Rectangle(x, track.Y + margin, diameter, diameter);
             using (SolidBrush brush = new SolidBrush(Enabled ? Color.White : Color.FromArgb(235, 255, 255, 255)))
                 g.FillEllipse(brush, knob);
 
             if (Focused && ShowFocusCues)
             {
-                Rectangle focus = new Rectangle(-2, -2, Width + 3, Height + 3);
+                Rectangle focus = new Rectangle(0, 0, Width - 1, Height - 1);
                 using (GraphicsPath path = Theme.RoundedRect(focus, focus.Height / 2))
                 using (Pen pen = new Pen(Theme.AccentBorder, 2))
                     g.DrawPath(pen, path);
@@ -232,6 +238,7 @@ namespace ClamGuard
             BackColor = Theme.Background;
             AutoSize = true;
             AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            Dock = DockStyle.Top;
 
             _title = new Label();
             _title.AutoSize = false;
@@ -324,6 +331,8 @@ namespace ClamGuard
             int width = Width - pad * 2;
             int header = HeaderHeight(Width);
             if (Padding.Top != header) Padding = new Padding(1, header, 1, 1);
+            int height = GetPreferredSize(new Size(Width, 0)).Height;
+            if (Height != height) Height = height;
             int titleHeight = Measure(_title, width);
             int descHeight = Measure(_description, width);
             _title.SetBounds(pad, Px(16), Math.Max(40, width), titleHeight);
