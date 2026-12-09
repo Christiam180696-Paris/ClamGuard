@@ -995,5 +995,8 @@
   "Analizar archivos nuevos o modificados en tiempo real": "Scan new or modified files in real time",
   "Requiere el servicio residente.": "Requires the resident service.",
   "Si el equipo estaba apagado, se hace en las 6 horas siguientes.": "If the computer was off, it runs within the next 6 hours.",
-  "Reinicia ClamGuard para aplicar el nuevo idioma.\n\nRestart ClamGuard to apply the new language.": "Reinicia ClamGuard para aplicar el nuevo idioma.\n\nRestart ClamGuard to apply the new language."
+  "Reinicia ClamGuard para aplicar el nuevo idioma.\n\nRestart ClamGuard to apply the new language.": "Reinicia ClamGuard para aplicar el nuevo idioma.\n\nRestart ClamGuard to apply the new language.",
+  "Panel": "Dashboard",
+  "IOC": "IOC",
+  "Hay cambios sin guardar en Ajustes.\n\n¿Quieres guardarlos?": "There are unsaved changes in Settings.\n\nDo you want to save them?"
 }

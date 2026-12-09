@@ -53,6 +53,8 @@ namespace ClamGuard
         public const string GlyphSearch = "\uE721";
         public const string GlyphLock = "\uE72E";
         public const string GlyphChevron = "\uE76C";
+        public const string GlyphHistory = "\uE81C";
+        public const string GlyphAudit = "\uE9D9";
 
         public static Font Ui(float size, FontStyle style)
         {

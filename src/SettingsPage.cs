@@ -909,7 +909,7 @@ namespace ClamGuard
         public override bool TrySave()
         {
             string previousClamDir = _settings.ClamAvDirectory ?? string.Empty;
-            string dir =AppPaths.NormalizeDirectory(_txtClamDir.Text);
+            string dir = AppPaths.NormalizeDirectory(_txtClamDir.Text);
             if (!string.IsNullOrEmpty(_txtClamDir.Text) && !AppPaths.IsValidClamAvDir(dir, false))
             {
                 DialogResult answer = AskUser(

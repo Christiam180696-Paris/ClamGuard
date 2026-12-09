@@ -914,6 +914,118 @@ $eForm.Dispose()
 $cgSettings.ScanRemovableDrives = $origRemovable
 $cgSettings.Save()
 
+Section 'Interfaz: ventana principal'
+$mfType = $asm.GetType('ClamGuard.MainForm')
+$npi = [Reflection.BindingFlags]'NonPublic,Instance'
+$script:unsavedAsks = 0
+$askCancel = [Func[System.Windows.Forms.DialogResult]]{ $script:unsavedAsks++; [System.Windows.Forms.DialogResult]::Cancel }
+$askNo = [Func[System.Windows.Forms.DialogResult]]{ $script:unsavedAsks++; [System.Windows.Forms.DialogResult]::No }
+function Get-OffsetIn($c, $top) {
+    # Posicion del control relativa al area cliente de $top.
+    $x = 0; $y = 0
+    while ($c -ne $null -and $c -ne $top) { $x += $c.Left; $y += $c.Top; $c = $c.Parent }
+    return ,@($x, $y)
+}
+$mf = $null
+try {
+    # Arranca en modo bandeja (Opacity 0): nada parpadea en pantalla durante las pruebas.
+    $mf = [ClamGuard.MainForm]::new($false, $null, $true)
+    Check 'Ventana: empieza en Panel' ($mf.Pages.CurrentKey -eq 'panel' -and $mf.Nav.SelectedKey -eq 'panel')
+
+    $ok = $mf.NavigateTo('settings', $true)
+    $sp = $mf.Pages.Current
+    Check 'Ventana: Ajustes se abre como pagina' ($ok -and $sp -is [ClamGuard.SettingsPage] -and $mf.Nav.SelectedKey -eq 'settings')
+    $sp.Ask = $askYes
+
+    $sp.RemovableToggle.Toggle()
+    $mf.AskUnsaved = $askCancel
+    $script:unsavedAsks = 0
+    $ok = $mf.NavigateTo('panel', $true)
+    Check 'Ventana: Cancelar al salir con cambios se queda en Ajustes' ((-not $ok) -and $mf.Pages.CurrentKey -eq 'settings' -and $mf.Nav.SelectedKey -eq 'settings' -and $sp.IsDirty -and $script:unsavedAsks -eq 1) "ok=$ok pagina=$($mf.Pages.CurrentKey) preguntas=$($script:unsavedAsks)"
+
+    $mf.AskUnsaved = $askNo
+    $ok = $mf.NavigateTo('panel', $true)
+    Check 'Ventana: No al salir descarta y navega' ($ok -and $mf.Pages.CurrentKey -eq 'panel' -and $mf.Nav.SelectedKey -eq 'panel' -and -not $sp.IsDirty) "ok=$ok pagina=$($mf.Pages.CurrentKey) dirty=$($sp.IsDirty)"
+
+    # Ocupado: no se pregunta ni se guarda; los cambios siguen pendientes.
+    $setBusy = $mfType.GetMethod('SetBusy', $npi)
+    $null = $mf.NavigateTo('settings', $true)
+    $sp.RemovableToggle.Toggle()
+    $script:unsavedAsks = 0
+    $mf.AskUnsaved = $askCancel
+    $setBusy.Invoke($mf, @($true, 'Prueba', $false))
+    $ok = $mf.NavigateTo('panel', $true)
+    Check 'Ventana: ocupado sale de Ajustes sin preguntar y conserva los cambios' ($ok -and $mf.Pages.CurrentKey -eq 'panel' -and $script:unsavedAsks -eq 0 -and $sp.IsDirty) "ok=$ok preguntas=$($script:unsavedAsks) dirty=$($sp.IsDirty)"
+    Check 'Ventana: ocupado no se reinicia y Ajustes no deja guardar' ($mf.CanRestartNow() -eq $false -and $sp.SaveButton.Enabled -eq $false)
+    $setBusy.Invoke($mf, @($false, 'Listo.', $false))
+    Check 'Ventana: al terminar la operacion Ajustes deja guardar' ($sp.SaveButton.Enabled -eq $true)
+
+    $null = $mf.NavigateTo('settings', $true)
+    Check 'Ventana: no se reinicia con cambios sin guardar' ($mf.CanRestartNow() -eq $false)
+    $sp.Discard()
+    Check 'Ventana: sin cambios se puede reiniciar' ($mf.CanRestartNow() -eq $true)
+
+    $mf.Size = $mf.MinimumSize
+    $sp.RemovableToggle.Toggle()
+    $mf.PerformLayout()
+    $navItems = @($mf.Nav.Controls | Where-Object { $_ -is [ClamGuard.NavItem] })
+    $navRect = $mf.Nav.ClientRectangle
+    $outside = @($navItems | Where-Object { -not $navRect.Contains($_.Bounds) })
+    $history = $navItems | Where-Object { $_.Key -eq 'history' }
+    $settingsItem = $navItems | Where-Object { $_.Key -eq 'settings' }
+    $last = $navItems | Sort-Object Bottom | Select-Object -Last 1
+    $saveAt = Get-OffsetIn $sp.SaveButton $mf
+    $client = $mf.ClientSize
+    $saveInside = $saveAt[0] -ge 0 -and $saveAt[1] -ge 0 -and ($saveAt[0] + $sp.SaveButton.Width) -le $client.Width -and ($saveAt[1] + $sp.SaveButton.Height) -le $client.Height
+    $saveShown = (Test-OwnVisible $sp.SaveButton) -and (Test-OwnVisible $sp.SaveButton.Parent)
+    Check 'Ventana: en el tamano minimo el menu cabe y Guardar se ve' ($navItems.Count -eq 8 -and $outside.Count -eq 0 -and $last.Key -eq 'about' -and $history.Bottom -le $settingsItem.Top -and $saveInside -and $saveShown) "items=$($navItems.Count) fuera=$($outside.Count) ultimo=$($last.Key) guardar=$($saveAt -join ',') cliente=$client visible=$saveShown"
+
+    $mf.AskUnsaved = $askCancel
+    $script:unsavedAsks = 0
+    $mf.Show()
+    $mfType.GetMethod('HideToTray', $npi).Invoke($mf, @())
+    Check 'Ventana: ocultar a la bandeja con cambios pregunta' ($mf.Visible -and $script:unsavedAsks -eq 1) "visible=$($mf.Visible) preguntas=$($script:unsavedAsks)"
+    Check 'Ventana: HideToTray sigue siendo privado' ($mfType.GetMethod('HideToTray') -eq $null)
+    $sp.Discard()
+} catch {
+    Check 'Ventana: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($mf -ne $null) { $mf.Dispose() }
+}
+
+# Ventana en ingles: menu y Ajustes traducidos al anadirse.
+$enForm = $null
+try {
+    $cgSettings.Language = 'en'
+    $cgSettings.Save()
+    [ClamGuard.L10n]::Load('en')
+    $enForm = [ClamGuard.MainForm]::new($false, $null, $true)
+    # En la aplicacion lo hace L10n.HookApplication al abrirse la ventana.
+    [ClamGuard.L10n]::Apply($enForm)
+    $null = $enForm.NavigateTo('settings', $false)
+    $enPage = $enForm.Pages.Current
+    foreach ($c in (Get-Descendants $enPage)) { $null = $c.Handle }
+    $untranslated = New-Object System.Collections.ArrayList
+    $swept = @($enForm.Nav.Controls) + @(Get-Descendants $enPage)
+    foreach ($c in $swept) {
+        if ($c -is [System.Windows.Forms.TextBoxBase] -or $c -is [System.Windows.Forms.ListBox] -or $c -is [System.Windows.Forms.NumericUpDown]) { continue }
+        if ($c -is [System.Windows.Forms.ComboBox] -and $c.Items.Contains('English')) { continue }
+        $text = [string]$c.Text
+        if ($text.IndexOfAny($accents) -ge 0) { [void]$untranslated.Add($text) }
+    }
+    $enTexts = @($enForm.Nav.Controls | Where-Object { $_ -is [ClamGuard.NavItem] } | ForEach-Object { $_.Text })
+    $expected = @('Dashboard', 'Firewall', 'Quarantine', 'IOC', 'Audit', 'History', 'Settings', 'About')
+    $missing = @($expected | Where-Object { $enTexts -notcontains $_ })
+    Check 'Ventana: menu y Ajustes traducidos al ingles' ($untranslated.Count -eq 0 -and $missing.Count -eq 0 -and $enPage -is [ClamGuard.SettingsPage]) ("sin traducir: " + (($untranslated | Select-Object -First 3) -join ' / ') + " faltan: " + ($missing -join ','))
+} catch {
+    Check 'Ventana: la prueba en ingles se ejecuta sin errores' $false $_.Exception.Message
+} finally {
+    if ($enForm -ne $null) { $enForm.Dispose() }
+    [ClamGuard.L10n]::Load('es-ES')
+    $cgSettings.Language = 'es-ES'
+    $cgSettings.Save()
+}
+
 Section 'Anti-ransomware: ajustes'
 $s = New-Object ClamGuard.AppSettings
 Check 'Anti-ransomware activado por defecto' ($s.AntiRansomwareEnabled -eq $true)

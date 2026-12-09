@@ -18,6 +18,15 @@ namespace ClamGuard
         private bool _refreshing;
         private bool _allowClose;
 
+        private NavSidebar _nav;
+        private PageHost _pages;
+
+        /// <summary>
+        /// Pregunta qué hacer con los cambios sin guardar al salir de una página
+        /// (Sí: guardar, No: descartar, Cancelar: quedarse). Público para las pruebas.
+        /// </summary>
+        public Func<DialogResult> AskUnsaved;
+
         private TableLayoutPanel _root;
         private CardPanel _banner;
         private IconBadge _bannerIcon;
@@ -242,9 +251,10 @@ namespace ClamGuard
             if (IsDisposed) return;
             // Ya no se comprueba nada más en esta versión: la nueva se encarga.
             if (_dailyTimer != null) _dailyTimer.Stop();
-            if (_busy || Application.OpenForms.Count > 1)
+            if (!CanRestartNow())
             {
-                // Hay un análisis o una ventana abierta: se reinicia cuando terminen.
+                // Hay un análisis, una ventana abierta o cambios sin guardar en
+                // Ajustes: se reinicia cuando terminen.
                 System.Windows.Forms.Timer retry = new System.Windows.Forms.Timer();
                 retry.Interval = 30000;
                 retry.Tick += delegate { retry.Stop(); retry.Dispose(); RestartAfterUpdate(); };
@@ -477,6 +487,8 @@ namespace ClamGuard
 
         private void HideToTray()
         {
+            // Con cambios sin guardar se pregunta antes; Cancelar deja la ventana abierta.
+            if (!ConfirmLeave()) return;
             Hide();
             ShowInTaskbar = false;
             if (!_trayHintShown)
@@ -490,6 +502,8 @@ namespace ClamGuard
         private void TrayQuickScan()
         {
             ShowFromTray();
+            // El progreso se ve en Panel; los cambios de Ajustes se conservan.
+            if (!_busy) NavigateTo("panel", false);
             QuickScan_Click(null, EventArgs.Empty);
         }
 
@@ -518,6 +532,10 @@ namespace ClamGuard
                 {
                     try { _operation.Cancel(); } catch { }
                 }
+            }
+            else if (!ConfirmUnsavedBeforeExit())
+            {
+                return;
             }
 
             if (ResidentService.IsRunning())
@@ -590,8 +608,8 @@ namespace ClamGuard
             SuspendLayout();
             Text = L10n.T("ClamGuard — Antivirus ClamAV");
             BackColor = Theme.Background;
-            ClientSize = new Size(1100, 800);
-            MinimumSize = new Size(980, 640);
+            ClientSize = new Size(1240, 800);
+            MinimumSize = new Size(1100, 640);
             StartPosition = FormStartPosition.CenterScreen;
             // En pantallas pequeñas (por ejemplo, 1366x768) la ventana no se sale:
             // se ajusta al área de trabajo y el registro de actividad se encoge.
@@ -611,12 +629,11 @@ namespace ClamGuard
             DoubleBuffered = true;
             KeyPreview = true;
 
-            Panel header = BuildHeader();
-
             _root = new TableLayoutPanel();
             _root.Dock = DockStyle.Fill;
             _root.BackColor = Theme.Background;
-            _root.Padding = new Padding(24, 18, 24, 10);
+            // La cabecera y los márgenes laterales los pone el anfitrión de páginas.
+            _root.Padding = new Padding(0, 4, 0, 0);
             _root.ColumnCount = 1;
             _root.RowCount = 4;
             _root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
@@ -666,8 +683,7 @@ namespace ClamGuard
 
             _root.Controls.Add(BuildFooter(), 0, 3);
 
-            Controls.Add(_root);
-            Controls.Add(header);
+            BuildNavigation();
 
             KeyDown += delegate(object sender, KeyEventArgs e)
             {
@@ -679,61 +695,138 @@ namespace ClamGuard
             PerformLayout();
         }
 
-        private Panel BuildHeader()
+        // ------------------------------------------------------------------
+        // Menú lateral y páginas
+        // ------------------------------------------------------------------
+
+        /// <summary>Páginas de la ventana (también para las pruebas).</summary>
+        public PageHost Pages { get { return _pages; } }
+
+        /// <summary>Menú lateral (también para las pruebas).</summary>
+        public NavSidebar Nav { get { return _nav; } }
+
+        private void BuildNavigation()
         {
-            Panel header = new Panel();
-            header.Dock = DockStyle.Top;
-            header.Height = 80;
-            header.BackColor = Theme.Surface;
-            header.Paint += delegate(object sender, PaintEventArgs e)
+            AskUnsaved = delegate
             {
-                using (Pen pen = new Pen(Theme.Border))
-                    e.Graphics.DrawLine(pen, 0, header.Height - 1, header.Width, header.Height - 1);
+                return Msg.Show(this, "Hay cambios sin guardar en Ajustes.\n\n¿Quieres guardarlos?", "Ajustes",
+                    MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
             };
 
-            IconBadge logo = new IconBadge();
-            logo.Glyph = Theme.GlyphShield;
-            logo.BadgeColor = Theme.Accent;
-            logo.GlyphColor = Color.White;
-            logo.CornerRadius = 12;
-            logo.BackColor = Theme.Surface;
-            logo.Size = new Size(44, 44);
-            logo.Location = new Point(24, 18);
-            header.Controls.Add(logo);
+            _nav = new NavSidebar();
+            _nav.AddItem("panel", Theme.GlyphShield, "Panel", true);
+            _nav.AddItem("firewall", Theme.GlyphLock, "Cortafuegos", false);
+            _nav.AddItem("quarantine", Theme.GlyphQuarantine, L10n.T("menu.quarantine"), false);
+            _nav.AddItem("ioc", Theme.GlyphSearch, "IOC", false);
+            _nav.AddItem("audit", Theme.GlyphAudit, "Auditoría", false);
+            _nav.AddItem("history", Theme.GlyphHistory, "Historial", false);
+            _nav.AddSeparator();
+            _nav.AddItem("settings", Theme.GlyphSettings, "Ajustes", true);
+            _nav.AddItem("about", Theme.GlyphInfo, L10n.T("menu.about"), false);
+            _nav.ItemClicked += OnNavItemClicked;
 
-            Label title = MakeLabel("ClamGuard", 18f, FontStyle.Bold, Theme.TextPrimary);
-            title.Location = new Point(82, 12);
-            header.Controls.Add(title);
-
-            Label subtitle = MakeLabel("Protección antivirus con el motor ClamAV", 9f, FontStyle.Regular, Theme.TextSecondary);
-            subtitle.Location = new Point(84, 44);
-            header.Controls.Add(subtitle);
-
-            FlowLayoutPanel links = new FlowLayoutPanel();
-            links.Dock = DockStyle.Right;
-            links.Width = 700;
-            links.FlowDirection = FlowDirection.RightToLeft;
-            links.WrapContents = false;
-            links.BackColor = Theme.Surface;
-            links.Padding = new Padding(0, 27, 24, 0);
-            links.Margin = new Padding(0);
-
-            LinkLabel about = Links.Create(L10n.T("menu.about"), delegate { ShowAbout(); });
-            LinkLabel quarantine = Links.Create(L10n.T("menu.quarantine"), delegate { ShowQuarantine(); });
-            LinkLabel settings = Links.Create(L10n.T("menu.settings"), delegate { ShowSettings(); });
-            LinkLabel ioc = Links.Create(L10n.T("menu.ioc"), delegate { ShowIoc(); });
-            LinkLabel firewall = Links.Create(L10n.T("menu.firewall"), delegate { ShowFirewall(); });
-            LinkLabel updates = Links.Create("Actualizaciones", delegate { CheckUpdates(); });
-            LinkLabel audit = Links.Create("Auditoría", delegate { ShowAudit(); });
-            LinkLabel uninstall = Links.Create(L10n.T("menu.uninstall"), delegate { ShowUninstall(); });
-            foreach (LinkLabel link in new LinkLabel[] { about, quarantine, settings, ioc, firewall, updates, audit, uninstall })
+            _pages = new PageHost();
+            _pages.Register("panel", delegate
             {
-                link.BackColor = Theme.Surface;
-                link.Margin = new Padding(16, 0, 0, 0);
-                links.Controls.Add(link);
+                DashboardPage page = new DashboardPage(_root);
+                page.Subtitle = "Protección antivirus con el motor ClamAV";
+                return page;
+            });
+            _pages.Register("settings", CreateSettingsPage);
+
+            // El que rellena va primero para que el menú se acople a la izquierda.
+            Controls.Add(_pages);
+            Controls.Add(_nav);
+            NavigateTo("panel", false);
+        }
+
+        private PageBase CreateSettingsPage()
+        {
+            SettingsPageActions actions = new SettingsPageActions();
+            actions.Saved = delegate
+            {
+                _settings = AppSettings.Load();
+                AppendLog(LogLevel.Ok, "Configuración guardada. El residente la aplicará automáticamente.");
+                RefreshStatusAsync();
+            };
+            actions.CheckUpdates = delegate { CheckUpdates(); };
+            actions.RequestUninstall = delegate { ShowUninstall(); };
+            return new SettingsPage(_settings, actions);
+        }
+
+        private void OnNavItemClicked(object sender, NavEventArgs e)
+        {
+            if (e.IsPage)
+            {
+                NavigateTo(e.Key, true);
+                return;
             }
-            header.Controls.Add(links);
-            return header;
+            // Estas entradas siguen abriendo su ventana (con su comprobación de _busy).
+            switch (e.Key)
+            {
+                case "firewall": ShowFirewall(); break;
+                case "quarantine": ShowQuarantine(); break;
+                case "ioc": ShowIoc(); break;
+                case "audit": ShowAudit(); break;
+                case "history": ShowHistory(); break;
+                case "about": ShowAbout(); break;
+            }
+        }
+
+        /// <summary>
+        /// Cambia de página. Con <paramref name="askIfDirty"/>, si la página actual
+        /// tiene cambios sin guardar se pregunta antes (ConfirmLeave); sin él, los
+        /// cambios se conservan en su página. Devuelve si se cambió.
+        /// </summary>
+        public bool NavigateTo(string key, bool askIfDirty)
+        {
+            if (_pages == null || string.IsNullOrEmpty(key)) return false;
+            PageBase current = _pages.Current;
+            bool leaving = current != null && !string.Equals(_pages.CurrentKey, key, StringComparison.Ordinal);
+            if (askIfDirty && leaving && current.IsDirty && !ConfirmLeave()) return false;
+            if (_pages.Show(key) == null) return false;
+            _nav.Select(key);
+            return true;
+        }
+
+        /// <summary>
+        /// Si la página actual tiene cambios sin guardar, pregunta qué hacer:
+        /// Sí guarda (si no se puede, no se sale), No descarta y Cancelar se queda.
+        /// Con una operación en curso no se pregunta ni se guarda: los cambios
+        /// siguen pendientes en su página y el reinicio queda bloqueado.
+        /// </summary>
+        public bool ConfirmLeave()
+        {
+            PageBase current = _pages == null ? null : _pages.Current;
+            if (current == null || !current.IsDirty) return true;
+            if (_busy || current.AppBusy) return true;
+            DialogResult answer = AskUnsaved != null ? AskUnsaved() : DialogResult.Cancel;
+            if (answer == DialogResult.Yes) return current.TrySave();
+            if (answer == DialogResult.No)
+            {
+                current.Discard();
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Antes de cerrar ClamGuard: si Ajustes tiene cambios sin guardar (aunque
+        /// no sea la página actual), se muestra y se pregunta.
+        /// </summary>
+        private bool ConfirmUnsavedBeforeExit()
+        {
+            PageBase settings = _pages == null ? null : _pages.Get("settings");
+            if (settings == null || !settings.IsDirty || _busy) return true;
+            if (!Visible || Opacity < 1) ShowFromTray();
+            NavigateTo("settings", false);
+            return ConfirmLeave();
+        }
+
+        /// <summary>Se puede reiniciar tras una actualización sin perder nada.</summary>
+        public bool CanRestartNow()
+        {
+            return !_busy && Application.OpenForms.Count <= 1 && (_pages == null || _pages.SafeToRestart);
         }
 
         private CardPanel BuildBanner()
@@ -897,7 +990,7 @@ namespace ClamGuard
             _btnResident.Click += Resident_Click;
             card.Controls.Add(_btnResident);
 
-            _lnkFolders = Links.Create("Configurar carpetas vigiladas", delegate { ShowSettings(1); });
+            _lnkFolders = Links.Create("Configurar carpetas vigiladas", delegate { ShowSettings(SettingsSection.Folders); });
             _lnkFolders.BackColor = Theme.Surface;
             _lnkFolders.Location = new Point(20, CardLinkTop);
             card.Controls.Add(_lnkFolders);
@@ -1514,6 +1607,14 @@ namespace ClamGuard
             _btnStop.Enabled = true;
             _btnStop.Text = L10n.T("Detener");
             if (!string.IsNullOrEmpty(status)) _lblActivity.Text = status;
+            // Las páginas deshabilitan lo que no se permite durante una operación y
+            // el menú lateral la muestra desde cualquier página.
+            if (_pages != null) _pages.SetAppBusy(busy);
+            if (_nav != null)
+            {
+                if (busy) _nav.SetActivity(string.IsNullOrEmpty(status) ? _lblActivity.Text : status, -1);
+                else _nav.SetActivity(null, 0);
+            }
         }
 
         private void StopOperation()
@@ -1590,6 +1691,8 @@ namespace ClamGuard
             }
             if (!File.Exists(path) && !Directory.Exists(path)) return;
             if (!EnsureEngine()) return;
+            // Petición externa: no se pregunta; los cambios de Ajustes se conservan.
+            NavigateTo("panel", false);
             List<string> targets = new List<string>();
             targets.Add(path);
             await StartScan(targets);
@@ -1784,12 +1887,15 @@ namespace ClamGuard
                 _lblActivity.Text = string.Format("{0} · {1:N0} de {2:N0} archivos",
                     string.IsNullOrEmpty(value.Phase) ? "Analizando" : value.Phase,
                     value.Files, value.TotalFiles);
+                if (_busy && _nav != null)
+                    _nav.SetActivity(string.IsNullOrEmpty(value.Phase) ? "Analizando" : value.Phase, value.Percent);
             }
             else
             {
                 _progress.IsIndeterminate = true;
                 _lblPercent.Text = string.Empty;
                 _lblActivity.Text = string.IsNullOrEmpty(value.Phase) ? "Preparando…" : value.Phase;
+                if (_busy && _nav != null) _nav.SetActivity(_lblActivity.Text, -1);
             }
 
             if (!string.IsNullOrEmpty(value.CurrentFile))
@@ -2095,50 +2201,12 @@ namespace ClamGuard
             }
         }
 
-        private void ShowSettings(object sender, EventArgs e)
+        /// <summary>Abre la página Ajustes en la sección indicada.</summary>
+        private void ShowSettings(SettingsSection section)
         {
-            ShowSettings();
-        }
-
-        private void ShowSettings() { ShowSettings(0); }
-
-        // Provisional (la Task 6 lo sustituye por la pagina Ajustes en el panel):
-        // una ventana con la pagina Ajustes dentro, con los mismos efectos que el
-        // antiguo dialogo de configuracion.
-        private void ShowSettings(int tabIndex)
-        {
-            if (_busy) return;
-            bool requestUninstall = false;
-            using (Form host = new Form())
-            {
-                host.Text = "Configuración de ClamGuard";
-                host.AutoScaleMode = AutoScaleMode.Dpi;
-                host.AutoScaleDimensions = new SizeF(96F, 96F);
-                host.ClientSize = new Size(900, 700);
-                host.StartPosition = FormStartPosition.CenterParent;
-                host.ShowInTaskbar = false;
-                host.BackColor = Theme.Background;
-
-                SettingsPageActions actions = new SettingsPageActions();
-                actions.Saved = delegate
-                {
-                    _settings = AppSettings.Load();
-                    AppendLog(LogLevel.Ok, "Configuración guardada. El residente la aplicará automáticamente.");
-                    RefreshStatusAsync();
-                };
-                actions.RequestUninstall = delegate { requestUninstall = true; host.Close(); };
-                actions.CheckUpdates = delegate { CheckUpdates(); };
-
-                SettingsPage page = new SettingsPage(_settings, actions);
-                page.Dock = DockStyle.Fill;
-                host.Controls.Add(page);
-                SettingsSection[] sections = { SettingsSection.General, SettingsSection.Folders,
-                    SettingsSection.Maintenance, SettingsSection.Advanced };
-                if (tabIndex > 0 && tabIndex < sections.Length)
-                    host.Shown += delegate { page.ShowSection(sections[tabIndex]); };
-                host.ShowDialog(this);
-            }
-            if (requestUninstall) ShowUninstall();
+            if (!NavigateTo("settings", true)) return;
+            SettingsPage page = _pages.Current as SettingsPage;
+            if (page != null) page.ShowSection(section);
         }
 
         /// <summary>
@@ -2156,6 +2224,7 @@ namespace ClamGuard
                     "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
+            if (!ConfirmLeave()) return;
             bool completed = false;
             // Durante la desinstalación no se actualiza nada.
             if (_dailyTimer != null) _dailyTimer.Stop();
@@ -2482,7 +2551,11 @@ namespace ClamGuard
             {
                 e.Cancel = true;
                 HideToTray();
+                return;
             }
+
+            // Se cierra de verdad: antes se pregunta por los cambios sin guardar.
+            if (!ConfirmUnsavedBeforeExit()) e.Cancel = true;
         }
 
         protected override void Dispose(bool disposing)
