@@ -810,9 +810,11 @@ namespace ClamGuard
             if (_readEvents == null || _execute == null) return;
             bool free = CanAct;
             // Una lectura de eventos (tambien la automatica) y un cambio no se solapan.
-            _enable.Enabled = free && !_reading;
-            _disable.Enabled = free && !_reading;
-            _apply.Enabled = free && !_reading;
+            // La lectura automatica no impide cambiar la directiva; solo no se
+            // solapan dos lecturas.
+            _enable.Enabled = free;
+            _disable.Enabled = free;
+            _apply.Enabled = free;
             _readEvents.Enabled = free && !_reading;
             // Lo que se elige no cambia mientras se aplica.
             bool editable = !ActionRunning;
@@ -866,7 +868,7 @@ namespace ClamGuard
 
         private void RunPolicy(bool enable)
         {
-            if (!CanAct || _reading) return;
+            if (!CanAct) return;
             if (!Elevated())
             {
                 AskUser(AdminRequired, "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -902,7 +904,7 @@ namespace ClamGuard
 
         private void Apply_Click(object sender, EventArgs e)
         {
-            if (!CanAct || _reading) return;
+            if (!CanAct) return;
             if (!Elevated())
             {
                 AskUser(AdminRequired, "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -960,6 +962,9 @@ namespace ClamGuard
                 return;
             }
             DateTime since = _lastReadUtc;
+            // La proxima lectura parte de cuando empieza esta: los eventos que
+            // lleguen mientras se lee no se pierden.
+            DateTime started = DateTime.UtcNow;
             Func<DateTime, List<AuditEvent>> reader = EventReader;
             List<AuditEvent> found = null;
             _reading = true;
@@ -975,7 +980,7 @@ namespace ClamGuard
             };
             Action done = delegate
             {
-                _lastReadUtc = DateTime.UtcNow;
+                _lastReadUtc = started;
                 int count = found == null ? 0 : found.Count;
                 string time = DateTime.Now.ToString("HH:mm:ss");
                 _eventsStatus.Text = count == 0

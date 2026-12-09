@@ -48,9 +48,10 @@ namespace ClamGuard
     /// </summary>
     public sealed class FirewallPage : PageBase
     {
-        private const int MaxColumnWidth = 920;
+        private const int MaxColumnWidth = 1040;
         private const int CardGap = 16;
         private const string Caption = "Cortafuegos";
+        private const string PageSubtitle = "Administra el cortafuegos de Windows: modo, programas y puertos.";
 
         private readonly Func<FirewallSnapshot> _loader;
         private readonly Panel _scroll;
@@ -254,10 +255,13 @@ namespace ClamGuard
         {
             base.SetAppBusy(busy);
             UpdateButtons();
-            if (_noticeShown != busy)
+            // Su propia accion tambien ocupa la ventana: el aviso es solo para las
+            // operaciones de otros.
+            bool show = busy && !ActionRunning;
+            if (_noticeShown != show)
             {
-                _noticeShown = busy;
-                _notice.Visible = busy;
+                _noticeShown = show;
+                _notice.Visible = show;
                 _scroll.PerformLayout();
             }
         }
@@ -897,8 +901,7 @@ namespace ClamGuard
                 _summary.Badge.Glyph = Theme.GlyphWarning;
                 _summary.Detail = L10n.T("No se pudo consultar el cortafuegos: ") +
                     (string.IsNullOrEmpty(error) ? L10n.T("sin respuesta de Windows.") : error) + adminNote;
-                Subtitle = L10n.T("Estado: no se pudo consultar") +
-                    (elevated ? L10n.T(" (Administrador)") : L10n.T(" (Sin permisos de administrador)"));
+                Subtitle = L10n.T(PageSubtitle);
                 return;
             }
 
@@ -940,10 +943,7 @@ namespace ClamGuard
             else if (_currentMode == "custom") modeLine += " · " + L10n.T("los perfiles tienen configuraciones distintas.");
             _summary.Detail = modeLine + "\n" + L10n.T("Perfiles: ") + string.Join(" · ", parts.ToArray()) + adminNote;
 
-            int ports = 0;
-            foreach (FirewallRule r in _rules) if (r.HasLocalPort && r.IsInbound && r.Enabled) ports++;
-            Subtitle = L10n.T("Estado: consultado. Puertos listados: ") + ports +
-                (elevated ? L10n.T(" (Administrador)") : L10n.T(" (Sin permisos de administrador)"));
+            Subtitle = L10n.T(PageSubtitle);
         }
 
         private void PopulatePrograms(string error)

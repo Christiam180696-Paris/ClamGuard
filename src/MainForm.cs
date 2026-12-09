@@ -32,6 +32,14 @@ namespace ClamGuard
         /// </summary>
         public Func<DialogResult> AskUnsaved;
 
+        /// <summary>
+        /// Muestra los avisos al cerrar o salir con una tarea en curso. Si es null,
+        /// se usa un MessageBox. Público para las pruebas.
+        /// </summary>
+        public Func<string, string, MessageBoxButtons, MessageBoxIcon, DialogResult> Ask;
+
+        private const string WaitForActionMessage = "Hay una acción en curso. Espera a que termine y vuelve a intentarlo.";
+
         private TableLayoutPanel _root;
         private CardPanel _banner;
         private IconBadge _bannerIcon;
@@ -543,15 +551,23 @@ namespace ClamGuard
 
         private async void TrayExit()
         {
+            // Una acción de página que no se puede cancelar (cortafuegos, auditoría,
+            // servicio) o una restauración de la cuarentena: hay que esperar.
+            if (PageWorkBlocksExit())
+            {
+                AskUser(null, WaitForActionMessage, "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             if (_busy)
             {
-                DialogResult busyAnswer = Msg.Show(BusyExitMessage(true),
+                DialogResult busyAnswer = AskUser(null, BusyExitMessage(true),
                     "Salir de ClamGuard", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (busyAnswer != DialogResult.Yes) return;
                 if (_operation != null)
                 {
                     try { _operation.Cancel(); } catch { }
                 }
+                CancelPageActions();
             }
             else if (!ConfirmPendingSettings())
             {
@@ -570,6 +586,12 @@ namespace ClamGuard
                     "Salir de ClamGuard", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question,
                     MessageBoxDefaultButton.Button1);
                 if (answer == DialogResult.Cancel) return;
+                // Mientras se preguntaba pudo empezar otra acción de página.
+                if (PageWorkBlocksExit())
+                {
+                    AskUser(null, WaitForActionMessage, "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
                 if (answer == DialogResult.Yes)
                 {
                     _allowClose = true;
@@ -577,6 +599,13 @@ namespace ClamGuard
                     return;
                 }
 
+                // Detener el servicio ocupa la ventana: antes deben terminar las
+                // acciones de página canceladas, o SetBusy las olvidaría en marcha.
+                if (!await WaitForPageActionsAsync())
+                {
+                    AskUser(null, WaitForActionMessage, "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
                 SetBusy(true, "Deteniendo el servicio residente…", false);
                 string error = string.Empty;
                 bool ok = false;
@@ -714,8 +743,11 @@ namespace ClamGuard
 
             KeyDown += delegate(object sender, KeyEventArgs e)
             {
-                // Escape detiene la operación en curso desde cualquier página.
-                if (e.KeyCode == Keys.Escape && _operation != null) StopOperation();
+                // Escape detiene la operación en curso desde cualquier página; si no
+                // hay, la acción cancelable de la página actual (búsqueda de IOC).
+                if (e.KeyCode != Keys.Escape) return;
+                if (_operation != null) StopOperation();
+                else if (_pages != null && _pages.Current != null) _pages.Current.CancelAction();
             };
             FormClosing += OnFormClosing;
 
@@ -921,6 +953,51 @@ namespace ClamGuard
             return "Hay una tarea en curso. Si sales ahora, la tarea se cancelará.\n\n¿Salir de todos modos?";
         }
 
+        private DialogResult AskUser(IWin32Window owner, string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon)
+        {
+            Func<string, string, MessageBoxButtons, MessageBoxIcon, DialogResult> ask = Ask;
+            if (ask != null) return ask(text, caption, buttons, icon);
+            return owner != null ? Msg.Show(owner, text, caption, buttons, icon) : Msg.Show(text, caption, buttons, icon);
+        }
+
+        /// <summary>
+        /// Alguna página tiene trabajo en marcha que no se puede cancelar: no se
+        /// sale hasta que termine. Público para las pruebas.
+        /// </summary>
+        public bool PageWorkBlocksExit()
+        {
+            if (_pages == null) return false;
+            foreach (PageBase page in _pages.CreatedPages)
+                if (page.BlocksExit) return true;
+            return false;
+        }
+
+        /// <summary>Cancela las acciones de página que se pueden cancelar.</summary>
+        private void CancelPageActions()
+        {
+            if (_pages == null) return;
+            foreach (PageBase page in _pages.CreatedPages)
+            {
+                try { page.CancelAction(); }
+                catch (Exception ex) { AppLog.Error("Cancelar la acción de la página: " + ex.Message); }
+            }
+        }
+
+        private bool AnyPageActionRunning()
+        {
+            if (_pages == null) return false;
+            foreach (PageBase page in _pages.CreatedPages)
+                if (page.ActionRunning || page.BlocksExit) return true;
+            return false;
+        }
+
+        /// <summary>Espera (hasta 15 s) a que terminen las acciones de página.</summary>
+        private async Task<bool> WaitForPageActionsAsync()
+        {
+            for (int i = 0; i < 150 && AnyPageActionRunning(); i++) await Task.Delay(100);
+            return !AnyPageActionRunning();
+        }
+
         // Tambien para pruebas
         public void FitToWorkingAreaNow()
         {
@@ -987,8 +1064,15 @@ namespace ClamGuard
         /// <summary>Se puede reiniciar tras una actualización sin perder nada.</summary>
         public bool CanRestartNow()
         {
+            // Los MessageBox y diálogos de archivo de las páginas no cuentan en
+            // OpenForms, pero deshabilitan la ventana mientras están abiertos.
+            if (IsHandleCreated && !IsWindowEnabled(Handle)) return false;
             return !_busy && Application.OpenForms.Count <= 1 && (_pages == null || _pages.SafeToRestart);
         }
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsWindowEnabled(IntPtr hWnd);
 
         private CardPanel BuildBanner()
         {
@@ -2612,7 +2696,17 @@ namespace ClamGuard
                 e.CloseReason == CloseReason.ApplicationExitCall)
             {
                 if (_operation != null) { try { _operation.Cancel(); } catch { } }
+                CancelPageActions();
                 _allowClose = true;
+                return;
+            }
+
+            // Una acción de página que no se puede cancelar (cortafuegos, auditoría,
+            // servicio) o una restauración de la cuarentena: hay que esperar.
+            if (PageWorkBlocksExit())
+            {
+                e.Cancel = true;
+                AskUser(this, WaitForActionMessage, "ClamGuard", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
@@ -2620,7 +2714,7 @@ namespace ClamGuard
             {
                 // Con el residente activo la ventana solo se oculta: Ajustes conserva sus cambios.
                 bool residentRunning = ResidentService.IsRunning();
-                DialogResult answer = Msg.Show(this, BusyExitMessage(!residentRunning),
+                DialogResult answer = AskUser(this, BusyExitMessage(!residentRunning),
                     "Salir de ClamGuard", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (answer != DialogResult.Yes)
                 {
@@ -2628,6 +2722,7 @@ namespace ClamGuard
                     return;
                 }
                 StopOperation();
+                CancelPageActions();
                 if (residentRunning)
                 {
                     e.Cancel = true;

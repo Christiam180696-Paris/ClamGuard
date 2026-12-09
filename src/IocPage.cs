@@ -966,6 +966,16 @@ namespace ClamGuard
             }
         }
 
+        /// <summary>Solo la busqueda se puede cancelar (la descarga no).</summary>
+        public override bool CanCancelAction { get { return _searching && ActionRunning; } }
+
+        public override bool CancelAction()
+        {
+            if (!CanCancelAction) return false;
+            Cancel_Click(this, EventArgs.Empty);
+            return true;
+        }
+
         private void Cancel_Click(object sender, EventArgs e)
         {
             CancellationTokenSource cts = _cts;

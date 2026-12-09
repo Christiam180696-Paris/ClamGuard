@@ -1143,6 +1143,9 @@ try {
     Check 'Cortafuegos: reglas activas' ($fwPage.RulesList.Items.Count -eq 4) "n=$($fwPage.RulesList.Items.Count)"
     Check 'Cortafuegos: modo actual y seleccionado' ($fwPage.CurrentMode -eq 'active' -and $fwPage.SelectedMode -eq 'active') "actual=$($fwPage.CurrentMode) sel=$($fwPage.SelectedMode)"
     Check 'Cortafuegos: estado activo en el resumen' ($fwPage.Summary.Pill.Text -eq 'Activo') "pill=$($fwPage.Summary.Pill.Text)"
+    Check 'Cortafuegos: subtitulo descriptivo tras consultar' ($fwPage.Subtitle -eq 'Administra el cortafuegos de Windows: modo, programas y puertos.') "sub=$($fwPage.Subtitle)"
+    $fwWidth = [ClamGuard.FirewallPage].GetField('MaxColumnWidth', [Reflection.BindingFlags]'NonPublic,Static').GetRawConstantValue()
+    Check 'Cortafuegos: ancho maximo de columna como las demas paginas' ($fwWidth -eq 1040) "ancho=$fwWidth"
     $fwPage.PortFilter = 'allow'
     $nAllow = $fwPage.PortsList.Items.Count
     $fwPage.PortFilter = 'block'
@@ -1176,6 +1179,14 @@ try {
     Check 'Cortafuegos: ocupado deshabilita las acciones y muestra el aviso' ($enabledBusy.Count -eq 0 -and $fwPage.BusyNoticeShown) "habilitados=$($enabledBusy.Count) aviso=$($fwPage.BusyNoticeShown)"
     $fwPage.SetAppBusy($false)
     Check 'Cortafuegos: al terminar se habilitan otra vez' ((-not $fwPage.BusyNoticeShown) -and $fwPage.ApplyModeButton.Enabled -and $fwPage.OpenPortButton.Enabled)
+    # Su propia accion ocupa la ventana, pero el aviso es solo para operaciones de otros.
+    $fwSetRunning = [ClamGuard.PageBase].GetMethod('ReportActionRunning', [Reflection.BindingFlags]'NonPublic,Instance')
+    $fwSetRunning.Invoke($fwPage, @($true, 'Aplicando...'))
+    $fwPage.SetAppBusy($true)
+    $fwOwnNotice = $fwPage.BusyNoticeShown
+    $fwPage.SetAppBusy($false)
+    $fwSetRunning.Invoke($fwPage, @($false, $null))
+    Check 'Cortafuegos: su propia accion no muestra el aviso de otra operacion' (-not $fwOwnNotice)
 
     $errSnap = New-Object ClamGuard.FirewallSnapshot
     $errSnap.Status = 'Error: acceso denegado'
@@ -1347,6 +1358,11 @@ try {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ($qp.IsWorking -and $watch.ElapsedMilliseconds -lt 15000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
     $qpLeft = @($qp.List.Items | Where-Object { $_.SubItems[1].Text -eq 'Test.PaginaRestaurar' })
+    $qpSetWorking = [ClamGuard.QuarantinePage].GetMethod('SetWorking', [Reflection.BindingFlags]'NonPublic,Instance')
+    $qpSetWorking.Invoke($qp, @($true))
+    $qpSafeWorking = $qp.SafeToRestart; $qpBlocksWorking = $qp.BlocksExit
+    $qpSetWorking.Invoke($qp, @($false))
+    Check 'Cuarentena: restaurando no se reinicia ni se sale' ((-not $qpSafeWorking) -and $qpBlocksWorking -and $qp.SafeToRestart -and -not $qp.BlocksExit) "reinicio=$qpSafeWorking salir=$qpBlocksWorking"
     Check 'Cuarentena: restaurar devuelve el archivo, quita la entrada y avisa' ($qpEntry2.Success -and $sel -and -not $qp.IsWorking -and (Test-Path $qpFile) -and $qpLeft.Count -eq 0 -and $script:qpChanged -eq 1 -and $script:qpAsks.Count -eq 3) "preguntas=$($script:qpAsks.Count) cambios=$($script:qpChanged) archivo=$(Test-Path $qpFile)"
 
     # Al terminar una operacion (un analisis) con la pagina a la vista se ven los archivos nuevos.
@@ -1483,10 +1499,19 @@ try {
     $onClick.Invoke($ip.SearchButton, @([EventArgs]::Empty))
     $ipRunning = $ip.ActionRunning -and $ip.IsSearching -and $ip.Enabled -and $ip.CancelButton.Enabled -and -not $ip.SearchButton.Enabled -and -not $ip.UpdateButton.Enabled
     Check 'IOC: buscando se puede detener y no se repite' $ipRunning "accion=$($ip.ActionRunning) detener=$($ip.CancelButton.Enabled)"
+    Check 'IOC: buscando la accion se puede cancelar y no impide salir' ($ip.CanCancelAction -and -not $ip.BlocksExit)
     $onClick.Invoke($ip.CancelButton, @([EventArgs]::Empty))
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ($ip.ActionRunning -and $watch.ElapsedMilliseconds -lt 60000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
     Check 'IOC: detener termina la busqueda como cancelada' ((-not $ip.ActionRunning) -and -not $ip.IsSearching -and $ip.SearchStatus.Contains('cancelada') -and $script:ipRun.Count -eq 2 -and $script:ipRun[0] -and -not $script:ipRun[1] -and $ip.SearchButton.Enabled -and -not $ip.CancelButton.Enabled) "estado=$($ip.SearchStatus) avisos=$($script:ipRun -join ',')"
+    Check 'IOC: sin buscar no hay accion que cancelar' ((-not $ip.CanCancelAction) -and -not $ip.CancelAction())
+    $script:ipRun.Clear()
+    Set-UiContext
+    $onClick.Invoke($ip.SearchButton, @([EventArgs]::Empty))
+    $ipCancelled = $ip.IsSearching -and $ip.CancelAction()
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($ip.ActionRunning -and $watch.ElapsedMilliseconds -lt 60000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+    Check 'IOC: CancelAction detiene la busqueda' ($ipCancelled -and (-not $ip.ActionRunning) -and -not $ip.IsSearching -and $ip.SearchStatus.Contains('cancelada')) "cancelada=$ipCancelled estado=$($ip.SearchStatus)"
 
     $ipForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
     $ipForm.PerformLayout()
@@ -1574,8 +1599,14 @@ public class AuditEventQueue
 {
     public List<ClamGuard.AuditEvent> Pending = new List<ClamGuard.AuditEvent>();
     public int Reads;
+    public int DelayMs;
+    public DateTime LastSince;
+    public DateTime LastCall;
     public List<ClamGuard.AuditEvent> Take(DateTime since)
     {
+        LastSince = since;
+        LastCall = DateTime.UtcNow;
+        if (DelayMs > 0) System.Threading.Thread.Sleep(DelayMs);
         lock (this) { Reads++; List<ClamGuard.AuditEvent> r = Pending; Pending = new List<ClamGuard.AuditEvent>(); return r; }
     }
     public Func<DateTime, List<ClamGuard.AuditEvent>> Reader { get { return Take; } }
@@ -1667,19 +1698,14 @@ try {
     Set-UiContext
     $au.PollTick()
     Check 'Auditoria: con la ventana oculta el temporizador no lee eventos' ((-not $au.IsReading) -and $auQueue.Reads -eq $auReads) "lecturas=$($auQueue.Reads - $auReads)"
-    # Con una lectura en marcha no se cambia la directiva ni se aplica a la carpeta.
+    # Una lectura automatica en marcha no apaga Activar, Desactivar ni Aplicar; leer a mano se rechaza.
     $auReadingField = [ClamGuard.AuditPage].GetField('_reading', [Reflection.BindingFlags]'NonPublic,Instance')
     $auReadingField.SetValue($au, $true)
     $au.SetAppBusy($false)
-    $script:auAsks.Clear()
-    # Carpeta de prueba: si la guarda fallara, no se tocaria nada del usuario.
-    $auSafeDir = Join-Path $work 'audit-guard'
-    New-Item -ItemType Directory -Force $auSafeDir | Out-Null
-    $auOldPath = $au.PathBox.Text
-    $au.PathBox.Text = $auSafeDir
-    $onClick.Invoke($au.ApplyButton, @([EventArgs]::Empty))
-    $au.PathBox.Text = $auOldPath
-    Check 'Auditoria: con una lectura en marcha no se aplica ni se cambia la directiva' ((-not $au.ActionRunning) -and $script:auAsks.Count -eq 0 -and -not $au.ApplyButton.Enabled -and -not $au.EnableButton.Enabled -and -not $au.DisableButton.Enabled) "accion=$($au.ActionRunning) avisos=$($script:auAsks.Count) aplicar=$($au.ApplyButton.Enabled)"
+    $script:auAsks.Clear(); $script:auRun.Clear()
+    $auReads = $auQueue.Reads
+    $onClick.Invoke($au.ReadEventsButton, @([EventArgs]::Empty))
+    Check 'Auditoria: durante la lectura automatica se puede cambiar la directiva y no se lee a mano' ((-not $au.ActionRunning) -and $script:auAsks.Count -eq 0 -and $script:auRun.Count -eq 0 -and $auQueue.Reads -eq $auReads -and $au.ApplyButton.Enabled -and $au.EnableButton.Enabled -and $au.DisableButton.Enabled -and -not $au.ReadEventsButton.Enabled) "accion=$($au.ActionRunning) avisos=$($script:auAsks.Count) aplicar=$($au.ApplyButton.Enabled) leer=$($au.ReadEventsButton.Enabled)"
     $auReadingField.SetValue($au, $false)
     $au.SetAppBusy($false)
     $au.SetAppBusy($true)
@@ -1688,6 +1714,19 @@ try {
     $au.PollEvents()
     Check 'Auditoria: ocupado no se leen eventos automaticamente' ((-not $au.IsReading) -and $auQueue.Reads -eq $auReads -and $auQueue.Pending.Count -eq 1)
     $au.SetAppBusy($false)
+    # La siguiente lectura parte de cuando empezo la anterior, no de cuando acabo.
+    $auQueue.DelayMs = 400
+    Set-UiContext
+    $au.PollEvents()
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($au.IsReading -and $watch.ElapsedMilliseconds -lt 20000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+    $auFirstCall = $auQueue.LastCall
+    $auQueue.DelayMs = 0
+    Set-UiContext
+    $au.PollEvents()
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($au.IsReading -and $watch.ElapsedMilliseconds -lt 20000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+    Check 'Auditoria: la siguiente lectura empieza donde empezo la anterior' ($auQueue.LastSince -le $auFirstCall) "desde=$($auQueue.LastSince.ToString('o')) anterior=$($auFirstCall.ToString('o'))"
 
     $auForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
     $auForm.PerformLayout()
@@ -1983,6 +2022,15 @@ try {
 }
 
 Section 'Interfaz: ventana principal'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class CgTestUser32
+{
+    [DllImport("user32.dll")]
+    public static extern bool EnableWindow(IntPtr hWnd, bool enable);
+}
+"@
 $mfType = $asm.GetType('ClamGuard.MainForm')
 $npi = [Reflection.BindingFlags]'NonPublic,Instance'
 $script:unsavedAsks = 0
@@ -2229,6 +2277,78 @@ try {
     $disk.ScanRemovableDrives = $origRemovable
     $disk.Save()
     $sp.Discard()
+
+    # Salir o cerrar con acciones de pagina en marcha.
+    $script:exitMsgs = New-Object System.Collections.ArrayList
+    $script:exitAnswer = [System.Windows.Forms.DialogResult]::No
+    $mf.Ask = [Func[string, string, System.Windows.Forms.MessageBoxButtons, System.Windows.Forms.MessageBoxIcon, System.Windows.Forms.DialogResult]]{ param($t, $c, $b, $i) [void]$script:exitMsgs.Add([string]$t); $script:exitAnswer }
+    $closingMethod = $mfType.GetMethod('OnFormClosing', $npi, $null, [Type[]]@([object], [System.Windows.Forms.FormClosingEventArgs]), $null)
+    $allowCloseField = $mfType.GetField('_allowClose', $npi)
+    $waitText = 'Hay una acci' + [char]0x00F3 + 'n en curso. Espera a que termine y vuelve a intentarlo.'
+    function Invoke-MfClosing($reason) {
+        $ev = [System.Windows.Forms.FormClosingEventArgs]::new($reason, $false)
+        $null = $closingMethod.Invoke($mf, [object[]]@($mf, $ev))
+        return $ev
+    }
+    # Accion de Ajustes (servicio): no se puede cancelar, hay que esperar.
+    $setRunningMf.Invoke($sp, @($true, 'Deteniendo el servicio residente...'))
+    $script:exitMsgs.Clear()
+    $exitBlocked = $mf.PageWorkBlocksExit()
+    $ev = Invoke-MfClosing ([System.Windows.Forms.CloseReason]::UserClosing)
+    $exitMsg = if ($script:exitMsgs.Count -gt 0) { $script:exitMsgs[0] } else { '' }
+    $evShutdown = Invoke-MfClosing ([System.Windows.Forms.CloseReason]::WindowsShutDown)
+    $allowCloseField.SetValue($mf, $false)
+    $setRunningMf.Invoke($sp, @($false, $null))
+    Check 'Ventana: cerrar con una accion de pagina que no se cancela pide esperar' ($exitBlocked -and $ev.Cancel -and $script:exitMsgs.Count -eq 1 -and $exitMsg -eq $waitText -and -not $evShutdown.Cancel) "bloquea=$exitBlocked cancelado=$($ev.Cancel) mensajes=$($script:exitMsgs -join ' | ') apagado=$($evShutdown.Cancel)"
+    Check 'Ventana: al terminar la accion ya no se bloquea la salida' (-not $mf.PageWorkBlocksExit())
+
+    # Cuarentena restaurando: no se reinicia ni se sale.
+    $qpmWorking = [ClamGuard.QuarantinePage].GetMethod('SetWorking', $npi)
+    $qpmWorking.Invoke($qpm, @($true))
+    $null = $mf.NavigateTo('panel', $true)
+    $script:exitMsgs.Clear()
+    $qRestart = $mf.CanRestartNow()
+    $qBlocks = $mf.PageWorkBlocksExit()
+    $ev = Invoke-MfClosing ([System.Windows.Forms.CloseReason]::UserClosing)
+    $qpmWorking.Invoke($qpm, @($false))
+    Check 'Ventana: con la cuarentena restaurando (en otra pagina) no se reinicia ni se cierra' ((-not $qRestart) -and $qBlocks -and $ev.Cancel -and $script:exitMsgs.Count -eq 1 -and $script:exitMsgs[0] -eq $waitText -and $mf.CanRestartNow()) "reinicio=$qRestart bloquea=$qBlocks mensajes=$($script:exitMsgs.Count)"
+
+    # Busqueda de IOC: se puede cancelar; Escape la detiene y al cerrar se pregunta y se cancela.
+    $ipmType = [ClamGuard.IocPage]
+    $null = $mf.NavigateTo('ioc', $true)
+    $ipmSearching = $ipmType.GetField('_searching', $npi)
+    $ipmCts = $ipmType.GetField('_cts', $npi)
+    $ctsI = New-Object System.Threading.CancellationTokenSource
+    $ipmSearching.SetValue($ipm, $true)
+    $ipmCts.SetValue($ipm, $ctsI)
+    $setRunningMf.Invoke($ipm, @($true, 'Buscando IOCs...'))
+    $iBusy = [bool]$busyField.GetValue($mf)
+    $iBlocks = $mf.PageWorkBlocksExit()
+    $script:exitMsgs.Clear()
+    $script:exitAnswer = [System.Windows.Forms.DialogResult]::No
+    $ev = Invoke-MfClosing ([System.Windows.Forms.CloseReason]::UserClosing)
+    Check 'Ventana: cerrar durante una busqueda de IOC pregunta y con No no la cancela' ($iBusy -and -not $iBlocks -and $ev.Cancel -and $script:exitMsgs.Count -eq 1 -and $script:exitMsgs[0].Contains('se cancelar') -and -not $ctsI.IsCancellationRequested) "ocupada=$iBusy bloquea=$iBlocks mensajes=$($script:exitMsgs -join ' | ')"
+    $mfType.GetMethod('OnKeyDown', $npi).Invoke($mf, [object[]]@([System.Windows.Forms.KeyEventArgs]::new([System.Windows.Forms.Keys]::Escape)))
+    Check 'Ventana: Escape detiene la busqueda de IOC de la pagina actual' $ctsI.IsCancellationRequested
+    $ctsI2 = New-Object System.Threading.CancellationTokenSource
+    $ipmCts.SetValue($ipm, $ctsI2)
+    $ipmType.GetField('_cancelRequested', $npi).SetValue($ipm, $false)
+    $script:exitMsgs.Clear()
+    $script:exitAnswer = [System.Windows.Forms.DialogResult]::Yes
+    $ev = Invoke-MfClosing ([System.Windows.Forms.CloseReason]::UserClosing)
+    $allowCloseField.SetValue($mf, $false)
+    Check 'Ventana: cerrar durante una busqueda de IOC con Si la cancela' ($script:exitMsgs.Count -eq 1 -and $ctsI2.IsCancellationRequested) "mensajes=$($script:exitMsgs.Count)"
+    $ipmSearching.SetValue($ipm, $false)
+    $ipmCts.SetValue($ipm, $null)
+    $setRunningMf.Invoke($ipm, @($false, $null))
+    $mf.Ask = $null
+
+    # Un MessageBox o un dialogo de archivo de una pagina deshabilita la ventana: no se reinicia.
+    $null = $mf.Handle
+    [void][CgTestUser32]::EnableWindow($mf.Handle, $false)
+    $restartDisabled = $mf.CanRestartNow()
+    [void][CgTestUser32]::EnableWindow($mf.Handle, $true)
+    Check 'Ventana: con la ventana deshabilitada por un modal no se reinicia' ((-not $restartDisabled) -and $mf.CanRestartNow()) "deshabilitada=$restartDisabled"
 
     $mf.ClientSize = New-Object System.Drawing.Size 1320, 800
     $null = $mf.NavigateTo('panel', $true)

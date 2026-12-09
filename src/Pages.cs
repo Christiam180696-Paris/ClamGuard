@@ -57,6 +57,21 @@ namespace ClamGuard
         /// <summary>Hay una accion larga de la pagina en marcha.</summary>
         public bool ActionRunning { get { return _actionRunning; } }
 
+        /// <summary>La accion en marcha se puede cancelar (por defecto, no).</summary>
+        public virtual bool CanCancelAction { get { return false; } }
+
+        /// <summary>
+        /// Pide cancelar la accion en marcha (Escape, salir de ClamGuard). Devuelve
+        /// false si no hay accion que se pueda cancelar.
+        /// </summary>
+        public virtual bool CancelAction() { return false; }
+
+        /// <summary>
+        /// Hay trabajo en marcha que no se puede cancelar: no se sale de ClamGuard
+        /// hasta que termine.
+        /// </summary>
+        public virtual bool BlocksExit { get { return _actionRunning && !CanCancelAction; } }
+
         /// <summary>
         /// Marca el inicio o el fin de una accion larga: guarda el estado, actualiza
         /// la pagina (OnActionRunningChanged) y avisa a la ventana principal.
@@ -248,6 +263,12 @@ namespace ClamGuard
         public void Register(string key, Func<PageBase> factory)
         {
             _factories[key] = factory;
+        }
+
+        /// <summary>Paginas ya creadas (las demas no tienen nada en marcha).</summary>
+        public List<PageBase> CreatedPages
+        {
+            get { return new List<PageBase>(_pages.Values); }
         }
 
         public PageBase Get(string key)

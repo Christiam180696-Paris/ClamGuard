@@ -147,6 +147,14 @@ namespace ClamGuard
         /// <summary>Se esta restaurando un archivo (la lista y las acciones esperan).</summary>
         public bool IsWorking { get { return _working; } }
 
+        /// <summary>
+        /// Una restauracion en marcha no se interrumpe: ni reinicio tras una
+        /// actualizacion ni salida (antes lo impedia el dialogo modal).
+        /// </summary>
+        public override bool SafeToRestart { get { return base.SafeToRestart && !_working; } }
+
+        public override bool BlocksExit { get { return base.BlocksExit || _working; } }
+
         public override bool HostScrolls { get { return false; } }
 
         /// <summary>Se vuelve a leer la cuarentena cada vez que se muestra la pagina.</summary>
