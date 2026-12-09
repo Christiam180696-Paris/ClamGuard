@@ -1311,5 +1311,10 @@
   "Reinicia el equipo para completar el cambio.": "Restart the computer to complete the change.",
   "Windows reparará la unidad {0} la próxima vez que reinicies el equipo. La reparación puede tardar y mientras tanto no podrás usar el equipo.": "Windows will repair drive {0} the next time you restart the computer. The repair can take a while and you will not be able to use the computer meanwhile.",
   "Programando la reparación de la unidad {0}…": "Scheduling the repair of drive {0}…",
-  "Restablecer Winsock devuelve la configuración de red de Windows a su estado inicial. Algunos programas de red (VPN, cortafuegos de otros fabricantes) pueden dejar de funcionar hasta que los reinstales, y hay que reiniciar el equipo para completar el cambio.": "Resetting Winsock returns the Windows network configuration to its initial state. Some network programs (VPNs, third-party firewalls) may stop working until you reinstall them, and the computer must be restarted to complete the change."
+  "Restablecer Winsock devuelve la configuración de red de Windows a su estado inicial. Algunos programas de red (VPN, cortafuegos de otros fabricantes) pueden dejar de funcionar hasta que los reinstales, y hay que reiniciar el equipo para completar el cambio.": "Resetting Winsock returns the Windows network configuration to its initial state. Some network programs (VPNs, third-party firewalls) may stop working until you reinstall them, and the computer must be restarted to complete the change.",
+  "Las firmas tienen {0} días": "Signatures are {0} days old",
+  "Las firmas están desactualizadas ({0} días)": "Signatures are out of date ({0} days)",
+  "La actualización automática no está funcionando: ClamGuard no detecta las amenazas recientes.": "Automatic updates are not working: ClamGuard cannot detect recent threats.",
+  "Las firmas no se han actualizado en los últimos días. Actualízalas para detectar las amenazas recientes.": "Signatures have not been updated in the last few days. Update them to detect recent threats.",
+  "Actualizar ahora": "Update now"
 }

@@ -4266,6 +4266,121 @@ try {
     Check 'RunStreaming con killChildren se prueba sin errores' $false $_.Exception.Message
 }
 
+# --- Antiguedad de las firmas ------------------------------------------------
+Section 'Firmas: antiguedad'
+function New-FakeVdb([string]$path, [long]$stime) {
+    # Cabecera de 512 bytes (ASCII, rellena con espacios) y cuerpo hasta 2 KB.
+    $header = 'ClamAV-VDB:01 Dec 2026 10-00 +0000:27000:2000000:90:0123456789abcdef0123456789abcdef:X:test:' + $stime
+    $bytes = New-Object byte[] 2048
+    for ($i = 0; $i -lt 512; $i++) { $bytes[$i] = 32 }
+    $hb = [Text.Encoding]::ASCII.GetBytes($header)
+    [Array]::Copy($hb, $bytes, $hb.Length)
+    [IO.File]::WriteAllBytes($path, $bytes)
+}
+function From-Unix([long]$s) { return [DateTimeOffset]::FromUnixTimeSeconds($s).UtcDateTime }
+$iacute = [string][char]0xED
+$aacute = [string][char]0xE1
+$saDir = Join-Path ([IO.Path]::GetTempPath()) ('ClamGuardTest-firmas-' + [Guid]::NewGuid().ToString('N'))
+try {
+    New-Item -ItemType Directory -Path $saDir | Out-Null
+    Check 'Firmas: carpeta vacia sin daily devuelve null' ($null -eq [ClamGuard.SignatureAge]::ReadBuildUtc($saDir))
+    Check 'Firmas: carpeta inexistente devuelve null' ($null -eq [ClamGuard.SignatureAge]::ReadBuildUtc((Join-Path $saDir 'no-existe')))
+
+    $cvd = Join-Path $saDir 'daily.cvd'
+    $cld = Join-Path $saDir 'daily.cld'
+    New-FakeVdb $cvd 1764583200
+    $r = [ClamGuard.SignatureAge]::ReadBuildUtc($saDir)
+    Check 'Firmas: lee stime de la cabecera de daily.cvd' ($r -ne $null -and $r -eq (From-Unix 1764583200)) "r=$r"
+
+    New-FakeVdb $cld 1764669600
+    $r = [ClamGuard.SignatureAge]::ReadBuildUtc($saDir)
+    Check 'Firmas: con cld y cvd se queda con la mas reciente (cld)' ($r -eq (From-Unix 1764669600)) "r=$r"
+    New-FakeVdb $cvd 1764756000
+    $r = [ClamGuard.SignatureAge]::ReadBuildUtc($saDir)
+    Check 'Firmas: con cld y cvd se queda con la mas reciente (cvd)' ($r -eq (From-Unix 1764756000)) "r=$r"
+
+    Remove-Item $cld -Force
+    $junk = New-Object byte[] 2048
+    for ($i = 0; $i -lt $junk.Length; $i++) { $junk[$i] = 7 }
+    [IO.File]::WriteAllBytes($cvd, $junk)
+    $mtime = [DateTime]::SpecifyKind((Get-Date '2026-11-20 08:30:00'), [DateTimeKind]::Utc)
+    [IO.File]::SetLastWriteTimeUtc($cvd, $mtime)
+    $r = [ClamGuard.SignatureAge]::ReadBuildUtc($saDir)
+    Check 'Firmas: cabecera ilegible usa la fecha de modificacion' ($r -eq $mtime) "r=$r"
+
+    $now = [DateTime]::SpecifyKind((Get-Date '2026-12-09 12:00:00'), [DateTimeKind]::Utc)
+    $d = 0
+    $f2 = [ClamGuard.SignatureAge]::Evaluate([Nullable[DateTime]]$now.AddDays(-2), $now, [ref]$d)
+    Check 'Firmas: 2 dias es Ok' ($f2 -eq [ClamGuard.SignatureFreshness]::Ok -and $d -eq 2) "f=$f2 d=$d"
+    $f4 = [ClamGuard.SignatureAge]::Evaluate([Nullable[DateTime]]$now.AddDays(-4), $now, [ref]$d)
+    Check 'Firmas: 4 dias es Aging' ($f4 -eq [ClamGuard.SignatureFreshness]::Aging -and $d -eq 4) "f=$f4 d=$d"
+    $f8 = [ClamGuard.SignatureAge]::Evaluate([Nullable[DateTime]]$now.AddDays(-8), $now, [ref]$d)
+    Check 'Firmas: 8 dias es Stale' ($f8 -eq [ClamGuard.SignatureFreshness]::Stale -and $d -eq 8) "f=$f8 d=$d"
+    $f3 = [ClamGuard.SignatureAge]::Evaluate([Nullable[DateTime]]$now.AddDays(-3.5), $now, [ref]$d)
+    $f7 = [ClamGuard.SignatureAge]::Evaluate([Nullable[DateTime]]$now.AddDays(-7.5), $now, [ref]$d)
+    Check 'Firmas: 3 y 7 dias no superan el umbral' ($f3 -eq [ClamGuard.SignatureFreshness]::Ok -and $f7 -eq [ClamGuard.SignatureFreshness]::Aging) "f3=$f3 f7=$f7"
+    $fn = [ClamGuard.SignatureAge]::Evaluate([Nullable[DateTime]]$null, $now, [ref]$d)
+    Check 'Firmas: sin fecha es Missing' ($fn -eq [ClamGuard.SignatureFreshness]::Missing) "f=$fn"
+
+    $da = [ClamGuard.SignatureAge]::Describe([ClamGuard.SignatureFreshness]::Aging, 4)
+    $ds = [ClamGuard.SignatureAge]::Describe([ClamGuard.SignatureFreshness]::Stale, 8)
+    Check 'Firmas: texto amarillo' ($da -eq ('Las firmas tienen 4 d' + $iacute + 'as')) $da
+    Check 'Firmas: texto rojo' ($ds -eq ('Las firmas est' + $aacute + 'n desactualizadas (8 d' + $iacute + 'as)')) $ds
+    Check 'Firmas: Ok y Missing sin texto' ($null -eq [ClamGuard.SignatureAge]::Describe([ClamGuard.SignatureFreshness]::Ok, 1) -and $null -eq [ClamGuard.SignatureAge]::Describe([ClamGuard.SignatureFreshness]::Missing, 0))
+    try {
+        [ClamGuard.L10n]::Load('en')
+        $da = [ClamGuard.SignatureAge]::Describe([ClamGuard.SignatureFreshness]::Aging, 4)
+        $ds = [ClamGuard.SignatureAge]::Describe([ClamGuard.SignatureFreshness]::Stale, 8)
+        Check 'Firmas: textos traducidos al ingles' ($da -eq 'Signatures are 4 days old' -and $ds -eq 'Signatures are out of date (8 days)') "$da / $ds"
+    } finally {
+        [ClamGuard.L10n]::Load('es-ES')
+    }
+} catch {
+    Check 'Firmas: la prueba se ejecuta sin errores' $false $_.Exception.Message
+} finally {
+    Remove-Item $saDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Ventana principal con un daily.cvd de prueba en la carpeta de datos de prueba.
+$saDb = [ClamGuard.AppPaths]::DatabaseDir
+$saCvd = Join-Path $saDb 'daily.cvd'
+$saMf = $null
+try {
+    if (-not (Test-Path $saDb)) { New-Item -ItemType Directory -Path $saDb | Out-Null }
+    $nowUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    New-FakeVdb $saCvd ($nowUnix - 8 * 86400 - 3600)
+    $saMf = [ClamGuard.MainForm]::new($false, $null, $true)
+    $p = $saMf.CurrentProblem
+    Check 'Firmas: ventana con firmas de hace 8 dias avisa de desactualizadas' ($p -ne $null -and $p.Contains('desactualizadas') -and $p.Contains('(8 d')) "p=$p"
+
+    $updField = [ClamGuard.MainForm].GetField('_updatingSignatures', [Reflection.BindingFlags]'Instance,NonPublic')
+    $updField.SetValue($saMf, $true)
+    $p = $saMf.CurrentProblem
+    Check 'Firmas: mientras se actualiza no se avisa' ($p -eq $null -or -not $p.Contains('Las firmas')) "p=$p"
+    $updField.SetValue($saMf, $false)
+
+    New-FakeVdb $saCvd ($nowUnix - 4 * 86400 - 3600)
+    # Sin otros problemas (tiempo real activado, motor sin estado) queda el aviso amarillo.
+    $saSettings = [ClamGuard.MainForm].GetField('_settings', [Reflection.BindingFlags]'Instance,NonPublic').GetValue($saMf)
+    $saSettings.OnAccessEnabled = $true
+    $saState = [ClamGuard.StateStore]::Load()
+    $p = $saMf.CurrentProblem
+    if ([string]::IsNullOrEmpty($saState.EngineStatus) -or $saState.EngineStatus -eq 'ok') {
+        Check 'Firmas: ventana con firmas de hace 4 dias avisa en amarillo' ($p -eq ('Las firmas tienen 4 d' + $iacute + 'as')) "p=$p"
+    } else {
+        Check 'Firmas: ventana con firmas de hace 4 dias no avisa en rojo' ($p -ne $null -and -not $p.Contains('desactualizadas')) "p=$p"
+    }
+
+    New-FakeVdb $saCvd ($nowUnix - 3600)
+    $p = $saMf.CurrentProblem
+    Check 'Firmas: ventana con firmas recientes sin aviso de firmas' ($p -eq $null -or -not $p.Contains('Las firmas')) "p=$p"
+} catch {
+    Check 'Firmas: la prueba de la ventana se ejecuta sin errores' $false $_.Exception.Message
+} finally {
+    if ($saMf -ne $null) { $saMf.Dispose() }
+    Remove-Item $saCvd -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

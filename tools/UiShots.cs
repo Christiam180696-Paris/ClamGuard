@@ -100,6 +100,7 @@ namespace ClamGuard
                 }
 
                 Save(form, outDir, "panel-" + suffix); saved++;
+                saved += ShootSignatureAge(form, outDir, suffix);
 
                 form.NavigateTo("settings", false);
                 Pump(600);
@@ -146,6 +147,58 @@ namespace ClamGuard
                 Pump(200);
             }
             return saved;
+        }
+
+        /// <summary>
+        /// Panel con firmas viejas: un daily.cvd falso (de hace 5 y de hace 9 dias)
+        /// en la carpeta de datos temporal; aviso amarillo y rojo en la tarjeta
+        /// Firmas y en la franja superior con «Actualizar ahora».
+        /// </summary>
+        private static int ShootSignatureAge(MainForm form, string outDir, string suffix)
+        {
+            int saved = 0;
+            string dbDir = AppPaths.DatabaseDir;
+            Directory.CreateDirectory(dbDir);
+            string cvd = Path.Combine(dbDir, "daily.cvd");
+            FieldInfo ready = typeof(MainForm).GetField("_signaturesReady", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (ready == null) throw new InvalidOperationException("No se encontro _signaturesReady en MainForm.");
+            try
+            {
+                // Como si ClamAV estuviera instalado y con firmas (no depende del equipo).
+                ready.SetValue(form, true);
+                foreach (KeyValuePair<int, string> shot in new KeyValuePair<int, string>[]
+                {
+                    new KeyValuePair<int, string>(5, "amarillo"),
+                    new KeyValuePair<int, string>(9, "rojo")
+                })
+                {
+                    WriteFakeDaily(cvd, DateTime.UtcNow.AddDays(-shot.Key).AddHours(-1));
+                    form.RefreshSignatureAge();
+                    Pump(500);
+                    Save(form, outDir, "panel-firmas-" + shot.Value + "-" + suffix); saved++;
+                }
+            }
+            finally
+            {
+                // Sin daily: la tarjeta vuelve a su texto y la franja se oculta.
+                try { File.Delete(cvd); } catch { }
+                form.RefreshSignatureAge();
+                ready.SetValue(form, false);
+                Pump(300);
+            }
+            return saved;
+        }
+
+        private static void WriteFakeDaily(string path, DateTime buildUtc)
+        {
+            long stime = (long)(buildUtc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+            string header = "ClamAV-VDB:01 Dec 2026 10-00 +0000:27000:2000000:90:0123456789abcdef0123456789abcdef:X:shots:" +
+                stime.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            byte[] bytes = new byte[2048];
+            for (int i = 0; i < 512; i++) bytes[i] = 32;
+            byte[] hb = System.Text.Encoding.ASCII.GetBytes(header);
+            Array.Copy(hb, bytes, hb.Length);
+            File.WriteAllBytes(path, bytes);
         }
 
         /// <summary>

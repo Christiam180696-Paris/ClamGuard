@@ -94,7 +94,17 @@ namespace ClamGuard
         private System.Windows.Forms.Timer _trayTimer;
         private Icon _trayActiveIcon;
         private Icon _trayIdleIcon;
+        private Icon _trayAttentionIcon;
+        private Icon _trayDangerIcon;
         private bool _trayHintShown;
+        // Hay una actualización de firmas de la propia ventana en curso.
+        private bool _updatingSignatures;
+        // ClamAV está instalado y hay firmas: el aviso de antigüedad puede ocupar la franja.
+        private bool _signaturesReady;
+        // La franja superior muestra ahora el aviso de antigüedad de las firmas.
+        private bool _bannerAge;
+        // Texto normal de la tarjeta Firmas (fecha y tamaño), sin aviso.
+        private string _sigDetailNormal = string.Empty;
         private bool _startUninstall;
         private ResidentState _lastResidentState = ResidentState.Unknown;
         private string _initialScanPath;
@@ -323,8 +333,10 @@ namespace ClamGuard
 
         private void CreateTray()
         {
-            _trayActiveIcon = BuildTrayIcon(true);
-            _trayIdleIcon = BuildTrayIcon(false);
+            _trayActiveIcon = BuildTrayIcon(Color.FromArgb(34, 197, 94));
+            _trayIdleIcon = BuildTrayIcon(Color.FromArgb(148, 163, 184));
+            _trayAttentionIcon = BuildTrayIcon(Color.FromArgb(245, 158, 11));
+            _trayDangerIcon = BuildTrayIcon(Color.FromArgb(220, 38, 38));
 
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.ShowImageMargin = false;
@@ -377,6 +389,7 @@ namespace ClamGuard
             _trayTimer.Tick += delegate
             {
                 if (IsDisposed) return;
+                RefreshSignatureAge();
                 ApplyResidentState(ResidentService.GetState());
                 CheckThreatNotification();
             };
@@ -386,10 +399,11 @@ namespace ClamGuard
         }
 
         /// <summary>
-        /// Genera el icono de la bandeja con un punto verde (residente activo)
-        /// o gris (residente inactivo) sobre el icono de la aplicación.
+        /// Genera el icono de la bandeja con un punto de color sobre el icono de
+        /// la aplicación: verde (protegido), ámbar (atención), rojo (firmas
+        /// desactualizadas) o gris (residente inactivo).
         /// </summary>
-        private static Icon BuildTrayIcon(bool active)
+        private static Icon BuildTrayIcon(Color dot)
         {
             try
             {
@@ -410,9 +424,6 @@ namespace ClamGuard
                         {
                         }
 
-                        Color dot = active
-                            ? Color.FromArgb(34, 197, 94)
-                            : Color.FromArgb(148, 163, 184);
                         using (Brush brush = new SolidBrush(dot))
                             g.FillEllipse(brush, 19, 19, 13, 13);
                         using (Pen pen = new Pen(Color.White, 2f))
@@ -443,14 +454,29 @@ namespace ClamGuard
         {
             if (_tray == null || IsDisposed) return;
             bool running = state == ResidentState.Running;
+            SignatureFreshness freshness;
+            int days;
+            string problem = ProtectionProblem(out freshness, out days);
             // El punto verde solo aparece si la protección funciona de verdad.
-            bool active = running && ProtectionProblem() == null;
+            bool active = running && problem == null;
+            string signatureWarning = SignatureAge.Describe(freshness, days);
             try
             {
-                _tray.Icon = active ? _trayActiveIcon : _trayIdleIcon;
-                _tray.Text = L10n.Tr(active
-                    ? "ClamGuard · Protección residente activa"
-                    : (running ? "ClamGuard · Protección con problemas" : "ClamGuard · Protección residente inactiva"));
+                Icon icon;
+                if (freshness == SignatureFreshness.Stale) icon = _trayDangerIcon;
+                else if (active) icon = _trayActiveIcon;
+                else if (running || freshness == SignatureFreshness.Aging) icon = _trayAttentionIcon;
+                else icon = _trayIdleIcon;
+                _tray.Icon = icon ?? _trayIdleIcon;
+                string text;
+                if (signatureWarning != null) text = "ClamGuard · " + signatureWarning;
+                else
+                    text = L10n.Tr(active
+                        ? "ClamGuard · Protección residente activa"
+                        : (running ? "ClamGuard · Protección con problemas" : "ClamGuard · Protección residente inactiva"));
+                // NotifyIcon.Text no admite más de 63 caracteres.
+                if (text.Length > 63) text = text.Substring(0, 62) + "…";
+                _tray.Text = text;
 
                 if (_trayStateItem != null)
                 {
@@ -1193,10 +1219,25 @@ namespace ClamGuard
         private void FitCardRows()
         {
             if (_btnQuick == null || _root.RowStyles.Count < 2) return;
-            float scale = Math.Max(1f, _btnQuick.Top / (float)CardButtonTop);
-            float height = (float)Math.Round((CardHeight * 2 + 12) * scale);
+            float height = (float)Math.Round((CardHeight * 2 + 12) * CardScale());
             RowStyle row = _root.RowStyles[1];
             if (row.SizeType == SizeType.Absolute && Math.Abs(row.Height - height) >= 1f) row.Height = height;
+            // La fila del aviso superior tampoco la escala WinForms: se cortaba con más de 96 ppp.
+            RowStyle bannerRow = _root.RowStyles[0];
+            if (_banner != null && _banner.Visible && Math.Abs(bannerRow.Height - BannerRowHeight()) >= 1f)
+                bannerRow.Height = BannerRowHeight();
+        }
+
+        /// <summary>Escala real de las tarjetas (DPI y Scale de la ventana).</summary>
+        private float CardScale()
+        {
+            if (_btnQuick == null) return 1f;
+            return Math.Max(1f, _btnQuick.Top / (float)CardButtonTop);
+        }
+
+        private float BannerRowHeight()
+        {
+            return (float)Math.Round(72f * CardScale());
         }
 
         private const int CardHeight = 192;
@@ -1737,6 +1778,8 @@ namespace ClamGuard
                 }
                 if (IsDisposed) return;
 
+                _signaturesReady = dir != null && hasDb;
+                _bannerAge = false;
                 if (dir == null)
                     SetBanner(true, false);
                 else if (!hasDb)
@@ -1759,7 +1802,10 @@ namespace ClamGuard
                     if (signatures.TotalBytes > 0) sigText += " · " + ClamAv.FormatBytes(signatures.TotalBytes);
                     _lblSigDetail.Text = sigText;
                 }
+                _sigDetailNormal = _lblSigDetail.Text;
+                _lblSigDetail.ForeColor = Theme.TextMuted;
                 _lnkSigInfo.Visible = dir != null;
+                RefreshSignatureAge();
 
                 ResidentState state = ResidentService.GetState();
                 ApplyResidentState(state);
@@ -1790,34 +1836,20 @@ namespace ClamGuard
 
         private void SetBanner(bool visible, bool signaturesMissing)
         {
-            _root.RowStyles[0].Height = visible ? 72f : 0f;
+            _root.RowStyles[0].Height = visible ? BannerRowHeight() : 0f;
             _banner.Visible = visible;
             if (!visible) return;
 
             if (signaturesMissing)
             {
-                _banner.FillColor = Theme.WarningSoft;
-                _banner.BorderColor = Theme.WarningBorder;
-                _bannerIcon.BadgeColor = Color.White;
-                _bannerIcon.GlyphColor = Theme.Warning;
-                _bannerIcon.Glyph = Theme.GlyphWarning;
-                _bannerTitle.BackColor = Theme.WarningSoft;
-                _bannerText.BackColor = Theme.WarningSoft;
-                _bannerButton.BackColor = Theme.WarningSoft;
+                SetBannerColors(Theme.WarningSoft, Theme.WarningBorder, Theme.Warning, Theme.GlyphWarning);
                 _bannerTitle.Text = L10n.T("Faltan las firmas de virus");
                 _bannerText.Text = L10n.T("Descarga la base de firmas de ClamAV para poder detectar amenazas.");
                 _bannerButton.Text = L10n.T("Descargar firmas");
             }
             else
             {
-                _banner.FillColor = Theme.AccentSoft;
-                _banner.BorderColor = Theme.AccentBorder;
-                _bannerIcon.BadgeColor = Color.White;
-                _bannerIcon.GlyphColor = Theme.Accent;
-                _bannerIcon.Glyph = Theme.GlyphInfo;
-                _bannerTitle.BackColor = Theme.AccentSoft;
-                _bannerText.BackColor = Theme.AccentSoft;
-                _bannerButton.BackColor = Theme.AccentSoft;
+                SetBannerColors(Theme.AccentSoft, Theme.AccentBorder, Theme.Accent, Theme.GlyphInfo);
                 _bannerTitle.Text = L10n.T("ClamAV no está instalado");
                 _bannerText.Text = L10n.T("ClamGuard utiliza el motor gratuito ClamAV. Instálalo para empezar a proteger el equipo.");
                 _bannerButton.Text = L10n.T("Instalar ClamAV");
@@ -1825,14 +1857,91 @@ namespace ClamGuard
             _bannerIcon.Invalidate();
         }
 
+        private void SetBannerColors(Color fill, Color border, Color glyphColor, string glyph)
+        {
+            _banner.FillColor = fill;
+            _banner.BorderColor = border;
+            _banner.Invalidate();
+            _bannerIcon.BadgeColor = Color.White;
+            _bannerIcon.GlyphColor = glyphColor;
+            _bannerIcon.Glyph = glyph;
+            _bannerIcon.BackColor = fill;
+            _bannerTitle.BackColor = fill;
+            _bannerText.BackColor = fill;
+            _bannerButton.BackColor = fill;
+        }
+
+        /// <summary>
+        /// Aplica la antigüedad de las firmas a la tarjeta Firmas y a la franja
+        /// superior (amarillo con más de 3 días, rojo con más de 7). Mientras se
+        /// actualiza no se avisa. También para pruebas y capturas.
+        /// </summary>
+        public void RefreshSignatureAge()
+        {
+            if (IsDisposed || _lblSigDetail == null) return;
+            SignatureFreshness freshness = SignatureFreshness.Missing;
+            int days = 0;
+            if (_signaturesReady) freshness = CurrentFreshness(out days);
+            string warning = SignatureAge.Describe(freshness, days);
+            bool stale = freshness == SignatureFreshness.Stale;
+
+            if (warning == null)
+            {
+                if (_signaturesReady) _lblSigDetail.Text = _sigDetailNormal;
+                _lblSigDetail.ForeColor = Theme.TextMuted;
+                if (_bannerAge)
+                {
+                    _bannerAge = false;
+                    SetBanner(false, false);
+                }
+                return;
+            }
+
+            _lblSigDetail.Text = warning;
+            _lblSigDetail.ForeColor = stale ? Theme.Danger : Theme.Warning;
+
+            _bannerAge = true;
+            _root.RowStyles[0].Height = BannerRowHeight();
+            _banner.Visible = true;
+            if (stale)
+                SetBannerColors(Theme.DangerSoft, Theme.DangerBorder, Theme.Danger, Theme.GlyphWarning);
+            else
+                SetBannerColors(Theme.WarningSoft, Theme.WarningBorder, Theme.Warning, Theme.GlyphWarning);
+            _bannerTitle.Text = warning;
+            _bannerText.Text = L10n.T(stale
+                ? "La actualización automática no está funcionando: ClamGuard no detecta las amenazas recientes."
+                : "Las firmas no se han actualizado en los últimos días. Actualízalas para detectar las amenazas recientes.");
+            _bannerButton.Text = L10n.T("Actualizar ahora");
+            _bannerButton.Enabled = !_busy;
+            _bannerIcon.Invalidate();
+        }
+
+        /// <summary>Hay una actualización de firmas en curso (de la ventana o la diaria).</summary>
+        private bool SignaturesUpdating
+        {
+            get { return _updatingSignatures || DailyUpdate.IsRunning; }
+        }
+
+        /// <summary>Antigüedad de las firmas instaladas; mientras se actualiza, Ok.</summary>
+        private SignatureFreshness CurrentFreshness(out int days)
+        {
+            days = 0;
+            if (SignaturesUpdating) return SignatureFreshness.Ok;
+            return SignatureAge.Evaluate(SignatureAge.ReadBuildUtc(AppPaths.DatabaseDir), DateTime.UtcNow, out days);
+        }
+
         private void ApplyResidentState(ResidentState state)
         {
             switch (state)
             {
                 case ResidentState.Running:
-                    string problem = ProtectionProblem();
+                    SignatureFreshness freshness;
+                    int days;
+                    string problem = ProtectionProblem(out freshness, out days);
                     if (problem == null)
                         _pillResident.SetState("Activa", Theme.SuccessSoft, Theme.Success, Theme.SuccessBorder);
+                    else if (freshness == SignatureFreshness.Stale)
+                        _pillResident.SetState("Con problemas", Theme.DangerSoft, Theme.Danger, Theme.DangerBorder);
                     else
                         _pillResident.SetState("Con problemas", Theme.WarningSoft, Theme.Warning, Theme.WarningBorder);
                     _btnResident.Text = L10n.T("Detener residente");
@@ -1873,11 +1982,34 @@ namespace ClamGuard
         /// </summary>
         private string ProtectionProblem()
         {
+            SignatureFreshness freshness;
+            int days;
+            return ProtectionProblem(out freshness, out days);
+        }
+
+        /// <summary>Problema actual de la protección, o null (tambien para pruebas).</summary>
+        public string CurrentProblem
+        {
+            get { return ProtectionProblem(); } // Tambien para pruebas
+        }
+
+        /// <summary>
+        /// Como ProtectionProblem(), y además la antigüedad de las firmas que
+        /// decide el color: rojo si están desactualizadas, amarillo si no.
+        /// </summary>
+        private string ProtectionProblem(out SignatureFreshness freshness, out int days)
+        {
+            freshness = CurrentFreshness(out days);
+            string signatures = SignatureAge.Describe(freshness, days);
             string problem = null;
-            if (_settings != null && !_settings.OnAccessEnabled)
+            // Las firmas desactualizadas van primero: es el aviso rojo.
+            if (freshness == SignatureFreshness.Stale)
+                problem = signatures;
+            else if (_settings != null && !_settings.OnAccessEnabled)
                 problem = "El análisis en tiempo real está desactivado en Configuración: el residente no vigila carpetas.";
             else
                 problem = EngineHealth.Describe(StateStore.Load());
+            if (problem == null) problem = signatures;
             if (problem != null && !string.Equals(problem, _lastProblemLogged, StringComparison.Ordinal))
             {
                 _lastProblemLogged = problem;
@@ -2263,6 +2395,10 @@ namespace ClamGuard
             CancellationTokenSource cts = new CancellationTokenSource();
             _operation = cts;
             SetBusy(true, "Comprobando firmas de virus…", true);
+            // Mientras se actualiza no se avisa de firmas viejas.
+            _updatingSignatures = true;
+            RefreshSignatureAge();
+            UpdateTray(ResidentService.GetState());
             _progress.IsIndeterminate = true;
             _lblPercent.Text = string.Empty;
             AppendLog(LogLevel.Info, "Comprobando actualizaciones de firmas...");
@@ -2282,6 +2418,7 @@ namespace ClamGuard
             {
                 AppendLog(LogLevel.Error, "Error al actualizar: " + ex.Message);
             }
+            _updatingSignatures = false;
 
             if (IsDisposed) return false;
             _operation = null;
@@ -2440,7 +2577,8 @@ namespace ClamGuard
         {
             if (_busy) return;
             string dir = AppPaths.FindClamAvDirectory(_settings.ClamAvDirectory);
-            if (dir != null && !ClamAv.HasDatabase(AppPaths.DatabaseDir))
+            // Faltan las firmas o están viejas: «Descargar firmas» / «Actualizar ahora».
+            if (dir != null && (_bannerAge || !ClamAv.HasDatabase(AppPaths.DatabaseDir)))
             {
                 if (!RequireElevation()) return;
                 await RunUpdate(true);
@@ -2846,6 +2984,8 @@ namespace ClamGuard
                 }
                 if (_trayActiveIcon != null) _trayActiveIcon.Dispose();
                 if (_trayIdleIcon != null) _trayIdleIcon.Dispose();
+                if (_trayAttentionIcon != null) _trayAttentionIcon.Dispose();
+                if (_trayDangerIcon != null) _trayDangerIcon.Dispose();
 
                 if (_operation != null)
                 {
