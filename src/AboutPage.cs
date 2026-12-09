@@ -23,6 +23,8 @@ namespace ClamGuard
         private readonly List<LinkLabel> _links = new List<LinkLabel>();
         private bool _layingOut;
         private bool _relayoutPending;
+        // La distribucion en curso es el reintento: no se programa otro.
+        private bool _inRelayout;
 
         /// <summary>Abre una direccion web (por defecto, en el navegador). Tambien para pruebas.</summary>
         public Action<string> OpenUrl;
@@ -199,16 +201,20 @@ namespace ClamGuard
                 // Si las tarjetas cambian de tamano durante esta misma distribucion
                 // (por ejemplo, de una columna a dos al crecer la ventana), el area
                 // desplazable se queda con el alto anterior y aparece una barra sin
-                // nada debajo: se vuelve a distribuir en cuanto termine esta.
+                // nada debajo: se vuelve a distribuir en cuanto termine esta. Solo un
+                // reintento por distribucion: si tras el no cambia, no se insiste.
                 int contentHeight = y - gap - _scroll.AutoScrollPosition.Y;
                 if (_scroll.DisplayRectangle.Height > Math.Max(contentHeight, _scroll.ClientSize.Height) + 1 &&
-                    _scroll.IsHandleCreated && !_relayoutPending)
+                    _scroll.IsHandleCreated && !_relayoutPending && !_inRelayout)
                 {
                     _relayoutPending = true;
                     _scroll.BeginInvoke((MethodInvoker)delegate
                     {
                         _relayoutPending = false;
-                        if (!_scroll.IsDisposed) _scroll.PerformLayout();
+                        if (_scroll.IsDisposed) return;
+                        _inRelayout = true;
+                        try { _scroll.PerformLayout(); }
+                        finally { _inRelayout = false; }
                     });
                 }
             }

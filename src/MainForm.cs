@@ -1236,7 +1236,7 @@ namespace ClamGuard
             Label status;
             CardPanel card = CreateBaseCard(Theme.GlyphShield, Theme.DangerSoft, Theme.Danger,
                 "Cortafuegos", "Administra el firewall de Windows.", out status);
-            status.Text = L10n.T("Modo activo por defecto");
+            status.Text = L10n.T("Modo Normal por defecto");
 
             _btnFirewall = new RoundedButton();
             _btnFirewall.Text = L10n.T("Abrir cortafuegos");

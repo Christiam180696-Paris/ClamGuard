@@ -1192,8 +1192,11 @@ namespace ClamGuard
 
             public BlockRow(string title, string description, Control body)
             {
-                SetStyle(ControlStyles.ResizeRedraw, true);
-                BackColor = Theme.Surface;
+                // Transparente: la tarjeta pinta su fondo y su borde redondeado tambien bajo
+                // la ultima fila (con fondo opaco se tapaban las esquinas inferiores).
+                SetStyle(ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor |
+                    ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true);
+                BackColor = Color.Transparent;
 
                 _title = new Label();
                 _title.AutoSize = false;

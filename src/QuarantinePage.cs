@@ -34,6 +34,7 @@ namespace ClamGuard
         private int _rowHeight;
         private bool _layingOut;
         private bool _working;
+        private bool _shown;
         private bool _askDefaultYes;
         private readonly Font _selectedFont = Theme.Ui(9.5f, FontStyle.Bold);
         private readonly Font _hintFont = Theme.Ui(9f, FontStyle.Regular);
@@ -152,14 +153,27 @@ namespace ClamGuard
         public override void OnPageShown()
         {
             base.OnPageShown();
+            _shown = true;
             if (!_working) LoadEntries();
         }
 
-        // La cuarentena no depende de la operacion en curso: no se deshabilita nada.
+        public override void OnPageHidden()
+        {
+            _shown = false;
+            base.OnPageHidden();
+        }
+
+        /// <summary>
+        /// La cuarentena no depende de la operacion en curso: no se deshabilita
+        /// nada. Al terminar (por ejemplo, un analisis que puso archivos en
+        /// cuarentena), si la pagina esta a la vista se vuelve a leer la lista.
+        /// </summary>
         public override void SetAppBusy(bool busy)
         {
+            bool finished = AppBusy && !busy;
             base.SetAppBusy(busy);
             UpdateButtons();
+            if (finished && _shown && !_working && !IsDisposed) LoadEntries();
         }
 
         /// <summary>Vuelve a leer la lista (conserva la seleccion si el archivo sigue).</summary>

@@ -100,6 +100,7 @@ namespace ClamGuard
         private RoundedButton _refresh;
         private List<FirewallRule> _rules = new List<FirewallRule>();
         private bool _refreshing;
+        private bool _refreshPending;
         private bool _loaded;
         private bool _queryFailed;
         private bool _rulesUnreadable;
@@ -823,8 +824,16 @@ namespace ClamGuard
         /// </summary>
         public async void RefreshStatus()
         {
-            if (_refreshing || IsDisposed) return;
+            if (IsDisposed) return;
+            if (_refreshing)
+            {
+                // Se pidio otra vez mientras se consultaba (por ejemplo, tras aplicar
+                // un cambio): se repite al terminar para no mostrar datos viejos.
+                _refreshPending = true;
+                return;
+            }
             _refreshing = true;
+            _refreshPending = false;
             ShowLoadingState();
             FirewallSnapshot snapshot = null;
             Func<FirewallSnapshot> loader = _loader;
@@ -842,6 +851,11 @@ namespace ClamGuard
             _refreshing = false;
             if (IsDisposed) return;
             ApplySnapshot(snapshot);
+            if (_refreshPending)
+            {
+                _refreshPending = false;
+                RefreshStatus();
+            }
         }
 
         /// <summary>Muestra lo consultado (tambien para pruebas, sin PowerShell).</summary>
@@ -1116,7 +1130,7 @@ namespace ClamGuard
                 DialogResult confirm = AskUser(
                     "El modo «Permitir todo» deja pasar TODAS las conexiones entrantes: cualquier programa " +
                     "del equipo quedará accesible desde la red (incluidas redes Wi-Fi públicas).\n\n" +
-                    "Úsalo solo para diagnosticar un problema y vuelve al modo Activo al terminar.\n\n¿Continuar?",
+                    "Úsalo solo para diagnosticar un problema y vuelve al modo Normal al terminar.\n\n¿Continuar?",
                     Caption, MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (confirm != DialogResult.Yes) return;
             }

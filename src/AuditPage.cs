@@ -198,9 +198,11 @@ namespace ClamGuard
             // Como el dialogo: los eventos nuevos se leen cada minuto mientras se ve la pagina.
             _timer = new Timer();
             _timer.Interval = 60000;
-            _timer.Tick += delegate { PollEvents(); };
+            _timer.Tick += delegate { PollTick(); };
 
-            RefreshStatus();
+            // La directiva (auditpol) se consulta al mostrarse la pagina, no aqui:
+            // la ventana muestra la pagina justo despues de crearla.
+            RefreshStatus(false);
             UpdateDetail();
             ResumeLayout(true);
             UpdateButtons();
@@ -297,6 +299,17 @@ namespace ClamGuard
         public void PollEvents()
         {
             ReadEvents(false);
+        }
+
+        /// <summary>
+        /// Lo que hace el temporizador cada minuto: con la ventana oculta en la
+        /// bandeja o minimizada no se leen eventos (nadie los ve).
+        /// </summary>
+        public void PollTick()
+        {
+            Form form = FindForm();
+            if (form == null || !form.Visible || form.WindowState == FormWindowState.Minimized) return;
+            PollEvents();
         }
 
         /// <summary>Anade eventos leidos al principio de la lista (los mas recientes arriba).</summary>
@@ -657,8 +670,13 @@ namespace ClamGuard
         /// <summary>Consulta los permisos y la directiva (como el dialogo al abrirse y tras cada cambio).</summary>
         private void RefreshStatus()
         {
+            RefreshStatus(true);
+        }
+
+        private void RefreshStatus(bool queryPolicy)
+        {
             _elevated = Elevated();
-            _policyEnabled = _elevated && QueryPolicy();
+            if (queryPolicy) _policyEnabled = _elevated && QueryPolicy();
             bool showAdmin = !_elevated;
             if (_adminShown != showAdmin)
             {
@@ -791,9 +809,10 @@ namespace ClamGuard
         {
             if (_readEvents == null || _execute == null) return;
             bool free = CanAct;
-            _enable.Enabled = free;
-            _disable.Enabled = free;
-            _apply.Enabled = free;
+            // Una lectura de eventos (tambien la automatica) y un cambio no se solapan.
+            _enable.Enabled = free && !_reading;
+            _disable.Enabled = free && !_reading;
+            _apply.Enabled = free && !_reading;
             _readEvents.Enabled = free && !_reading;
             // Lo que se elige no cambia mientras se aplica.
             bool editable = !ActionRunning;
@@ -847,7 +866,7 @@ namespace ClamGuard
 
         private void RunPolicy(bool enable)
         {
-            if (!CanAct) return;
+            if (!CanAct || _reading) return;
             if (!Elevated())
             {
                 AskUser(AdminRequired, "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -883,7 +902,7 @@ namespace ClamGuard
 
         private void Apply_Click(object sender, EventArgs e)
         {
-            if (!CanAct) return;
+            if (!CanAct || _reading) return;
             if (!Elevated())
             {
                 AskUser(AdminRequired, "Auditoría", MessageBoxButtons.OK, MessageBoxIcon.Warning);

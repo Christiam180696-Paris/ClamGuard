@@ -744,6 +744,10 @@ $nav.Select('firewall')
 Check 'Una entrada de ventana no se selecciona' ($nav.SelectedKey -eq 'settings')
 
 Section 'Interfaz: paginas'
+# Tras Application.DoEvents el hilo se queda con el contexto de sincronizacion
+# por defecto y la continuacion de una accion iria a otro hilo (en la aplicacion,
+# Application.Run mantiene el de Windows Forms): se repone antes de cada accion.
+function Set-UiContext { [System.Threading.SynchronizationContext]::SetSynchronizationContext((New-Object System.Windows.Forms.WindowsFormsSynchronizationContext)) }
 # Add-Type no acepta un .exe como referencia: se usa una copia con extension .dll
 $refDll = Join-Path $work 'ClamGuard.Ref.dll'
 Copy-Item $Exe $refDll -Force
@@ -1048,6 +1052,29 @@ $overflow = New-Object System.Collections.ArrayList
 foreach ($card in $cards) { foreach ($o in (Get-CardOverflow $card)) { [void]$overflow.Add($card.Title + ': ' + $o) } }
 Check 'Ajustes: cinco tarjetas' ($cards.Count -eq 5) "tarjetas: $($cards.Count)"
 Check 'Ajustes: nada se sale de su tarjeta al 150 %' ($cards.Count -gt 0 -and $overflow.Count -eq 0) (($overflow | Select-Object -First 3) -join ' / ')
+# La ultima fila no tapa la esquina redondeada inferior de la tarjeta.
+$squareCorners = New-Object System.Collections.ArrayList
+$bgArgb = [ClamGuard.Theme]::Background.ToArgb()
+foreach ($c in (Get-Descendants $sPage)) { $null = $c.Handle }
+foreach ($card in $cards) {
+    if ($card.Width -lt 10 -or $card.Height -lt 10) { continue }
+    $bmp = New-Object System.Drawing.Bitmap $card.Width, $card.Height
+    try {
+        $card.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle 0, 0, $card.Width, $card.Height))
+        $px = $bmp.GetPixel($card.Width - 2, $card.Height - 2).ToArgb()
+        if ($px -ne $bgArgb) { [void]$squareCorners.Add($card.Title + ' ' + $bmp.GetPixel($card.Width - 2, $card.Height - 2)) }
+    } finally { $bmp.Dispose() }
+}
+Check 'Ajustes: las tarjetas conservan la esquina inferior redondeada' ($cards.Count -gt 0 -and $squareCorners.Count -eq 0) ($squareCorners -join ' / ')
+$grayControls = New-Object System.Collections.ArrayList
+foreach ($card in $cards) {
+    foreach ($c in (Get-Descendants $card)) {
+        if ($c -is [System.Windows.Forms.TextBoxBase] -or $c -is [System.Windows.Forms.ComboBox] -or $c -is [System.Windows.Forms.NumericUpDown] -or $c -is [System.Windows.Forms.ListBox]) { continue }
+        if ($c.Parent -is [System.Windows.Forms.NumericUpDown]) { continue }
+        if ($c.BackColor.ToArgb() -eq [System.Drawing.SystemColors]::Control.ToArgb()) { [void]$grayControls.Add($c.GetType().Name + " '" + $c.Text + "'") }
+    }
+}
+Check 'Ajustes: ningun control de las tarjetas con el gris de Windows' ($grayControls.Count -eq 0) (($grayControls | Select-Object -First 4) -join ' / ')
 $sForm.Dispose()
 
 [ClamGuard.L10n]::Load('en')
@@ -1175,6 +1202,40 @@ try {
     if ($fwPage -ne $null) { $fwPage.Dispose() }
 }
 
+# Actualizar mientras ya se consulta: la consulta se repite al terminar (no se pierde).
+Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Threading;
+public class FwGateLoader
+{
+    public ManualResetEvent Gate = new ManualResetEvent(false);
+    public int Calls;
+    public ClamGuard.FirewallSnapshot Load() { Interlocked.Increment(ref Calls); Gate.WaitOne(10000); return new ClamGuard.FirewallSnapshot(); }
+    public Func<ClamGuard.FirewallSnapshot> Loader { get { return Load; } }
+}
+"@
+$fwGate = New-Object FwGateLoader
+$fwq = $null
+try {
+    $fwq = New-Object ClamGuard.FirewallPage -ArgumentList $fwGate.Loader
+    Set-UiContext
+    $fwq.RefreshStatus()
+    $fwqLoading = $fwq.IsLoading
+    $fwq.RefreshStatus()
+    [void]$fwGate.Gate.Set()
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (($fwq.IsLoading -or $fwGate.Calls -lt 2) -and $watch.ElapsedMilliseconds -lt 15000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+    Check 'Cortafuegos: actualizar durante una consulta la repite al terminar' ($fwqLoading -and $fwGate.Calls -eq 2 -and -not $fwq.IsLoading) "consultas=$($fwGate.Calls) cargando=$($fwq.IsLoading)"
+} catch {
+    Check 'Cortafuegos: la prueba de actualizar dos veces se ejecuta sin errores' $false $_.Exception.Message
+} finally {
+    if ($fwq -ne $null) { $fwq.Dispose() }
+}
+[ClamGuard.L10n]::Load('en')
+$fwAllowEn = [ClamGuard.L10n]::T([char]0x00DA + "salo solo para diagnosticar un problema y vuelve al modo Normal al terminar.`n`n" + [char]0x00BF + 'Continuar?')
+[ClamGuard.L10n]::Load('es-ES')
+Check 'Cortafuegos: el aviso de Permitir todo habla del modo Normal (y en ingles)' ($fwAllowEn.Contains('Normal mode') -and -not $fwAllowEn.Contains('Active')) "en=$fwAllowEn"
+
 # Barrido en ingles: ningun texto visible en espanol.
 $fwEnForm = $null
 try {
@@ -1281,11 +1342,28 @@ try {
     $onClick.Invoke($qp.RefreshButton, @([EventArgs]::Empty))
     $sel = Select-QpItem $qp 'Test.PaginaRestaurar'
     $script:qpAsks.Clear(); $script:qpChanged = 0
+    Set-UiContext
     $onClick.Invoke($qp.RestoreButton, @([EventArgs]::Empty))
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ($qp.IsWorking -and $watch.ElapsedMilliseconds -lt 15000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
     $qpLeft = @($qp.List.Items | Where-Object { $_.SubItems[1].Text -eq 'Test.PaginaRestaurar' })
     Check 'Cuarentena: restaurar devuelve el archivo, quita la entrada y avisa' ($qpEntry2.Success -and $sel -and -not $qp.IsWorking -and (Test-Path $qpFile) -and $qpLeft.Count -eq 0 -and $script:qpChanged -eq 1 -and $script:qpAsks.Count -eq 3) "preguntas=$($script:qpAsks.Count) cambios=$($script:qpChanged) archivo=$(Test-Path $qpFile)"
+
+    # Al terminar una operacion (un analisis) con la pagina a la vista se ven los archivos nuevos.
+    $qp.SetAppBusy($true)
+    Set-Content $qpFile 'contenido puesto en cuarentena por un analisis'
+    $null = [ClamGuard.QuarantineStore]::QuarantineFile($qpFile, 'Test.PaginaAlTerminar')
+    $qpMid = @($qp.List.Items | Where-Object { $_.SubItems[1].Text -eq 'Test.PaginaAlTerminar' }).Count
+    $qp.SetAppBusy($false)
+    $qpEnd = @($qp.List.Items | Where-Object { $_.SubItems[1].Text -eq 'Test.PaginaAlTerminar' }).Count
+    Check 'Cuarentena: al terminar la operacion se ven los archivos nuevos' ($qpMid -eq 0 -and $qpEnd -eq 1) "durante=$qpMid despues=$qpEnd"
+    $qp.OnPageHidden()
+    $qp.SetAppBusy($true)
+    Set-Content $qpFile 'contenido con la pagina oculta'
+    $null = [ClamGuard.QuarantineStore]::QuarantineFile($qpFile, 'Test.PaginaOculta')
+    $qp.SetAppBusy($false)
+    Check 'Cuarentena: oculta, no se relee al terminar la operacion' (@($qp.List.Items | Where-Object { $_.SubItems[1].Text -eq 'Test.PaginaOculta' }).Count -eq 0)
+    $qp.OnPageShown()
 
     $qpForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
     $qpForm.PerformLayout()
@@ -1391,12 +1469,17 @@ try {
     $ipMatches.Add((New-IocMatch 'domain-name:value' 'malo.example' 'Cach' 'pegasus.stix2'))
     $ip.ShowResults($ipMatches, $false)
     Check 'IOC: los resultados se listan y el resumen los cuenta' ($ip.ResultsList.Items.Count -eq 2 -and $ip.ResultsList.Items[0].SubItems[2].Text -eq 'C:\x\malo.exe' -and $ip.Summary.Pill.Text -eq '2 coincidencias') "filas=$($ip.ResultsList.Items.Count) pill=$($ip.Summary.Pill.Text)"
+    $ip.ShowResults($ipMatches, $true)
+    Check 'IOC: cancelada con coincidencias el resumen dice que se cancelo' ($ip.ResultsList.Items.Count -eq 2 -and $ip.Summary.Pill.Text -eq '2 coincidencias' -and $ip.Summary.Detail.Contains('cancelada')) "detalle=$($ip.Summary.Detail)"
+    $ip.ShowResults($ipMatches, $false)
+    Check 'IOC: completada con coincidencias no dice cancelada' (-not $ip.Summary.Detail.Contains('cancelada')) "detalle=$($ip.Summary.Detail)"
     $ip.ShowResults((New-Object 'System.Collections.Generic.List[ClamGuard.IocMatch]'), $false)
     Check 'IOC: sin coincidencias lo dice en verde' ($ip.ResultsList.Items.Count -eq 0 -and $ip.Summary.Pill.Text -eq 'Sin coincidencias' -and $ip.ResultsList.EmptyText.Contains('No se encontraron')) "pill=$($ip.Summary.Pill.Text)"
 
     # Busqueda real: se puede detener mientras dura y libera la ventana al terminar.
     $script:ipRun = New-Object System.Collections.ArrayList
     $ip.ActionRunningHandler = [Action[bool, string]]{ param($r, $s) [void]$script:ipRun.Add($r) }
+    Set-UiContext
     $onClick.Invoke($ip.SearchButton, @([EventArgs]::Empty))
     $ipRunning = $ip.ActionRunning -and $ip.IsSearching -and $ip.Enabled -and $ip.CancelButton.Enabled -and -not $ip.SearchButton.Enabled -and -not $ip.UpdateButton.Enabled
     Check 'IOC: buscando se puede detener y no se repite' $ipRunning "accion=$($ip.ActionRunning) detener=$($ip.CancelButton.Enabled)"
@@ -1446,6 +1529,16 @@ try {
     $ipEnMatches.Add((New-IocMatch 'file:name' 'x.exe' 'C:\x.exe' ''))
     $ipEn.ShowResults($ipEnMatches, $false)
     [void]$ipTexts.Add($ipEn.Summary.Pill.Text); [void]$ipTexts.Add($ipEn.Summary.Detail); [void]$ipTexts.Add($ipEn.SearchStatus)
+    $ipEnLoc = New-Object 'System.Collections.Generic.List[ClamGuard.IocMatch]'
+    $ipEnLoc.Add((New-IocMatch 'process:name' 'x.exe' 'Proceso: x.exe (PID 4)' ''))
+    $ipEnLoc.Add((New-IocMatch 'file:path' 'C:\x.exe' 'Registro: HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run -> x' ''))
+    $ipEn.ShowResults($ipEnLoc, $true)
+    [void]$ipTexts.Add($ipEn.Summary.Detail)
+    $ipEnLocOk = $ipEn.ResultsList.Items[0].SubItems[2].Text -eq 'Process: x.exe (PID 4)' -and $ipEn.ResultsList.Items[1].SubItems[2].Text.StartsWith('Registry: HKEY_CURRENT_USER\Software')
+    $ipEn.ResultsList.Items[1].Selected = $true
+    $ipEnLocOk = $ipEnLocOk -and $ipEn.DetailText.StartsWith('Registry: ')
+    Check 'IOC: en ingles las ubicaciones de procesos y registro se traducen' $ipEnLocOk ("fila=" + $ipEn.ResultsList.Items[0].SubItems[2].Text + " detalle=" + $ipEn.DetailText)
+    Check 'IOC: en ingles la busqueda cancelada con coincidencias lo dice' ($ipEn.Summary.Detail.Contains('canceled')) "detalle=$($ipEn.Summary.Detail)"
     $ipEn.ShowResults((New-Object 'System.Collections.Generic.List[ClamGuard.IocMatch]'), $true)
     [void]$ipTexts.Add($ipEn.Summary.Pill.Text); [void]$ipTexts.Add($ipEn.Summary.Detail); [void]$ipTexts.Add($ipEn.SearchStatus); [void]$ipTexts.Add($ipEn.ResultsList.EmptyText)
     foreach ($t in $ipTexts) {
@@ -1488,10 +1581,6 @@ public class AuditEventQueue
     public Func<DateTime, List<ClamGuard.AuditEvent>> Reader { get { return Take; } }
 }
 "@
-# Tras Application.DoEvents el hilo se queda con el contexto de sincronizacion
-# por defecto y la continuacion de una accion iria a otro hilo (en la aplicacion,
-# Application.Run mantiene el de Windows Forms): se repone antes de cada accion.
-function Set-UiContext { [System.Threading.SynchronizationContext]::SetSynchronizationContext((New-Object System.Windows.Forms.WindowsFormsSynchronizationContext)) }
 $auParsed = [ClamGuard.Audit]::ParseEvent("2026-12-09T10:00:00.0000000Z`tana`tEQUIPO`tC:\datos\informe.docx`t0x10000`tC:\Windows\explorer.exe")
 Check 'Auditoria: evento por campos (usuario, objeto, accion, proceso)' ($auParsed -ne $null -and $auParsed.User -eq 'EQUIPO\ana' -and $auParsed.Object -eq 'C:\datos\informe.docx' -and $auParsed.Mask -eq 0x10000 -and $auParsed.Process -eq 'C:\Windows\explorer.exe' -and $auParsed.ActionText.StartsWith('Eliminaci')) "accion=$($auParsed.ActionText)"
 $auForm = $null
@@ -1573,6 +1662,26 @@ try {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ($au.IsReading -and $watch.ElapsedMilliseconds -lt 20000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
     Check 'Auditoria: la lectura automatica no ocupa la ventana' ($script:auRun.Count -eq 0 -and $au.EventsList.Items.Count -eq 3 -and $au.EventsList.Items[0].SubItems[1].Text -eq 'EQUIPO\luis') "filas=$($au.EventsList.Items.Count) avisos=$($script:auRun.Count)"
+    # El temporizador no lee con la ventana oculta (bandeja) o minimizada.
+    $auReads = $auQueue.Reads
+    Set-UiContext
+    $au.PollTick()
+    Check 'Auditoria: con la ventana oculta el temporizador no lee eventos' ((-not $au.IsReading) -and $auQueue.Reads -eq $auReads) "lecturas=$($auQueue.Reads - $auReads)"
+    # Con una lectura en marcha no se cambia la directiva ni se aplica a la carpeta.
+    $auReadingField = [ClamGuard.AuditPage].GetField('_reading', [Reflection.BindingFlags]'NonPublic,Instance')
+    $auReadingField.SetValue($au, $true)
+    $au.SetAppBusy($false)
+    $script:auAsks.Clear()
+    # Carpeta de prueba: si la guarda fallara, no se tocaria nada del usuario.
+    $auSafeDir = Join-Path $work 'audit-guard'
+    New-Item -ItemType Directory -Force $auSafeDir | Out-Null
+    $auOldPath = $au.PathBox.Text
+    $au.PathBox.Text = $auSafeDir
+    $onClick.Invoke($au.ApplyButton, @([EventArgs]::Empty))
+    $au.PathBox.Text = $auOldPath
+    Check 'Auditoria: con una lectura en marcha no se aplica ni se cambia la directiva' ((-not $au.ActionRunning) -and $script:auAsks.Count -eq 0 -and -not $au.ApplyButton.Enabled -and -not $au.EnableButton.Enabled -and -not $au.DisableButton.Enabled) "accion=$($au.ActionRunning) avisos=$($script:auAsks.Count) aplicar=$($au.ApplyButton.Enabled)"
+    $auReadingField.SetValue($au, $false)
+    $au.SetAppBusy($false)
     $au.SetAppBusy($true)
     $auQueue.Pending.Add((New-AuditEvent 'EQUIPO\luis' 'C:\datos\b.exe' 0x20 ''))
     $auReads = $auQueue.Reads
@@ -1716,6 +1825,13 @@ try {
     Check 'Historial: oculta, no se relee al terminar la operacion' ($hp.List.Items.Count -eq 2)
     $hp.OnPageShown()
     Check 'Historial: el registro mas reciente va primero' ($hp.List.Items.Count -eq 3 -and $hp.List.Items[0].SubItems[1].Text -eq 'Win.Test.Historial-3')
+    # Sacar de la cuarentena, restaurar o ignorar no son detecciones nuevas.
+    [ClamGuard.ThreatHistory]::Add('C:\pruebas\factura.exe', 'Win.Test.Historial-1', 'eliminada de la cuarentena (caducada)', ('cd' * 32))
+    [ClamGuard.ThreatHistory]::Add('C:\pruebas\excluido.exe', 'Win.Test.Historial-4', 'ignorada (excluida)', '')
+    [ClamGuard.ThreatHistory]::Add('C:\pruebas\otro.exe', 'Win.Test.Historial-2', 'restaurado', '')
+    $hp.OnPageHidden()
+    $hp.OnPageShown()
+    Check 'Historial: solo se cuentan las detecciones reales' ($hp.List.Items.Count -eq 6 -and $hp.Summary.Pill.Text -eq '3 detecciones') "filas=$($hp.List.Items.Count) pill=$($hp.Summary.Pill.Text)"
 
     # VirusTotal: sin seleccion deshabilitado; sin huella avisa; con huella pregunta y abre.
     foreach ($it in $hp.List.Items) { $it.Selected = $false }

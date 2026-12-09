@@ -349,10 +349,20 @@ namespace ClamGuard
             return r.Utc.Ticks + "|" + r.Path + "|" + r.Threat + "|" + r.Action;
         }
 
-        /// <summary>Las restauraciones se registran en el historial pero no son detecciones.</summary>
-        private static bool IsDetection(ThreatRecord r)
+        /// <summary>
+        /// Si un registro es una deteccion (cuarentena, eliminado, cortado, aviso,
+        /// gestionado por Defender...). Restaurar, borrar de la cuarentena e ignorar
+        /// (excluida, permitida, archivo de Defender) tambien se registran, pero no
+        /// son amenazas nuevas. Las acciones desconocidas (versiones antiguas) cuentan.
+        /// </summary>
+        public static bool IsDetection(ThreatRecord r)
         {
-            return !string.Equals(r.Action, "restaurado", StringComparison.OrdinalIgnoreCase);
+            if (r == null) return false;
+            string action = r.Action ?? string.Empty;
+            if (string.Equals(action, "restaurado", StringComparison.OrdinalIgnoreCase)) return false;
+            if (action.StartsWith("eliminada de la cuarentena", StringComparison.OrdinalIgnoreCase)) return false;
+            if (action.StartsWith("ignorada", StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
         }
 
         private void ShowRecords(List<ThreatRecord> records)

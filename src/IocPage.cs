@@ -64,6 +64,7 @@ namespace ClamGuard
         private int _indicators;
         private int _hits;
         private SearchState _state = SearchState.None;
+        private bool _lastCancelled;
         private int _indicatorsMin;
         private int _searchMin;
         private int _resultsHeight;
@@ -230,6 +231,26 @@ namespace ClamGuard
         /// <summary>Texto de estado de la busqueda (progreso o resultado).</summary>
         public string SearchStatus { get { return _searchStatus.Text; } }
 
+        /// <summary>Texto bajo la lista: ubicacion completa de la coincidencia seleccionada.</summary>
+        public string DetailText { get { return _detail.Text; } }
+
+        /// <summary>
+        /// Ubicacion de una coincidencia en el idioma de la interfaz. Los prefijos
+        /// «Proceso: » y «Registro: » que pone la busqueda se traducen aparte: el resto
+        /// (nombres, rutas, claves) no se toca.
+        /// </summary>
+        public static string LocalizeLocation(string location)
+        {
+            if (string.IsNullOrEmpty(location)) return string.Empty;
+            string[] prefixes = { "Proceso: ", "Registro: " };
+            for (int i = 0; i < prefixes.Length; i++)
+            {
+                if (location.StartsWith(prefixes[i], StringComparison.Ordinal))
+                    return L10n.T(prefixes[i]) + location.Substring(prefixes[i].Length);
+            }
+            return L10n.Tr(location);
+        }
+
         /// <summary>Hay una busqueda en marcha.</summary>
         public bool IsSearching { get { return _searching; } }
 
@@ -280,7 +301,7 @@ namespace ClamGuard
                     if (m == null) continue;
                     ListViewItem item = new ListViewItem(FriendlyType(m.Type));
                     item.SubItems.Add(m.Indicator ?? string.Empty);
-                    item.SubItems.Add(L10n.Tr(m.Location ?? string.Empty));
+                    item.SubItems.Add(LocalizeLocation(m.Location));
                     item.SubItems.Add(m.Source ?? string.Empty);
                     item.Tag = m;
                     _list.Items.Add(item);
@@ -291,6 +312,7 @@ namespace ClamGuard
                 _list.EndUpdate();
             }
             _hits = _list.Items.Count;
+            _lastCancelled = cancelled;
             if (cancelled)
             {
                 _state = _hits > 0 ? SearchState.Hits : SearchState.Cancelled;
@@ -676,6 +698,7 @@ namespace ClamGuard
             _list.Items.Clear();
             _hits = 0;
             _state = SearchState.None;
+            _lastCancelled = false;
             SetEmpty(L10n.T("Aún no hay resultados.") + "\n" +
                 L10n.T("Pulsa «Buscar en el equipo» para comparar los indicadores con tu equipo."),
                 Theme.GlyphSearch, Theme.Accent, Theme.AccentSoft);
@@ -722,7 +745,9 @@ namespace ClamGuard
             switch (_state)
             {
                 case SearchState.Hits:
-                    second = L10n.T("Última búsqueda: {0} coincidencia(s). Revisa los resultados.", _hits);
+                    second = _lastCancelled
+                        ? L10n.T("Última búsqueda (cancelada): {0} coincidencia(s). Revisa los resultados.", _hits)
+                        : L10n.T("Última búsqueda: {0} coincidencia(s). Revisa los resultados.", _hits);
                     break;
                 case SearchState.Clean:
                     second = L10n.T("Última búsqueda: sin coincidencias.");
@@ -746,7 +771,7 @@ namespace ClamGuard
             IocMatch match = _list.SelectedItems.Count == 0 ? null : _list.SelectedItems[0].Tag as IocMatch;
             if (match != null)
             {
-                _detail.Text = L10n.Tr(match.Location ?? string.Empty);
+                _detail.Text = LocalizeLocation(match.Location);
                 _detail.ForeColor = Theme.TextPrimary;
             }
             else
