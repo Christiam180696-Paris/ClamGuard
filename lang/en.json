@@ -1259,5 +1259,21 @@
   "No se pudo completar la limpieza.": "The cleanup could not be completed.",
   "hoy a las {0}": "today at {0}",
   "ayer a las {0}": "yesterday at {0}",
-  "hace {0} días": "{0} days ago"
+  "hace {0} días": "{0} days ago",
+  "Reparación de Windows": "Windows repair",
+  "Comprueba y repara los archivos de Windows con las herramientas del propio sistema. Puedes seguir usando ClamGuard mientras trabajan.": "Check and repair Windows files with the system's own tools. You can keep using ClamGuard while they work.",
+  "Comprobar archivos del sistema": "Check system files",
+  "Busca archivos de Windows dañados o modificados y los sustituye por la copia correcta (sfc /scannow). Suele tardar entre 10 y 30 minutos.": "Looks for damaged or modified Windows files and replaces them with the correct copy (sfc /scannow). It usually takes 10 to 30 minutes.",
+  "Comprobar": "Check",
+  "Comprobando los archivos del sistema…": "Checking system files…",
+  "Comprobando los archivos del sistema… {0} %": "Checking system files… {0} %",
+  "Reparar la imagen de Windows": "Repair the Windows image",
+  "Repara la copia de Windows de la que SFC toma los archivos buenos; puede descargar lo necesario de Windows Update (DISM /RestoreHealth). Puede tardar bastante.": "Repairs the Windows copy that SFC takes good files from; it may download what it needs from Windows Update (DISM /RestoreHealth). It can take a while.",
+  "Reparar": "Repair",
+  "Reparando la imagen de Windows…": "Repairing the Windows image…",
+  "Reparando la imagen de Windows… {0} %": "Repairing the Windows image… {0} %",
+  "Ver detalles": "View details",
+  "Última vez: {0} · {1}": "Last run: {0} · {1}",
+  "Aún no se ha ejecutado en este equipo.": "Not run on this computer yet.",
+  "Ejecuta «Reparar la imagen de Windows» y vuelve a comprobar.": "Run “Repair the Windows image” and then check again."
 }

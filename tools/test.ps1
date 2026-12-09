@@ -3256,11 +3256,38 @@ using System.Threading;
 public class CgFakeToolRunner : ClamGuard.IToolRunner
 {
     public int Calls;
+    // Lineas antes de la espera, espera (Gate o cancelacion) y lineas despues.
+    public string[] Lines = new string[0];
+    public string[] LinesAfter = new string[0];
+    public string Output = string.Empty;
+    public int ExitCode;
+    public ManualResetEvent Gate;
+    public volatile bool Started;
+    public volatile bool SawCancel;
+    public string LastExe;
+    public string LastArguments;
+    public Encoding LastEncoding;
+    public int LastTimeout;
     public ClamGuard.ProcessResult Run(string exe, string arguments, Encoding outputEncoding, int timeoutMs,
         CancellationToken token, Action<string> onLine)
     {
         Interlocked.Increment(ref Calls);
-        return new ClamGuard.ProcessResult();
+        LastExe = exe; LastArguments = arguments; LastEncoding = outputEncoding; LastTimeout = timeoutMs;
+        SawCancel = false;
+        Started = true;
+        foreach (string line in Lines) { if (onLine != null) onLine(line); }
+        ManualResetEvent gate = Gate;
+        if (gate != null) WaitHandle.WaitAny(new WaitHandle[] { gate, token.WaitHandle }, 30000);
+        if (!token.IsCancellationRequested)
+        {
+            foreach (string line in LinesAfter) { if (onLine != null) onLine(line); }
+        }
+        ClamGuard.ProcessResult r = new ClamGuard.ProcessResult();
+        r.ExitCode = ExitCode;
+        r.Output = Output;
+        r.Canceled = token.IsCancellationRequested;
+        SawCancel = r.Canceled;
+        return r;
     }
 }
 public static class CgFakeCleanup
@@ -3483,6 +3510,200 @@ try {
     Remove-Item ([ClamGuard.AppPaths]::ToolResultsFile) -Force -ErrorAction SilentlyContinue
 }
 
+
+Section 'Interfaz: Herramientas, reparacion de Windows'
+function Wait-TpUntil([scriptblock]$cond) {
+    $w = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (& $cond) -and $w.ElapsedMilliseconds -lt 20000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 10 }
+    return (& $cond)
+}
+$rpForm = $null
+$rpGate = $null
+Remove-Item ([ClamGuard.AppPaths]::ToolResultsFile) -Force -ErrorAction SilentlyContinue
+try {
+    $TPk = [ClamGuard.ToolParsers]
+    # Un resultado de DISM guardado de ayer: la fila lo muestra al abrir la pagina.
+    [ClamGuard.ToolResultStore]::Save('dism', [DateTime]::UtcNow.AddDays(-1), $TPk::DismOk)
+    $rpRunner = New-Object CgFakeToolRunner
+    $rpForm = New-Object System.Windows.Forms.Form
+    $rpForm.ClientSize = New-Object System.Drawing.Size 1000, 760
+    $rp = New-Object ClamGuard.ToolsPage -ArgumentList $rpRunner, ([CgFakeCleanup]::Factory((New-CgRoots)))
+    $rp.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $rpForm.Controls.Add($rp)
+    # La pagina recibe las lineas de progreso con BeginInvoke: necesita su ventana.
+    $null = $rp.Handle
+    foreach ($c in (Get-Descendants $rp)) { $null = $c.Handle }
+    $rp.Ask = $tpAsk
+    $script:rpReports = New-Object System.Collections.ArrayList
+    $rp.ShowReport = [Action[string, string]]{ param($t, $x) [void]$script:rpReports.Add(@($t, $x)) }
+    $rp.OnPageShown()
+    $rpCats = New-Object 'System.Collections.Generic.List[ClamGuard.CleanupCategory]'
+    $rpCat = New-Object ClamGuard.CleanupCategory
+    $rpCat.Kind = [ClamGuard.CleanupKind]::WindowsTemp; $rpCat.Title = 'Temporales de Windows'; $rpCat.Bytes = 1000; $rpCat.Files = 1
+    $rpCats.Add($rpCat)
+    $rp.ShowCategories($rpCats)
+    $sfc = $rp.Sfc; $dism = $rp.Dism
+    $rpCards = @(Get-Descendants $rp | Where-Object { $_ -is [ClamGuard.SectionCard] } | ForEach-Object { $_.Title })
+    Check 'Reparacion: tarjeta con SFC (Comprobar) y DISM (Reparar)' (($rpCards -contains (Es 'Reparaci{o}n de Windows')) -and $sfc.Button.Text -eq 'Comprobar' -and $dism.Button.Text -eq 'Reparar' -and $sfc.Title -eq 'Comprobar archivos del sistema' -and $dism.Title -eq 'Reparar la imagen de Windows' -and $sfc.Button.Enabled -and $dism.Button.Enabled -and -not (Test-OwnVisible $sfc.CancelButton) -and -not (Test-OwnVisible $dism.CancelButton) -and $rp.CleanButton.Enabled) ($rpCards -join ',')
+    Check 'Reparacion: ultimo resultado guardado o sin ejecutar' ($sfc.LastText.Contains((Es 'A{u}n no se ha ejecutado')) -and $dism.LastText.Contains($TPk::DismOk) -and $dism.LastText.Contains('ayer a las') -and $sfc.ResultText -eq '' -and -not (Test-OwnVisible $sfc.DetailsLink)) "sfc=$($sfc.LastText) dism=$($dism.LastText)"
+
+    # SFC con progreso: se detiene a mitad (42 %) hasta abrir la puerta.
+    $rpGate = New-Object System.Threading.ManualResetEvent $false
+    $rpRunner.Gate = $rpGate
+    $rpRunner.Lines = @('Beginning system scan.  This process will take some time.', 'Verification 5% complete.', 'Verification 42% complete.')
+    $rpRunner.LinesAfter = @('Verification 87% complete.', 'Verification 100% complete.')
+    $rpRunner.Output = "Verification 100% complete.`r`nWindows Resource Protection did not find any integrity violations."
+    $rpRunner.ExitCode = 0
+    $rpRunner.Started = $false
+    Set-UiContext
+    $onClick.Invoke($sfc.Button, @([EventArgs]::Empty))
+    $rpMid = Wait-TpUntil { $sfc.Percent -eq 42 }
+    Check 'Reparacion: SFC muestra el porcentaje que lee de su salida' ($rpMid -and $sfc.Running -and $sfc.StatusText.Contains('42 %') -and (Test-OwnVisible $sfc.Bar) -and -not $sfc.Bar.IsIndeterminate) "pct=$($sfc.Percent) estado=$($sfc.StatusText)"
+    Check 'Reparacion: SFC se ejecuta con sfc.exe /scannow en UTF-16' ($rpRunner.LastExe -eq 'sfc.exe' -and $rpRunner.LastArguments -eq '/scannow' -and $rpRunner.LastEncoding -eq [System.Text.Encoding]::Unicode -and $rpRunner.LastTimeout -ge 3600000) "$($rpRunner.LastExe) $($rpRunner.LastArguments) $($rpRunner.LastTimeout)"
+    Check 'Reparacion: con SFC en marcha DISM, Analizar y Limpiar estan desactivados' ($rp.ToolRunning -and -not $dism.Button.Enabled -and -not $sfc.Button.Enabled -and -not $rp.CleanButton.Enabled -and -not $rp.AnalyzeButton.Enabled -and (Test-OwnVisible $sfc.CancelButton) -and $sfc.CancelButton.Enabled -and -not (Test-OwnVisible $dism.CancelButton) -and -not (Test-OwnVisible $rp.CancelButton))
+    Check 'Reparacion: SFC no ocupa la aplicacion y se puede cancelar' ((-not $rp.ActionRunning) -and $rp.CanCancelAction -and -not $rp.BlocksExit -and -not $rp.SafeToRestart -and $rp.Summary.Pill.Text -eq ('Trabajando' + $tpWorking)) "pill=$($rp.Summary.Pill.Text)"
+    [void]$rpGate.Set()
+    Wait-ToolsIdle $rp
+    $rpWhen = [DateTime]::MinValue; $rpSaved = $null
+    $rpOk = [ClamGuard.ToolResultStore]::TryGet('sfc', [ref]$rpWhen, [ref]$rpSaved)
+    Check 'Reparacion: la barra llega a 100 y el resumen es el del interprete' ((-not $sfc.Running) -and $sfc.Percent -eq 100 -and $sfc.ResultText -eq $TPk::SfcOk -and $sfc.HintText -eq '' -and (Test-OwnVisible $sfc.DetailsLink) -and -not (Test-OwnVisible $sfc.Bar)) "pct=$($sfc.Percent) res=$($sfc.ResultText)"
+    Check 'Reparacion: el resultado de SFC se guarda' ($rpOk -and $rpSaved -eq $TPk::SfcOk -and ([DateTime]::UtcNow - $rpWhen).TotalMinutes -lt 5) "$rpOk $rpSaved"
+    Check 'Reparacion: al terminar todo vuelve a estar disponible' ($dism.Button.Enabled -and $sfc.Button.Enabled -and $rp.CleanButton.Enabled -and -not $rp.ToolRunning -and -not $rp.CanCancelAction -and $rp.SafeToRestart -and $rp.Summary.Pill.Text -eq 'Listo' -and -not (Test-OwnVisible $sfc.CancelButton))
+    $onLinkClicked.Invoke($sfc.DetailsLink, [object[]]@([System.Windows.Forms.LinkLabelLinkClickedEventArgs]::new($sfc.DetailsLink.Links[0])))
+    Check 'Reparacion: Ver detalles muestra la salida completa' ($script:rpReports.Count -eq 1 -and $script:rpReports[0][1].Contains('did not find any integrity violations') -and $sfc.DetailsLink.Text -eq 'Ver detalles') "informes=$($script:rpReports.Count)"
+
+    # SFC que no puede reparar: sugiere DISM. Reparacion pendiente: su propio texto, sin sugerencia.
+    $rpRunner.Gate = $null
+    $rpRunner.Lines = @('Verification 100% complete.'); $rpRunner.LinesAfter = @()
+    $rpRunner.Output = 'Windows Resource Protection found corrupt files but was unable to fix some of them.'
+    Set-UiContext
+    $onClick.Invoke($sfc.Button, @([EventArgs]::Empty))
+    Wait-ToolsIdle $rp
+    Check 'Reparacion: SFC sin reparar sugiere Reparar la imagen de Windows' ($sfc.ResultText -eq $TPk::SfcNotFixed -and $sfc.HintText.Contains('Reparar la imagen de Windows') -and (Test-OwnVisible $sfc.HintLabel)) "pista=$($sfc.HintText)"
+    $rpRunner.Output = 'There is a system repair pending which requires reboot to complete.'
+    Set-UiContext
+    $onClick.Invoke($sfc.Button, @([EventArgs]::Empty))
+    Wait-ToolsIdle $rp
+    Check 'Reparacion: reparacion pendiente muestra su propio resumen' ($sfc.ResultText -eq $TPk::SummaryRepairPending -and $sfc.HintText -eq '' -and -not (Test-OwnVisible $sfc.HintLabel)) "res=$($sfc.ResultText)"
+
+    # DISM: argumentos exactos y Cancelar.
+    $rpGate.Reset()
+    $rpRunner.Gate = $rpGate
+    $rpRunner.Lines = @('[==========                 18.0%                          ]')
+    $rpRunner.LinesAfter = @('[==========================100.0%==========================]')
+    $rpRunner.Output = 'The restore operation completed successfully.'
+    $rpRunner.Started = $false
+    Set-UiContext
+    $onClick.Invoke($dism.Button, @([EventArgs]::Empty))
+    $rpMid = Wait-TpUntil { $dism.Percent -eq 18 }
+    Check 'Reparacion: DISM con /Online /Cleanup-Image /RestoreHealth y OEM' ($rpMid -and $rpRunner.LastExe -eq 'DISM.exe' -and $rpRunner.LastArguments -eq '/Online /Cleanup-Image /RestoreHealth' -and $rpRunner.LastEncoding.CodePage -eq [ClamGuard.RealToolRunner]::OemEncoding().CodePage) "$($rpRunner.LastExe) $($rpRunner.LastArguments)"
+    Check 'Reparacion: con DISM en marcha SFC esta desactivado' ($dism.Running -and -not $sfc.Button.Enabled -and -not $rp.CleanButton.Enabled -and (Test-OwnVisible $dism.CancelButton) -and -not (Test-OwnVisible $sfc.CancelButton))
+    $onClick.Invoke($dism.CancelButton, @([EventArgs]::Empty))
+    Wait-ToolsIdle $rp
+    $rpOk = [ClamGuard.ToolResultStore]::TryGet('dism', [ref]$rpWhen, [ref]$rpSaved)
+    Check 'Reparacion: Cancelar llama al token y la fila muestra Cancelado' ($rpRunner.SawCancel -and -not $dism.Running -and $dism.ResultText -eq $TPk::SummaryCanceled -and $dism.Button.Enabled -and $sfc.Button.Enabled) "res=$($dism.ResultText)"
+    Check 'Reparacion: una cancelacion no sustituye el ultimo resultado guardado' ($rpOk -and $rpSaved -eq $TPk::DismOk) "$rpSaved"
+
+    # CancelAction (Escape, Salir) cancela la herramienta en curso.
+    $rpGate.Reset()
+    $rpRunner.Lines = @('Verification 10% complete.'); $rpRunner.LinesAfter = @()
+    Set-UiContext
+    $onClick.Invoke($sfc.Button, @([EventArgs]::Empty))
+    [void](Wait-TpUntil { $sfc.Percent -eq 10 })
+    $rpCancel = $rp.CancelAction()
+    $rpCanceling = $sfc.StatusText
+    Wait-ToolsIdle $rp
+    Check 'Reparacion: CancelAction cancela SFC' ($rpCancel -and $rpRunner.SawCancel -and $sfc.ResultText -eq $TPk::SummaryCanceled -and -not $rp.ToolRunning -and $rpCanceling -eq ('Cancelando' + $tpWorking)) "estado=$rpCanceling res=$($sfc.ResultText)"
+
+    # DISM correcto: la barra llega a 100.
+    $rpRunner.Gate = $null
+    $rpRunner.Lines = @('[==========                 18.0%                          ]', '[==========================100.0%==========================]')
+    Set-UiContext
+    $onClick.Invoke($dism.Button, @([EventArgs]::Empty))
+    Wait-ToolsIdle $rp
+    Check 'Reparacion: DISM correcto llega a 100 con su resumen' ($dism.Percent -eq 100 -and $dism.ResultText -eq $TPk::DismOk) "pct=$($dism.Percent) res=$($dism.ResultText)"
+
+    $rpForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
+    $rpForm.PerformLayout()
+    $rpOverflow = New-Object System.Collections.ArrayList
+    foreach ($card in @(Get-Descendants $rp | Where-Object { $_ -is [ClamGuard.SectionCard] })) { foreach ($o in (Get-CardOverflow $card)) { [void]$rpOverflow.Add($card.Title + ': ' + $o) } }
+    Check 'Reparacion: nada se sale de su tarjeta al 150 %' ($rpOverflow.Count -eq 0) ((($rpOverflow | Select-Object -First 3) -join ' / '))
+} catch {
+    Check 'Reparacion: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($rpGate -ne $null) { [void]$rpGate.Set() }
+    if ($rpForm -ne $null) { $rpForm.Dispose() }
+    Remove-Item ([ClamGuard.AppPaths]::ToolResultsFile) -Force -ErrorAction SilentlyContinue
+}
+
+# Reparacion en ingles: ningun texto visible en espanol.
+$rpEnForm = $null
+$rpEnGate = $null
+try {
+    [ClamGuard.L10n]::Load('en')
+    [ClamGuard.ToolResultStore]::Save('sfc', [DateTime]::UtcNow, [ClamGuard.ToolParsers]::SfcFixed)
+    $rpEnRunner = New-Object CgFakeToolRunner
+    $rpEnForm = New-Object System.Windows.Forms.Form
+    $rpEnForm.ClientSize = New-Object System.Drawing.Size 1000, 760
+    $rpEn = New-Object ClamGuard.ToolsPage -ArgumentList $rpEnRunner, ([CgFakeCleanup]::Factory((New-CgRoots)))
+    $rpEn.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $rpEnForm.Controls.Add($rpEn)
+    $null = $rpEn.Handle
+    foreach ($c in (Get-Descendants $rpEn)) { $null = $c.Handle }
+    [ClamGuard.L10n]::Apply($rpEnForm)
+    $rpEn.ShowReport = [Action[string, string]]{ param($t, $x) }
+    $rpEn.OnPageShown()
+    $rpTexts = New-Object System.Collections.ArrayList
+    function Add-RpTexts($page) {
+        foreach ($c in (Get-Descendants $page)) {
+            if ($c -is [System.Windows.Forms.TextBoxBase] -or $c -is [System.Windows.Forms.ListView]) { continue }
+            [void]$rpTexts.Add([string]$c.Text)
+        }
+        foreach ($t in @($page.Sfc, $page.Dism)) { [void]$rpTexts.Add($t.Title); [void]$rpTexts.Add($t.LastText); [void]$rpTexts.Add($t.StatusText); [void]$rpTexts.Add($t.ResultText); [void]$rpTexts.Add($t.HintText) }
+        [void]$rpTexts.Add($page.Summary.Pill.Text)
+    }
+    Add-RpTexts $rpEn
+    $rpEnGate = New-Object System.Threading.ManualResetEvent $false
+    $rpEnRunner.Gate = $rpEnGate
+    $rpEnRunner.Lines = @('Verification 42% complete.')
+    Set-UiContext
+    $onClick.Invoke($rpEn.Sfc.Button, @([EventArgs]::Empty))
+    [void](Wait-TpUntil { $rpEn.Sfc.Percent -eq 42 })
+    Add-RpTexts $rpEn
+    [void]$rpEnGate.Set()
+    $rpEnRunner.Gate = $null
+    Wait-ToolsIdle $rpEn
+    $rpEnRunner.Output = 'Windows Resource Protection found corrupt files but was unable to fix some of them.'
+    Set-UiContext
+    $onClick.Invoke($rpEn.Sfc.Button, @([EventArgs]::Empty))
+    Wait-ToolsIdle $rpEn
+    Add-RpTexts $rpEn
+    $rpEnGate.Reset()
+    $rpEnRunner.Gate = $rpEnGate
+    $rpEnRunner.Lines = @('[===  18.0%  ]')
+    Set-UiContext
+    $onClick.Invoke($rpEn.Dism.Button, @([EventArgs]::Empty))
+    [void](Wait-TpUntil { $rpEn.Dism.Percent -eq 18 })
+    Add-RpTexts $rpEn
+    [void]$rpEn.CancelAction()
+    Add-RpTexts $rpEn
+    Wait-ToolsIdle $rpEn
+    Add-RpTexts $rpEn
+    $rpSpanish = @('Comprobar', 'Reparar', 'Listo', 'Cancelar')
+    $rpUntranslated = New-Object System.Collections.ArrayList
+    foreach ($t in $rpTexts) {
+        if ([string]::IsNullOrEmpty($t)) { continue }
+        if ($t.IndexOfAny($accents) -ge 0 -or $rpSpanish -contains $t -or $t.Contains('Windows no') -or $t.Contains('imagen') -or $t.Contains('archivos') -or $t.Contains('vez') -or $t.Contains('detalles') -or $t.Contains('Cancelando') -or $t.Contains('cancelada')) { [void]$rpUntranslated.Add($t) }
+    }
+    Check 'Reparacion: todo traducido al ingles' ($rpUntranslated.Count -eq 0 -and $rpTexts.Count -gt 30 -and $rpEn.Dism.ResultText -eq 'Operation canceled.' -and $rpEn.Sfc.HintText.Length -gt 0) ("textos=$($rpTexts.Count) sin traducir: " + (($rpUntranslated | Select-Object -First 4) -join ' / '))
+} catch {
+    Check 'Reparacion: la prueba en ingles se ejecuta sin errores' $false $_.Exception.Message
+} finally {
+    if ($rpEnGate -ne $null) { [void]$rpEnGate.Set() }
+    if ($rpEnForm -ne $null) { $rpEnForm.Dispose() }
+    [ClamGuard.L10n]::Load('es-ES')
+    Remove-Item ([ClamGuard.AppPaths]::ToolResultsFile) -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)

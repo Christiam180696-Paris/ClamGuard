@@ -443,6 +443,12 @@ namespace ClamGuard
             try { File.Delete(AppPaths.ToolResultsFile); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+            // Ejecutor simulado: las capturas nunca lanzan sfc ni DISM de verdad.
+            ShotToolRunner runner = new ShotToolRunner();
+            form.Pages.Register("tools", delegate
+            {
+                return new ToolsPage(runner, delegate { return new CleanupEngine(CleanupRoots.ForThisComputer()); });
+            });
             form.NavigateTo("tools", false);
             ToolsPage page = form.Pages.Current as ToolsPage;
             if (page == null) throw new InvalidOperationException("No se abrio la pagina Herramientas.");
@@ -476,10 +482,68 @@ namespace ClamGuard
             Save(form, outDir, "herramientas-ocupado-" + suffix); saved++;
             page.SetAppBusy(false);
 
+            // Reparacion de Windows: SFC al 42 % (DISM con su ultimo resultado guardado).
+            ToolResultStore.Save(ToolResultStore.Dism, DateTime.UtcNow.AddDays(-12), ToolParsers.DismOk);
+            page.OnPageShown();
+            ScrollableControl scroll = page.RepairCard.Parent as ScrollableControl;
+            runner.Lines = new string[] { "Beginning system scan.", "Verification 42% complete." };
+            runner.Block = true;
+            page.Sfc.Button.PerformClick();
+            WaitFor(delegate { return page.Sfc.Percent == 42; });
+            if (scroll != null) scroll.ScrollControlIntoView(page.RepairCard);
+            Pump(400);
+            Save(form, outDir, "herramientas-reparacion-curso-" + suffix); saved++;
+            page.CancelAction();
+            WaitFor(delegate { return !page.ToolRunning; });
+
+            // Con resultado: SFC no pudo reparar (sugiere DISM) y DISM termino bien.
+            runner.Block = false;
+            runner.Lines = new string[] { "Verification 100% complete." };
+            runner.Output = "Verification 100% complete.\r\nWindows Resource Protection found corrupt files but was unable to fix some of them.";
+            page.Sfc.Button.PerformClick();
+            WaitFor(delegate { return !page.ToolRunning; });
+            runner.Lines = new string[] { "[==========================100.0%==========================]" };
+            runner.Output = "The restore operation completed successfully.";
+            page.Dism.Button.PerformClick();
+            WaitFor(delegate { return !page.ToolRunning; });
+            if (scroll != null) scroll.ScrollControlIntoView(page.RepairCard);
+            Pump(400);
+            Save(form, outDir, "herramientas-reparacion-resultado-" + suffix); saved++;
+
             try { File.Delete(AppPaths.ToolResultsFile); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
             return saved;
+        }
+
+        private static void WaitFor(Func<bool> condition)
+        {
+            Stopwatch watch = Stopwatch.StartNew();
+            while (!condition() && watch.ElapsedMilliseconds < 10000)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(15);
+            }
+            if (!condition()) throw new InvalidOperationException("La herramienta simulada no termino a tiempo.");
+        }
+
+        /// <summary>Ejecutor falso de las capturas: emite lineas y, si Block, espera a que se cancele.</summary>
+        private sealed class ShotToolRunner : IToolRunner
+        {
+            public string[] Lines = new string[0];
+            public string Output = string.Empty;
+            public bool Block;
+
+            public ProcessResult Run(string exe, string arguments, System.Text.Encoding outputEncoding, int timeoutMs,
+                System.Threading.CancellationToken token, Action<string> onLine)
+            {
+                foreach (string line in Lines) { if (onLine != null) onLine(line); }
+                if (Block) token.WaitHandle.WaitOne(60000);
+                ProcessResult result = new ProcessResult();
+                result.Output = Output;
+                result.Canceled = token.IsCancellationRequested;
+                return result;
+            }
         }
 
         private static CleanupCategory SampleCategory(CleanupKind kind, long bytes, int files)

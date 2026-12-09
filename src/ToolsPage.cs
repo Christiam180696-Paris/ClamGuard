@@ -11,8 +11,10 @@ namespace ClamGuard
     /// Pagina Herramientas: utilidades de Windows dentro de ClamGuard. Arriba, un
     /// resumen con la ultima limpieza y el estado; debajo, la tarjeta «Liberar
     /// espacio», que analiza en segundo plano cuanto ocupa cada categoria y borra
-    /// las marcadas (RunAction: la aplicacion queda ocupada mientras borra). Las
-    /// tarjetas de reparacion, disco y red van debajo.
+    /// las marcadas (RunAction: la aplicacion queda ocupada mientras borra).
+    /// Despues, «Reparación de Windows» (SFC y DISM), que trabajan con un estado
+    /// propio de la pagina (no ocupan la aplicacion y se pueden cancelar). Solo
+    /// corre una herramienta a la vez.
     /// </summary>
     public sealed class ToolsPage : PageBase
     {
@@ -20,6 +22,8 @@ namespace ClamGuard
         private const int CardGap = 16;
         private const int ListRows = 6;
         private const string Caption = "Liberar espacio";
+        /// <summary>SFC y DISM pueden tardar mucho en equipos lentos.</summary>
+        public const int RepairTimeoutMs = 2 * 60 * 60 * 1000;
 
         private readonly IToolRunner _runner;
         private readonly Func<CleanupEngine> _cleanupFactory;
@@ -55,11 +59,27 @@ namespace ClamGuard
         private CancellationTokenSource _cts;
         private Task _cleanTask;
 
+        // Reparacion de Windows
+        private readonly SectionCard _repairCard;
+        private readonly LayoutRow _repairRow;
+        private readonly Panel _repairSeparator;
+        private readonly RepairTool _sfc;
+        private readonly RepairTool _dism;
+        private RepairTool _repairing;
+        private CancellationTokenSource _repairCts;
+        private int _repairRun;
+
         /// <summary>
         /// Preguntas y avisos de la pagina (por defecto, Msg.Show; las preguntas
         /// Si/No proponen «No»). Para pruebas: se sustituye para no abrir ventanas.
         /// </summary>
         public Func<string, string, MessageBoxButtons, MessageBoxIcon, DialogResult> Ask;
+
+        /// <summary>
+        /// Muestra la salida completa de una herramienta (titulo, texto); por
+        /// defecto en TextReportDialog. Las pruebas lo sustituyen.
+        /// </summary>
+        public Action<string, string> ShowReport;
 
         public ToolsPage(IToolRunner runner, Func<CleanupEngine> cleanupFactory)
         {
@@ -68,6 +88,7 @@ namespace ClamGuard
             _runner = runner;
             _cleanupFactory = cleanupFactory;
             Ask = DefaultAsk;
+            ShowReport = DefaultShowReport;
             Title = "Herramientas";
             Subtitle = L10n.T("Utilidades de Windows para liberar espacio y comprobar el sistema.");
             Font = Theme.Ui(9f, FontStyle.Regular);
@@ -168,8 +189,33 @@ namespace ClamGuard
             _cleanupCard.AddRow(_cleanupRow);
             _scroll.Controls.Add(_cleanupCard);
 
+            // --- Reparacion de Windows -----------------------------------------
+            _repairCard = NewCard("Reparación de Windows",
+                "Comprueba y repara los archivos de Windows con las herramientas del propio sistema. Puedes seguir usando ClamGuard mientras trabajan.");
+            _repairRow = new LayoutRow(ArrangeRepair);
+            _sfc = new RepairTool(this, ToolResultStore.Sfc, "sfc.exe", "/scannow",
+                "Comprobar archivos del sistema",
+                "Busca archivos de Windows dañados o modificados y los sustituye por la copia correcta (sfc /scannow). Suele tardar entre 10 y 30 minutos.",
+                "Comprobar", "Comprobando los archivos del sistema…", "Comprobando los archivos del sistema… {0} %",
+                ToolParsers.Sfc);
+            _dism = new RepairTool(this, ToolResultStore.Dism, "DISM.exe", "/Online /Cleanup-Image /RestoreHealth",
+                "Reparar la imagen de Windows",
+                "Repara la copia de Windows de la que SFC toma los archivos buenos; puede descargar lo necesario de Windows Update (DISM /RestoreHealth). Puede tardar bastante.",
+                "Reparar", "Reparando la imagen de Windows…", "Reparando la imagen de Windows… {0} %",
+                ToolParsers.Dism);
+            _repairSeparator = new Panel();
+            _repairSeparator.BackColor = Theme.Border;
+            _repairSeparator.Height = 1;
+            _sfc.AddTo(_repairRow);
+            _repairRow.Controls.Add(_repairSeparator);
+            _dism.AddTo(_repairRow);
+            _repairRow.Ready = true;
+            _repairCard.AddRow(_repairRow);
+            _scroll.Controls.Add(_repairCard);
+
             ShowNotAnalyzed();
             UpdateSummary();
+            UpdateRepairLast();
             ResumeLayout(true);
             UpdateState();
         }
@@ -196,8 +242,20 @@ namespace ClamGuard
         public bool IsAnalyzing { get { return _analyzing; } }
         public bool IsCleaning { get { return _cleaning; } }
 
+        /// <summary>Tarjeta «Reparación de Windows».</summary>
+        public SectionCard RepairCard { get { return _repairCard; } }
+
+        /// <summary>Fila «Comprobar archivos del sistema» (sfc /scannow).</summary>
+        public RepairTool Sfc { get { return _sfc; } }
+
+        /// <summary>Fila «Reparar la imagen de Windows» (DISM /RestoreHealth).</summary>
+        public RepairTool Dism { get { return _dism; } }
+
         /// <summary>Hay una herramienta de la pagina en marcha (solo una a la vez).</summary>
-        public bool ToolRunning { get { return _analyzing || _cleaning; } }
+        public bool ToolRunning { get { return CleanupRunning || _repairing != null; } }
+
+        /// <summary>El analisis o la limpieza estan en marcha.</summary>
+        private bool CleanupRunning { get { return _analyzing || _cleaning; } }
 
         /// <summary>El aviso «Hay una operación en curso» esta a la vista.</summary>
         public bool BusyNoticeShown { get { return AppBusy && _noticeShown; } }
@@ -207,12 +265,26 @@ namespace ClamGuard
         /// <summary>No se reinicia para actualizar con una herramienta en marcha.</summary>
         public override bool SafeToRestart { get { return base.SafeToRestart && !ToolRunning; } }
 
-        /// <summary>El analisis y la limpieza se detienen entre un archivo y el siguiente.</summary>
-        public override bool CanCancelAction { get { return ToolRunning && _cts != null; } }
+        /// <summary>
+        /// El analisis y la limpieza se detienen entre un archivo y el siguiente;
+        /// SFC y DISM terminan su proceso.
+        /// </summary>
+        public override bool CanCancelAction
+        {
+            get { return (_repairing != null && _repairCts != null) || (CleanupRunning && _cts != null); }
+        }
 
         public override bool CancelAction()
         {
             if (!CanCancelAction) return false;
+            if (_repairing != null)
+            {
+                try { _repairCts.Cancel(); }
+                catch (ObjectDisposedException) { }
+                _repairing.ShowCanceling();
+                UpdateState();
+                return true;
+            }
             try { _cts.Cancel(); }
             catch (ObjectDisposedException) { }
             _cancelRequested = true;
@@ -225,6 +297,7 @@ namespace ClamGuard
         {
             base.OnPageShown();
             UpdateSummary();
+            UpdateRepairLast();
         }
 
         public override void SetAppBusy(bool busy)
@@ -340,6 +413,13 @@ namespace ClamGuard
                     try { cts.Cancel(); }
                     catch (ObjectDisposedException) { }
                 }
+                // SFC o DISM: el ejecutor termina su proceso al cancelar.
+                CancellationTokenSource repair = _repairCts;
+                if (repair != null)
+                {
+                    try { repair.Cancel(); }
+                    catch (ObjectDisposedException) { }
+                }
                 // Una limpieza se detiene en el siguiente archivo y vuelve a arrancar
                 // Windows Update si lo paro: se espera un poco para no dejarlo a medias
                 // al salir de ClamGuard.
@@ -446,7 +526,7 @@ namespace ClamGuard
         private void LayoutColumn()
         {
             // Durante la construccion las tarjetas aun no existen.
-            if (_layingOut || _cleanupCard == null || _cleanupRow == null) return;
+            if (_layingOut || _cleanupCard == null || _cleanupRow == null || _repairCard == null || _repairRow == null) return;
             _layingOut = true;
             try
             {
@@ -469,6 +549,9 @@ namespace ClamGuard
 
                 PlaceCard(_cleanupCard, _cleanupRow, x, y, width);
                 y += _cleanupCard.Height + Px(CardGap);
+
+                PlaceCard(_repairCard, _repairRow, x, y, width);
+                y += _repairCard.Height + Px(CardGap);
             }
             finally
             {
@@ -624,9 +707,10 @@ namespace ClamGuard
 
         private void UpdateState()
         {
-            if (_cancel == null) return;
-            bool running = ToolRunning;
-            _analyze.Enabled = !running && !ActionRunning;
+            if (_cancel == null || _sfc == null || _dism == null) return;
+            bool running = CleanupRunning;
+            bool any = ToolRunning;
+            _analyze.Enabled = !any && !ActionRunning;
             _clean.Enabled = CanClean;
             bool layout = _cancelShown != running;
             _cancelShown = running;
@@ -637,8 +721,11 @@ namespace ClamGuard
                 _bar.IsIndeterminate = false;
                 _bar.Visible = false;
             }
+            // SFC y DISM no dependen de AppBusy: solo de que no corra otra herramienta.
+            _sfc.UpdateButtons(!any && !ActionRunning);
+            _dism.UpdateButtons(!any && !ActionRunning);
 
-            if (running)
+            if (any)
             {
                 _summary.Pill.SetState(L10n.T("Trabajando…"), Theme.AccentSoft, Theme.Accent, Theme.AccentBorder);
             }
@@ -896,6 +983,499 @@ namespace ClamGuard
             UpdateSummary();
             // Se vuelve a analizar para que la lista muestre lo que queda.
             StartAnalysis();
+        }
+
+        // ------------------------------------------------------------------
+        // Reparacion de Windows (SFC y DISM)
+        // ------------------------------------------------------------------
+
+        private int ArrangeRepair(int width, bool apply)
+        {
+            int pad = Px(20);
+            int inner = Math.Max(Px(120), width - pad * 2);
+            // Algo de aire entre la descripcion de la tarjeta y la primera herramienta.
+            int y = Px(10);
+            y = _sfc.Arrange(pad, y, inner, apply);
+            y += Px(16);
+            if (apply) _repairSeparator.SetBounds(pad, y, inner, 1);
+            y += 1 + Px(16);
+            y = _dism.Arrange(pad, y, inner, apply);
+            return y + Px(18);
+        }
+
+        private void RelayoutRepair()
+        {
+            if (_repairRow == null || _layingOut) return;
+            _repairRow.PerformLayout();
+            _scroll.PerformLayout();
+        }
+
+        private void UpdateRepairLast()
+        {
+            if (_sfc == null || _dism == null) return;
+            _sfc.UpdateLast();
+            _dism.UpdateLast();
+            RelayoutRepair();
+        }
+
+        /// <summary>
+        /// SFC o DISM en segundo plano sin ocupar la aplicacion (como la busqueda
+        /// de IOC): se pueden cancelar y el antivirus sigue disponible. Las lineas
+        /// y el final vuelven a la interfaz con BeginInvoke, sin depender del
+        /// contexto de sincronizacion del hilo.
+        /// </summary>
+        private void StartRepair(RepairTool tool)
+        {
+            if (tool == null || ToolRunning || ActionRunning || IsDisposed || !IsHandleCreated) return;
+            CancellationTokenSource cts = new CancellationTokenSource();
+            CancellationToken token = cts.Token;
+            int run = ++_repairRun;
+            _repairing = tool;
+            _repairCts = cts;
+            tool.Begin();
+            UpdateState();
+            RelayoutRepair();
+            AppLog.Info("Herramientas: " + tool.Exe + " " + tool.Arguments + " iniciado.");
+
+            IToolRunner runner = _runner;
+            string exe = tool.Exe;
+            string arguments = tool.Arguments;
+            Action<string> onLine = delegate(string line) { PostRepairLine(run, line); };
+            Task.Run(delegate
+            {
+                ProcessResult result = null;
+                Exception error = null;
+                try
+                {
+                    result = runner.Run(exe, arguments, RealToolRunner.EncodingFor(exe), RepairTimeoutMs, token, onLine);
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+                PostRepairDone(tool, cts, result, error);
+            });
+        }
+
+        private void PostRepairDone(RepairTool tool, CancellationTokenSource cts, ProcessResult result, Exception error)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate { FinishRepair(tool, cts, result, error); });
+            }
+            // Tambien ObjectDisposedException: la pagina se cerro mientras tanto.
+            catch (InvalidOperationException) { }
+        }
+
+        private void FinishRepair(RepairTool tool, CancellationTokenSource cts, ProcessResult result, Exception error)
+        {
+            string exe = tool.Exe;
+            bool canceled = cts.IsCancellationRequested || (result != null && result.Canceled);
+            if (_repairing == tool) _repairing = null;
+            if (_repairCts == cts) _repairCts = null;
+            cts.Dispose();
+            if (IsDisposed) return;
+
+            ToolReport report;
+            if (error != null || result == null)
+            {
+                string message = error != null ? error.Message : ToolParsers.GenericFailed;
+                AppLog.Error("Herramientas: " + exe + ": " + message);
+                report = tool.Parse(-1, message, canceled);
+            }
+            else
+            {
+                string output = result.Output ?? string.Empty;
+                if (!string.IsNullOrEmpty(result.Error)) output += Environment.NewLine + result.Error;
+                if (result.TimedOut) AppLog.Warn("Herramientas: " + exe + " superó el tiempo máximo y se detuvo.");
+                report = tool.Parse(result.ExitCode, output, canceled);
+            }
+            // Una cancelacion no dice nada del sistema: se conserva el ultimo resultado.
+            if (report.Outcome != ToolOutcome.Canceled) ToolResultStore.Save(tool.Key, DateTime.UtcNow, report.Summary);
+            AppLog.Info("Herramientas: " + exe + " terminó (" + report.Outcome + ", código " + report.ExitCode + "): " + report.Summary);
+            tool.Finish(report);
+            tool.UpdateLast();
+            UpdateState();
+            RelayoutRepair();
+        }
+
+        /// <summary>
+        /// Llega desde el hilo del ejecutor: se pasa a la interfaz sin esperar
+        /// (BeginInvoke) para no frenar la lectura de la salida.
+        /// </summary>
+        private void PostRepairLine(int run, string line)
+        {
+            if (string.IsNullOrEmpty(line) || IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate { OnRepairLine(run, line); });
+            }
+            // Tambien ObjectDisposedException: la pagina se cerro mientras tanto.
+            catch (InvalidOperationException) { }
+        }
+
+        private void OnRepairLine(int run, string line)
+        {
+            RepairTool tool = _repairing;
+            if (IsDisposed || tool == null || run != _repairRun) return;
+            int percent = ToolParsers.ParsePercent(line);
+            if (percent >= 0) tool.ShowPercent(percent);
+        }
+
+        private void DefaultShowReport(string title, string text)
+        {
+            using (TextReportDialog dialog = new TextReportDialog(title, text))
+            {
+                IWin32Window owner = FindForm();
+                if (owner != null) dialog.ShowDialog(owner);
+                else dialog.ShowDialog();
+            }
+        }
+
+        private void ShowToolReport(string title, string text)
+        {
+            Action<string, string> show = ShowReport;
+            if (show == null) show = DefaultShowReport;
+            show(title, text);
+        }
+
+        /// <summary>
+        /// Una herramienta de reparacion (SFC o DISM) dentro de la tarjeta: titulo,
+        /// descripcion, ultimo resultado guardado, boton, «Cancelar», progreso y
+        /// resultado con «Ver detalles».
+        /// </summary>
+        public sealed class RepairTool
+        {
+            private readonly ToolsPage _page;
+            private readonly Func<int, string, bool, ToolReport> _parser;
+            private readonly string _runningText;
+            private readonly string _percentText;
+
+            private readonly Label _title;
+            private readonly Label _description;
+            private readonly Label _last;
+            private readonly Label _status;
+            private readonly ProgressBarEx _bar;
+            private readonly RoundedButton _button;
+            private readonly RoundedButton _cancel;
+            private readonly CardPanel _result;
+            private readonly Label _resultIcon;
+            private readonly Label _resultText;
+            private readonly LinkLabel _details;
+            private readonly Label _hint;
+
+            private bool _running;
+            private bool _cancelRequested;
+            private bool _resultShown;
+            private bool _hintShown;
+            private ToolReport _report;
+
+            internal RepairTool(ToolsPage page, string key, string exe, string arguments, string title,
+                string description, string buttonText, string runningText, string percentText,
+                Func<int, string, bool, ToolReport> parser)
+            {
+                _page = page;
+                Key = key;
+                Exe = exe;
+                Arguments = arguments;
+                _parser = parser;
+                _runningText = runningText;
+                _percentText = percentText;
+
+                _title = NewLabel(title, 10f, FontStyle.Bold, Theme.TextPrimary);
+                _title.AutoEllipsis = true;
+                _description = NewLabel(description, 9f, FontStyle.Regular, Theme.TextSecondary);
+                _description.AutoEllipsis = false;
+                _description.TextAlign = ContentAlignment.TopLeft;
+                _last = NewLabel(string.Empty, 9f, FontStyle.Regular, Theme.TextSecondary);
+                _last.AutoEllipsis = false;
+                _last.TextAlign = ContentAlignment.TopLeft;
+                _status = NewLabel(string.Empty, 9f, FontStyle.Regular, Theme.TextSecondary);
+                _status.Visible = false;
+                _bar = new ProgressBarEx();
+                _bar.BackColor = Theme.Surface;
+                _bar.Visible = false;
+                _button = NewButton(buttonText, ButtonStyle.Secondary, 110);
+                _button.Click += delegate { _page.StartRepair(this); };
+                _cancel = NewButton("Cancelar", ButtonStyle.Secondary, 100);
+                _cancel.Visible = false;
+                _cancel.Click += delegate { _page.CancelAction(); };
+
+                _result = new CardPanel();
+                _result.CornerRadius = 10;
+                _result.BackColor = Theme.Surface;
+                _result.Visible = false;
+                _resultIcon = new Label();
+                _resultIcon.Font = Theme.Icon(12f);
+                _resultIcon.AutoSize = false;
+                _resultIcon.TextAlign = ContentAlignment.MiddleCenter;
+                _resultText = new Label();
+                _resultText.Font = Theme.Ui(9.5f, FontStyle.Regular);
+                _resultText.ForeColor = Theme.TextPrimary;
+                _resultText.AutoSize = false;
+                _resultText.TextAlign = ContentAlignment.MiddleLeft;
+                _details = Links.Create("Ver detalles", delegate { ShowDetails(); });
+                _details.AutoSize = false;
+                _details.TextAlign = ContentAlignment.MiddleRight;
+                _details.Visible = false;
+                _result.Controls.Add(_resultIcon);
+                _result.Controls.Add(_resultText);
+                _result.Controls.Add(_details);
+                _result.Layout += delegate { ArrangeResult(); };
+
+                _hint = NewLabel(string.Empty, 9f, FontStyle.Regular, Theme.Warning);
+                _hint.AutoEllipsis = false;
+                _hint.TextAlign = ContentAlignment.TopLeft;
+                _hint.Visible = false;
+            }
+
+            /// <summary>Clave en ToolResultStore («sfc» o «dism»).</summary>
+            public string Key { get; private set; }
+            public string Exe { get; private set; }
+            public string Arguments { get; private set; }
+
+            public string Title { get { return _title.Text; } }
+            public RoundedButton Button { get { return _button; } }
+            public RoundedButton CancelButton { get { return _cancel; } }
+            public ProgressBarEx Bar { get { return _bar; } }
+            public LinkLabel DetailsLink { get { return _details; } }
+            public Label HintLabel { get { return _hint; } }
+            public bool Running { get { return _running; } }
+
+            /// <summary>Ultimo porcentaje leido de la salida (se conserva al terminar).</summary>
+            public int Percent { get { return _bar.Value; } }
+
+            /// <summary>Linea de estado mientras corre.</summary>
+            public string StatusText { get { return _running ? _status.Text : string.Empty; } }
+
+            /// <summary>Resumen del resultado de esta sesion (vacio si no hay).</summary>
+            public string ResultText { get { return _resultShown ? _resultText.Text : string.Empty; } }
+
+            /// <summary>Sugerencia bajo el resultado (vacia si no hay).</summary>
+            public string HintText { get { return _hintShown ? _hint.Text : string.Empty; } }
+
+            /// <summary>Ultimo resultado guardado («Última vez: …»).</summary>
+            public string LastText { get { return _last.Text; } }
+
+            /// <summary>Salida completa de la ultima ejecucion (vacia si no hay).</summary>
+            public string Detail { get { return _report != null ? (_report.Detail ?? string.Empty) : string.Empty; } }
+
+            internal void AddTo(Control parent)
+            {
+                parent.Controls.Add(_title);
+                parent.Controls.Add(_description);
+                parent.Controls.Add(_cancel);
+                parent.Controls.Add(_button);
+                parent.Controls.Add(_last);
+                parent.Controls.Add(_status);
+                parent.Controls.Add(_bar);
+                parent.Controls.Add(_result);
+                parent.Controls.Add(_hint);
+            }
+
+            internal ToolReport Parse(int exitCode, string output, bool canceled)
+            {
+                return _parser(exitCode, output, canceled);
+            }
+
+            internal void UpdateButtons(bool canStart)
+            {
+                _button.Enabled = canStart;
+                _cancel.Visible = _running;
+                _cancel.Enabled = _running && !_cancelRequested;
+            }
+
+            internal void UpdateLast()
+            {
+                DateTime when;
+                string summary;
+                _last.Text = ToolResultStore.TryGet(Key, out when, out summary)
+                    ? L10n.T("Última vez: {0} · {1}", FriendlyDate(when, DateTime.Now), L10n.Tr(summary))
+                    : L10n.T("Aún no se ha ejecutado en este equipo.");
+            }
+
+            internal void Begin()
+            {
+                _running = true;
+                _cancelRequested = false;
+                _report = null;
+                _bar.Value = 0;
+                _bar.IsIndeterminate = true;
+                _bar.Visible = true;
+                _status.Text = L10n.T(_runningText);
+                _status.Visible = true;
+                _last.Visible = false;
+                _resultShown = false;
+                _result.Visible = false;
+                _hintShown = false;
+                _hint.Visible = false;
+            }
+
+            internal void ShowPercent(int percent)
+            {
+                if (!_running) return;
+                _bar.IsIndeterminate = false;
+                _bar.Value = percent;
+                if (!_cancelRequested) _status.Text = L10n.T(_percentText, percent);
+            }
+
+            internal void ShowCanceling()
+            {
+                _cancelRequested = true;
+                _status.Text = L10n.T("Cancelando…");
+            }
+
+            internal void Finish(ToolReport report)
+            {
+                _running = false;
+                _cancelRequested = false;
+                _report = report;
+                _bar.IsIndeterminate = false;
+                _bar.Visible = false;
+                _status.Visible = false;
+
+                // Siempre el resumen del interprete: «reparacion pendiente» comparte
+                // resultado con «ya hay otra en marcha» pero no el texto.
+                _resultText.Text = L10n.Tr(report.Summary ?? string.Empty);
+                Color fill, border, glyphColor;
+                string glyph;
+                if (report.Outcome == ToolOutcome.Ok || report.Outcome == ToolOutcome.FixedProblems)
+                {
+                    fill = Theme.SuccessSoft; border = Theme.SuccessBorder; glyph = Theme.GlyphCheck; glyphColor = Theme.Success;
+                }
+                else if (report.Outcome == ToolOutcome.Canceled)
+                {
+                    fill = Theme.Background; border = Theme.Border; glyph = Theme.GlyphInfo; glyphColor = Theme.TextSecondary;
+                }
+                else
+                {
+                    fill = Theme.WarningSoft; border = Theme.WarningBorder; glyph = Theme.GlyphWarning; glyphColor = Theme.Warning;
+                }
+                _result.FillColor = fill;
+                _result.BorderColor = border;
+                _resultIcon.Text = glyph;
+                _resultIcon.ForeColor = glyphColor;
+                _resultIcon.BackColor = fill;
+                _resultText.BackColor = fill;
+                _details.BackColor = fill;
+                _details.Visible = !string.IsNullOrEmpty(report.Detail);
+                _resultShown = true;
+                _result.Visible = true;
+                _result.Invalidate();
+
+                // SFC que no pudo reparar: primero DISM y luego otra vez SFC.
+                _hintShown = Key == ToolResultStore.Sfc && report.Outcome == ToolOutcome.ProblemsNotFixed;
+                _hint.Text = _hintShown ? L10n.T("Ejecuta «Reparar la imagen de Windows» y vuelve a comprobar.") : string.Empty;
+                _hint.Visible = _hintShown;
+                _last.Visible = !_resultShown;
+            }
+
+            private void ShowDetails()
+            {
+                if (_report == null) return;
+                _page.ShowToolReport(Title, _report.Detail ?? string.Empty);
+            }
+
+            private static int TextHeight(Label label, int width)
+            {
+                if (string.IsNullOrEmpty(label.Text)) return 0;
+                return TextRenderer.MeasureText(label.Text, label.Font, new Size(Math.Max(40, width), int.MaxValue),
+                    TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
+            }
+
+            private int DetailsWidth()
+            {
+                if (_report == null || string.IsNullOrEmpty(_report.Detail)) return 0;
+                return TextRenderer.MeasureText(_details.Text, _details.Font).Width + Px(8);
+            }
+
+            private int ResultTextWidth(int width)
+            {
+                int link = DetailsWidth();
+                return Math.Max(Px(60), width - Px(44) - Px(14) - (link > 0 ? link + Px(12) : 0));
+            }
+
+            private int ResultHeight(int width)
+            {
+                return Math.Max(Px(44), TextHeight(_resultText, ResultTextWidth(width)) + Px(22));
+            }
+
+            private void ArrangeResult()
+            {
+                int w = _result.ClientSize.Width;
+                int h = _result.ClientSize.Height;
+                int link = DetailsWidth();
+                // Por dentro del borde: las etiquetas no tapan la linea de la tarjeta.
+                _resultIcon.SetBounds(Px(12), Px(2), Px(24), Math.Max(1, h - Px(4)));
+                _resultText.SetBounds(Px(44), Px(2), ResultTextWidth(w), Math.Max(1, h - Px(4)));
+                if (link > 0) _details.SetBounds(w - Px(14) - link, Px(2), link, Math.Max(1, h - Px(4)));
+            }
+
+            /// <summary>Coloca la herramienta desde y; devuelve donde termina.</summary>
+            internal int Arrange(int left, int y, int width, bool apply)
+            {
+                int gap = Px(8);
+                FitButton(_button);
+                FitButton(_cancel);
+                int buttonsWidth = _button.Width + (_running ? _cancel.Width + gap : 0);
+                // Si el titulo no cabe junto a los botones (ventana estrecha), los botones bajan.
+                int titleNeed = TextRenderer.MeasureText(_title.Text, _title.Font).Width + Px(8);
+                bool buttonsBelow = titleNeed + Px(16) + buttonsWidth > width;
+                int textWidth = buttonsBelow ? width : width - buttonsWidth - Px(16);
+                int titleHeight = Px(24);
+                int descHeight = TextHeight(_description, textWidth);
+                int textBottom = y + titleHeight + Px(2) + descHeight;
+                int buttonsTop = buttonsBelow ? textBottom + Px(10) : y + Px(2);
+                int bottom = buttonsBelow ? buttonsTop + _button.Height : Math.Max(textBottom, buttonsTop + _button.Height);
+                bottom += Px(12);
+
+                if (apply)
+                {
+                    _title.SetBounds(left, y, textWidth, titleHeight);
+                    _description.SetBounds(left, y + titleHeight + Px(2), textWidth, descHeight);
+                    int x = buttonsBelow ? left : left + width - buttonsWidth;
+                    if (_running)
+                    {
+                        _cancel.Location = new Point(x, buttonsTop);
+                        x += _cancel.Width + gap;
+                    }
+                    _button.Location = new Point(x, buttonsTop);
+                }
+
+                if (_running)
+                {
+                    if (apply)
+                    {
+                        _status.SetBounds(left, bottom, width, Px(20));
+                        _bar.SetBounds(left, bottom + Px(24), width, Px(6));
+                    }
+                    bottom += Px(24) + Px(6);
+                }
+                else if (_resultShown)
+                {
+                    int resultHeight = ResultHeight(width);
+                    if (apply)
+                    {
+                        _result.SetBounds(left, bottom, width, resultHeight);
+                        ArrangeResult();
+                    }
+                    bottom += resultHeight;
+                    if (_hintShown)
+                    {
+                        int hintHeight = TextHeight(_hint, width);
+                        if (apply) _hint.SetBounds(left, bottom + Px(8), width, hintHeight);
+                        bottom += Px(8) + hintHeight;
+                    }
+                }
+                else
+                {
+                    int lastHeight = TextHeight(_last, width);
+                    if (apply) _last.SetBounds(left, bottom, width, lastHeight);
+                    bottom += lastHeight;
+                }
+                return bottom;
+            }
         }
 
         /// <summary>
