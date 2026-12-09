@@ -3001,6 +3001,7 @@ $noProgress = [Action[string]]{ param($s) }
 
 $cgBase = Join-Path $env:TEMP ('ClamGuardTest-cleanup-' + [Guid]::NewGuid().ToString('N'))
 $cgLink = $null
+$cgLink2 = $null
 $cgLocked = $null
 try {
     New-Item -ItemType Directory -Path $cgBase | Out-Null
@@ -3143,6 +3144,88 @@ try {
     Check 'Limpieza: Analyze con token cancelado lanza' $threw
     $pre.Dispose()
 
+    # Raiz cuya carpeta superior es una union que apunta a una victima
+    $victim2 = Join-Path $cgBase 'victim2'
+    New-CgFile (Join-Path $victim2 'temp\v.txt') 10
+    New-CgFile (Join-Path $victim2 'temp\sub\w.txt') 10
+    $cgLink2 = Join-Path $cgBase 'jparent'
+    New-Junction $cgLink2 $victim2
+    $roots = New-CgRoots; $roots.WindowsTemp.Add((Join-Path $cgLink2 'temp'))
+    $eng = New-CgEngine $roots
+    $c = Get-CgCat ($eng.Analyze($noToken)) $CK::WindowsTemp
+    Check 'Limpieza: raiz bajo una union superior, Analyze = 0' ($c.Files -eq 0 -and $c.Bytes -eq 0) ("$($c.Files) $($c.Bytes)")
+    $sum = $eng.Clean([ClamGuard.CleanupKind[]]@($CK::WindowsTemp), $noToken, $noProgress)
+    Check 'Limpieza: raiz bajo una union superior no se limpia' ((Test-Path (Join-Path $victim2 'temp\v.txt')) -and (Test-Path (Join-Path $victim2 'temp\sub\w.txt')) -and $sum.FilesDeleted -eq 0 -and $sum.RootsSkipped -ge 1) ("$($sum.FilesDeleted) $($sum.RootsSkipped)")
+
+    # Enlaces fisicos: el de solo lectura no se modifica; el normal solo pierde el nombre
+    $victim3 = Join-Path $cgBase 'victim3'; $hl = Join-Path $cgBase 'hlroot'
+    New-CgFile (Join-Path $victim3 'orig-ro.tmp') 33
+    New-CgFile (Join-Path $victim3 'orig-rw.tmp') 44
+    New-Item -ItemType Directory -Path $hl | Out-Null
+    cmd /c mklink /H "$(Join-Path $hl 'link-ro.tmp')" "$(Join-Path $victim3 'orig-ro.tmp')" | Out-Null
+    cmd /c mklink /H "$(Join-Path $hl 'link-rw.tmp')" "$(Join-Path $victim3 'orig-rw.tmp')" | Out-Null
+    if ((Test-Path (Join-Path $hl 'link-ro.tmp')) -and (Test-Path (Join-Path $hl 'link-rw.tmp'))) {
+        [IO.File]::SetAttributes((Join-Path $victim3 'orig-ro.tmp'), [IO.FileAttributes]::ReadOnly)
+        $roots = New-CgRoots; $roots.UserTemp.Add($hl)
+        $sum = (New-CgEngine $roots).Clean([ClamGuard.CleanupKind[]]@($CK::UserTemp), $noToken, $noProgress)
+        $roAttr = [IO.File]::GetAttributes((Join-Path $victim3 'orig-ro.tmp'))
+        Check 'Limpieza: enlace fisico de solo lectura se salta sin cambiar atributos' ((Test-Path (Join-Path $hl 'link-ro.tmp')) -and ($roAttr -band [IO.FileAttributes]::ReadOnly) -and $sum.FilesSkipped -ge 1) ("$roAttr $($sum.FilesSkipped)")
+        Check 'Limpieza: enlace fisico normal: se quita el nombre, el original sigue' (-not (Test-Path (Join-Path $hl 'link-rw.tmp')) -and (Get-Item (Join-Path $victim3 'orig-rw.tmp')).Length -eq 44)
+        [IO.File]::SetAttributes((Join-Path $victim3 'orig-ro.tmp'), [IO.FileAttributes]::Normal)
+    } else {
+        Check 'Limpieza: mklink /H disponible' $false
+    }
+
+    # Servicio que no se detiene y raices de Update inexistentes
+    $ur2 = Join-Path $cgBase 'upd2'
+    New-CgFile (Join-Path $ur2 'pkg.cab') 70
+    $roots = New-CgRoots; $roots.UpdateCache.Add($ur2)
+    $eng = New-CgEngine $roots
+    $script:cgCalls.Clear()
+    $eng.StopUpdateService = [Func[bool]]{ [void]$script:cgCalls.Add('stop'); throw 'no se detuvo' }
+    $eng.StartUpdateService = [Action]{ [void]$script:cgCalls.Add('start') }
+    $sum = $eng.Clean([ClamGuard.CleanupKind[]]@($CK::UpdateCache), $noToken, $noProgress)
+    Check 'Limpieza: si Update no se detiene, su cache no se toca ni se arranca' ((Test-Path (Join-Path $ur2 'pkg.cab')) -and (($script:cgCalls -join ',') -eq 'stop')) ($script:cgCalls -join ',')
+    $roots = New-CgRoots; $roots.UpdateCache.Add((Join-Path $cgBase 'no-existe\Download'))
+    $eng = New-CgEngine $roots
+    $script:cgCalls.Clear()
+    $eng.StopUpdateService = [Func[bool]]{ [void]$script:cgCalls.Add('stop'); $true }
+    $eng.StartUpdateService = [Action]{ [void]$script:cgCalls.Add('start') }
+    $null = $eng.Clean([ClamGuard.CleanupKind[]]@($CK::UpdateCache), $noToken, $noProgress)
+    Check 'Limpieza: sin raices utiles de Update no se toca el servicio' ($script:cgCalls.Count -eq 0) ($script:cgCalls -join ',')
+
+    # Comprobaciones puras: ruta real dentro de la raiz y raices aceptables
+    $CE = [ClamGuard.CleanupEngine]
+    Check 'IsPathUnder: \\?\C:\a\b\c dentro de C:\a\b' ($CE::IsPathUnder('\\?\C:\a\b\c', 'C:\a\b'))
+    Check 'IsPathUnder: mayusculas indiferentes' ($CE::IsPathUnder('C:\A\B\x', '\\?\c:\a\b'))
+    Check 'IsPathUnder: C:\a\bc no esta dentro de C:\a\b' (-not $CE::IsPathUnder('C:\a\bc', 'C:\a\b'))
+    Check 'IsPathUnder: la propia raiz no cuenta' (-not $CE::IsPathUnder('C:\a\b\', 'C:\a\b'))
+    Check 'IsPathUnder: UNC nunca' (-not $CE::IsPathUnder('\\?\UNC\srv\s\a\b\x', 'C:\a\b'))
+    Check 'IsPathUnder: otra unidad no' (-not $CE::IsPathUnder('D:\a\b\x', 'C:\a\b'))
+    Check 'IsPathUnder: System32 no esta dentro de un temporal' (-not $CE::IsPathUnder('\\?\C:\Windows\System32\x.dll', 'C:\Users\u\AppData\Local\Temp'))
+    Check 'AcceptableRootPath: rechaza raiz de unidad, una sola carpeta, UNC y \\?\' (
+        $null -eq $CE::AcceptableRootPath('C:\') -and $null -eq $CE::AcceptableRootPath('C:\Temp') -and
+        $null -eq $CE::AcceptableRootPath('\\srv\share\a\b') -and $null -eq $CE::AcceptableRootPath('\\?\C:\a\b') -and
+        $null -eq $CE::AcceptableRootPath('C:') -and $null -eq $CE::AcceptableRootPath('C:Windows\Temp') -and
+        $null -eq $CE::AcceptableRootPath('Windows\Temp') -and $null -eq $CE::AcceptableRootPath(''))
+    Check 'AcceptableRootPath: acepta C:\Windows\Temp' ($CE::AcceptableRootPath('C:\Windows\Temp\') -eq 'C:\Windows\Temp')
+
+    # ProfileList con datos falsos (sin registro real)
+    $pl = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+    $pl['S-1-5-18'] = '%systemroot%\system32\config\systemprofile'
+    $pl['S-1-5-19'] = 'C:\Windows\ServiceProfiles\LocalService'
+    $pl['S-1-5-20'] = 'C:\Windows\ServiceProfiles\NetworkService'
+    $pl['S-1-5-21-1-1001'] = '%SystemDrive%\Users\alice'
+    $pl['S-1-5-21-1-1001.bak'] = 'C:\Users\alice'
+    $pl['S-1-5-21-1-1002'] = 'C:\Users\Default'
+    $pl['S-1-5-21-1-1003'] = '\\srv\profiles\bob'
+    $pl['S-1-5-21-1-1004'] = 'D:\Profiles\carol'
+    $pl['S-1-5-21-1-1005'] = 'C:\Users\Public'
+    $pl['NoEsSid'] = 'C:\Users\x'
+    $parsed = @([ClamGuard.CleanupRoots]::ParseProfileList($pl, '%SystemDrive%\Users\Default', 'C:\Users\Public'))
+    $expectedProfiles = @(($env:SystemDrive + '\Users\alice'), 'D:\Profiles\carol')
+    Check 'ParseProfileList: sin servicios, Default, Public, red ni duplicados; expande variables' ((($parsed | Sort-Object) -join ';') -eq (($expectedProfiles | Sort-Object) -join ';')) ($parsed -join ';')
+
     # Rutas reales: solo se consultan, nunca se limpian
     $real = [ClamGuard.CleanupRoots]::ForThisComputer()
     Check 'ForThisComputer: temporales de Windows' ($real.WindowsTemp -contains (Join-Path $env:WINDIR 'Temp')) ($real.WindowsTemp -join ';')
@@ -3151,6 +3234,9 @@ try {
 } finally {
     if ($cgLocked) { $cgLocked.Dispose() }
     if ($cgLink -and (Test-Path $cgLink)) { [System.IO.Directory]::Delete($cgLink) }
+    if ($cgLink2 -and (Test-Path $cgLink2)) { [System.IO.Directory]::Delete($cgLink2) }
+    $v3ro = Join-Path $cgBase 'victim3\orig-ro.tmp'
+    if (Test-Path $v3ro) { [IO.File]::SetAttributes($v3ro, [IO.FileAttributes]::Normal) }
     Remove-Item -Recurse -Force $cgBase -ErrorAction SilentlyContinue
 }
 
