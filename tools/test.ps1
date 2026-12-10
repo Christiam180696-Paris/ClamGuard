@@ -1908,7 +1908,7 @@ try {
     $hpCards = @(Get-Descendants $hp | Where-Object { $_ -is [ClamGuard.SectionCard] })
     $hpOverflow = New-Object System.Collections.ArrayList
     foreach ($card in $hpCards) { foreach ($o in (Get-CardOverflow $card)) { [void]$hpOverflow.Add($card.Title + ': ' + $o) } }
-    Check 'Historial: nada se sale de su tarjeta al 150 %' ($hpCards.Count -eq 1 -and $hpOverflow.Count -eq 0) ("tarjetas=$($hpCards.Count) " + (($hpOverflow | Select-Object -First 3) -join ' / '))
+    Check 'Historial: nada se sale de su tarjeta al 150 %' ($hpCards.Count -eq 2 -and $hpOverflow.Count -eq 0) ("tarjetas=$($hpCards.Count) " + (($hpOverflow | Select-Object -First 3) -join ' / '))
 } catch {
     Check 'Historial: las pruebas de la pagina se ejecutan sin errores' $false $_.Exception.Message
 } finally {
@@ -2237,12 +2237,11 @@ try {
     # Pulsar el aviso de amenaza de la bandeja lleva al Historial; los demas avisos no.
     $null = $mf.NavigateTo('panel', $true)
     $balloonField = $mfType.GetField('_balloonShowsThreat', $npi)
-    $balloonNav = $mfType.GetMethod('NavigateForBalloon', $npi)
     $balloonField.SetValue($mf, $false)
-    $balloonNav.Invoke($mf, @())
+    $mf.NavigateForBalloon()
     $afterInfo = $mf.Pages.CurrentKey
     $balloonField.SetValue($mf, $true)
-    $balloonNav.Invoke($mf, @())
+    $mf.NavigateForBalloon()
     Check 'Ventana: el aviso de amenaza lleva al Historial' ($afterInfo -eq 'panel' -and $mf.Pages.CurrentKey -eq 'history') "info=$afterInfo amenaza=$($mf.Pages.CurrentKey)"
     # Sin icono de bandeja (no se muestra ningun aviso real durante las pruebas).
     $trayField = $mfType.GetField('_tray', $npi)
@@ -5508,6 +5507,201 @@ try {
 } finally {
     try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree('Software\ClamGuardTest', $false) } catch { }
     Remove-Item $svDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# --- Inicio de Windows en la interfaz ------------------------------------------
+Section 'Interfaz: Inicio de Windows'
+$siFile = [ClamGuard.StartupEventStore]::FilePath
+$siSaved = $siFile + '.guardado'
+$script:siBalloons = New-Object System.Collections.ArrayList
+$script:siAsks = New-Object System.Collections.ArrayList
+$script:siAnswer = [System.Windows.Forms.DialogResult]::No
+$script:siRemoved = New-Object System.Collections.ArrayList
+$script:siRemoveError = $null
+$siAsk = { param($t, $c, $b, $i)
+    [void]$script:siAsks.Add([string]$t + '|' + [string]$b)
+    if ($b -eq [System.Windows.Forms.MessageBoxButtons]::YesNo) { $script:siAnswer } else { [System.Windows.Forms.DialogResult]::OK }
+}
+$siHook = [Action[string, string, System.Windows.Forms.ToolTipIcon]]{ param($t, $x, $i) [void]$script:siBalloons.Add([string]$t + '|' + [string]$x + '|' + [string]$i) }
+$siSid = 'S-1-5-21-1111-2222-3333-1001'
+function New-StartupTestEvent([string]$verdict, [string]$name, [string]$target, [double]$hoursAgo, [bool]$removed, [string]$note) {
+    $e = New-Object ClamGuard.StartupEvent
+    $e.Utc = [DateTime]::UtcNow.AddHours(-$hoursAgo)
+    $e.Location = [ClamGuard.StartupLocation]::RunKey
+    $e.Name = $name
+    $e.Command = '"' + $target + '" --min'
+    $e.Target = $target
+    $e.Source = 'HKEY_USERS\' + $siSid + '\Software\Microsoft\Windows\CurrentVersion\Run'
+    $e.Scope = $siSid
+    $e.Verdict = [Enum]::Parse([ClamGuard.StartupVerdict], $verdict)
+    $e.Removed = $removed
+    $e.Note = $note
+    [ClamGuard.StartupEventStore]::Append($e)
+    return $e
+}
+function Get-SiRow($page, [string]$name) {
+    $found = @($page.StartupList.Items | Where-Object { $_.SubItems[1].Text -eq $name })
+    if ($found.Count -eq 0) { return $null }
+    return $found[0]
+}
+function Select-SiRow($page, [string]$name) {
+    foreach ($it in $page.StartupList.Items) { $it.Selected = $false }
+    $row = Get-SiRow $page $name
+    if ($row -ne $null) { $row.Selected = $true; $row.Focused = $true }
+}
+function Get-SiStored([long]$id) {
+    return @([ClamGuard.StartupEventStore]::Load() | Where-Object { $_.Id -eq $id })[0]
+}
+$siMf = $null
+$siMf2 = $null
+$siForm = $null
+$siEnForm = $null
+try {
+    if (Test-Path $siFile) { Move-Item $siFile $siSaved -Force }
+    [ClamGuard.StateStore]::Mutate([Action[ClamGuard.AppState]]{ param($s) $s.LastStartupEventShown = 0 })
+    $siClean = New-StartupTestEvent 'Clean' 'AppLimpia' 'C:\Programas\limpia.exe' 1 $false $null
+    $siThreat = New-StartupTestEvent 'Threat' 'AppMala' 'C:\Users\Ana\AppData\Roaming\mala.exe' 2 $true $null
+    $siProt = New-StartupTestEvent 'Threat' 'AppProtegida' 'C:\Program Files\Windows Defender\MsMpEng.exe' 3 $false ([ClamGuard.StartupMonitor]::NoteProtected)
+    $siSusp = New-StartupTestEvent 'Suspicious' 'Comando' 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' 4 $false $null
+    $siOld = New-StartupTestEvent 'Clean' 'AppVieja' 'C:\Programas\vieja.exe' 48 $false $null
+
+    # Globos: uno por evento nuevo de menos de 24 h, a traves del gancho de prueba.
+    $siMf = [ClamGuard.MainForm]::new($false, $null, $true)
+    $siMf.BalloonHook = $siHook
+    $siMf.CheckStartupNotifications()
+    $siTexts = @($script:siBalloons)
+    $added = ' se ha a' + [char]0x00F1 + 'adido al inicio de Windows'
+    Check 'Inicio: un globo por cada evento nuevo de menos de 24 h' ($siTexts.Count -eq 4) ($siTexts -join ' / ')
+    Check 'Inicio: globo de una entrada limpia' (@($siTexts | Where-Object { $_.Contains('AppLimpia' + $added) -and $_.Contains('C:\Programas\limpia.exe') -and $_.EndsWith('|Info') }).Count -eq 1) ($siTexts -join ' / ')
+    Check 'Inicio: globo de amenaza, como amenaza' (@($siTexts | Where-Object { $_.Contains('Amenaza en el inicio de Windows: AppMala') -and $_.StartsWith('ClamGuard: amenaza detectada|') -and $_.EndsWith('|Warning') }).Count -eq 1) ($siTexts -join ' / ')
+    Check 'Inicio: globo de comando sospechoso' (@($siTexts | Where-Object { $_.Contains('Comando sospechoso en el inicio de Windows: Comando') -and $_.EndsWith('|Warning') }).Count -eq 1) ($siTexts -join ' / ')
+    Check 'Inicio: un evento de hace 2 dias no produce globo' (@($siTexts | Where-Object { $_.Contains('AppVieja') }).Count -eq 0)
+    $script:siBalloons.Clear()
+    $siMf.CheckStartupNotifications()
+    Check 'Inicio: los globos no se repiten' ($script:siBalloons.Count -eq 0) (@($script:siBalloons) -join ' / ')
+    Check 'Inicio: el ultimo Id mostrado se guarda en el estado' ([ClamGuard.StateStore]::Load().LastStartupEventShown -eq $siOld.Id) ("estado=" + [ClamGuard.StateStore]::Load().LastStartupEventShown + " id=" + $siOld.Id)
+    $siMf2 = [ClamGuard.MainForm]::new($false, $null, $true)
+    $siMf2.BalloonHook = $siHook
+    $siMf2.CheckStartupNotifications()
+    Check 'Inicio: al volver a abrir la interfaz no se repiten' ($script:siBalloons.Count -eq 0) (@($script:siBalloons) -join ' / ')
+    $siMf2.Dispose(); $siMf2 = $null
+    $siNew = New-StartupTestEvent 'Clean' 'AppNueva' 'C:\Programas\nueva.exe' 0 $false $null
+    $siMf.CheckStartupNotifications()
+    Check 'Inicio: un evento posterior produce su globo' ($script:siBalloons.Count -eq 1 -and ([string]$script:siBalloons[0]).Contains('AppNueva')) (@($script:siBalloons) -join ' / ')
+    $siMf.NavigateForBalloon()
+    $siMfPage = $siMf.Pages.Current
+    Check 'Inicio: al pulsar el globo se abre la lista del inicio' ($siMf.Pages.CurrentKey -eq 'history' -and $siMfPage -is [ClamGuard.HistoryPage] -and $siMfPage.StartupList.Items.Count -eq 6) ("pagina=" + $siMf.Pages.CurrentKey)
+    $siMf.Dispose(); $siMf = $null
+
+    # Lista en Historial.
+    $siForm = New-Object System.Windows.Forms.Form
+    $siForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+    $siHp = New-Object ClamGuard.HistoryPage
+    $siHp.Ask = $siAsk
+    $siHp.RemoveStartupEntry = [Func[ClamGuard.StartupEntry, string]]{ param($en) [void]$script:siRemoved.Add($en); $script:siRemoveError }
+    $siHp.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $siForm.Controls.Add($siHp)
+    foreach ($c in (Get-Descendants $siHp)) { $null = $c.Handle }
+    $siHp.OnPageShown()
+    $siCols = @($siHp.StartupList.Columns | ForEach-Object { $_.Text })
+    Check 'Inicio: tarjeta Inicio de Windows con Fecha, Nombre, Ruta y Estado' ($siHp.StartupCard -is [ClamGuard.SectionCard] -and $siHp.StartupCard.Title -eq 'Inicio de Windows' -and $siHp.StartupList -is [ClamGuard.StyledListView] -and ($siCols -join ',') -eq 'Fecha,Nombre,Ruta,Estado' -and $siHp.RemoveStartupButton.Text -eq 'Quitar del inicio') ($siCols -join ',')
+    Check 'Inicio: la lista tiene tambien el evento de hace 2 dias, el mas reciente primero' ($siHp.StartupList.Items.Count -eq 6 -and $siHp.StartupList.Items[0].SubItems[1].Text -eq 'AppNueva' -and (Get-SiRow $siHp 'AppVieja') -ne $null) ("filas=" + $siHp.StartupList.Items.Count)
+    $siState = @{}
+    foreach ($n in 'AppLimpia', 'AppMala', 'AppProtegida', 'Comando') { $siState[$n] = (Get-SiRow $siHp $n).SubItems[3].Text }
+    Check 'Inicio: estados Limpio, Quitado, Amenaza y Sospechoso' ($siState['AppLimpia'] -eq 'Limpio' -and $siState['AppMala'] -eq 'Quitado' -and $siState['AppProtegida'] -eq 'Amenaza' -and $siState['Comando'] -eq 'Sospechoso') (($siState.GetEnumerator() | ForEach-Object { $_.Key + '=' + $_.Value }) -join ' ')
+    Check 'Inicio: la ruta es la del archivo' ((Get-SiRow $siHp 'AppLimpia').SubItems[2].Text -eq 'C:\Programas\limpia.exe')
+    Select-SiRow $siHp 'AppProtegida'
+    Check 'Inicio: la amenaza sin accion se muestra con su nota' ($siHp.RemoveStartupButton.Enabled -and $siHp.StartupDetail.Text.Contains('Archivo de Microsoft')) ("detalle=" + $siHp.StartupDetail.Text)
+
+    # Quitar del inicio: No no hace nada.
+    Select-SiRow $siHp 'AppLimpia'
+    $script:siAsks.Clear(); $script:siRemoved.Clear()
+    $script:siAnswer = [System.Windows.Forms.DialogResult]::No
+    $onClick.Invoke($siHp.RemoveStartupButton, @([EventArgs]::Empty))
+    Check 'Inicio: Quitar del inicio pregunta y con No no quita nada' ($script:siAsks.Count -eq 1 -and $script:siAsks[0].Contains('AppLimpia') -and $script:siAsks[0].EndsWith('|YesNo') -and $script:siRemoved.Count -eq 0 -and (Get-SiRow $siHp 'AppLimpia').SubItems[3].Text -eq 'Limpio' -and -not (Get-SiStored $siClean.Id).Removed) ($script:siAsks -join ' / ')
+
+    # Con Si se quita la entrada de su usuario (no la de quien abre la interfaz) y la fila pasa a Quitado.
+    $script:siAnswer = [System.Windows.Forms.DialogResult]::Yes
+    $script:siAsks.Clear()
+    $onClick.Invoke($siHp.RemoveStartupButton, @([EventArgs]::Empty))
+    $siEntry = if ($script:siRemoved.Count -eq 1) { $script:siRemoved[0] } else { $null }
+    Check 'Inicio: con Si se llama a la retirada con la entrada del evento' ($siEntry -ne $null -and $siEntry.Name -eq 'AppLimpia' -and $siEntry.Scope -eq $siSid -and $siEntry.Source -eq $siClean.Source -and $siEntry.Location -eq [ClamGuard.StartupLocation]::RunKey -and $siEntry.Command -eq $siClean.Command) ("llamadas=" + $script:siRemoved.Count)
+    Check 'Inicio: tras quitarla la fila pasa a Quitado y se guarda' ((Get-SiRow $siHp 'AppLimpia').SubItems[3].Text -eq 'Quitado' -and (Get-SiStored $siClean.Id).Removed -and $script:siAsks.Count -eq 1) ("estado=" + (Get-SiRow $siHp 'AppLimpia').SubItems[3].Text + " avisos=" + ($script:siAsks -join ' / '))
+
+    # Ya quitada: sin accion.
+    Select-SiRow $siHp 'AppMala'
+    $script:siAsks.Clear(); $script:siRemoved.Clear()
+    Check 'Inicio: una entrada ya quitada no se puede quitar' (-not $siHp.RemoveStartupButton.Enabled)
+    $onClick.Invoke($siHp.RemoveStartupButton, @([EventArgs]::Empty))
+    Check 'Inicio: pulsar sobre una entrada ya quitada no hace nada' ($script:siAsks.Count -eq 0 -and $script:siRemoved.Count -eq 0)
+
+    # La negativa de la retirada se avisa, sin excepciones, y la fila no cambia.
+    Select-SiRow $siHp 'Comando'
+    $script:siRemoveError = [ClamGuard.StartupRemover]::ErrorMicrosoft
+    $onClick.Invoke($siHp.RemoveStartupButton, @([EventArgs]::Empty))
+    Check 'Inicio: si la retirada se niega se avisa y la fila sigue igual' ($script:siRemoved.Count -eq 1 -and $script:siAsks.Count -eq 2 -and $script:siAsks[1].Contains([ClamGuard.StartupRemover]::ErrorMicrosoft) -and (Get-SiRow $siHp 'Comando').SubItems[3].Text -eq 'Sospechoso' -and -not (Get-SiStored $siSusp.Id).Removed) ($script:siAsks -join ' / ')
+    $script:siRemoveError = $null
+
+    # Un evento nuevo aparece al volver a la pagina.
+    $siHp.OnPageHidden()
+    $null = New-StartupTestEvent 'Clean' 'AppOtra' 'C:\Programas\otra.exe' 0 $false $null
+    $siHp.OnPageShown()
+    Check 'Inicio: al volver a la pagina aparece el evento nuevo' ($siHp.StartupList.Items.Count -eq 7 -and $siHp.StartupList.Items[0].SubItems[1].Text -eq 'AppOtra')
+    # Con mas filas de las que caben solo hay barra vertical: sin barra horizontal sobrante.
+    foreach ($i in 1..8) { [ClamGuard.ThreatHistory]::Add(('C:\pruebas\barra' + $i + '.exe'), ('Win.Test.Barra-' + $i), 'cuarentena', '') }
+    $siBarForm = New-Object System.Windows.Forms.Form
+    try {
+        $siBarForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+        $siBar = New-Object ClamGuard.HistoryPage
+        $siBar.Dock = [System.Windows.Forms.DockStyle]::Fill
+        $siBarForm.Controls.Add($siBar)
+        foreach ($c in (Get-Descendants $siBar)) { $null = $c.Handle }
+        $siBar.OnPageShown()
+        $siBars = @($siBar.List, $siBar.StartupList) | ForEach-Object { "filas=$($_.Items.Count) alto=$($_.Height) cliente=$($_.ClientSize.Height)" }
+        Check 'Inicio: las listas no muestran una barra horizontal que no hace falta' ($siBar.List.Items.Count -ge 8 -and $siBar.List.ClientSize.Height -eq $siBar.List.Height -and $siBar.StartupList.ClientSize.Height -eq $siBar.StartupList.Height) ($siBars -join ' / ')
+    } finally {
+        $siBarForm.Dispose()
+    }
+
+    # Ingles.
+    [ClamGuard.L10n]::Load('en')
+    $siEnForm = New-Object System.Windows.Forms.Form
+    $siEnForm.ClientSize = New-Object System.Drawing.Size 1000, 700
+    $siEn = New-Object ClamGuard.HistoryPage
+    $siEn.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $siEnForm.Controls.Add($siEn)
+    foreach ($c in (Get-Descendants $siEn)) { $null = $c.Handle }
+    [ClamGuard.L10n]::Apply($siEnForm)
+    $siEn.OnPageShown()
+    Select-SiRow $siEn 'AppProtegida'
+    $siEnCols = @($siEn.StartupList.Columns | ForEach-Object { $_.Text })
+    $siEnState = @{}
+    foreach ($n in 'AppLimpia', 'AppProtegida', 'Comando', 'AppNueva') { $siEnState[$n] = (Get-SiRow $siEn $n).SubItems[3].Text }
+    Check 'Inicio: lista en ingles' ($siEn.StartupCard.Title -eq 'Windows startup' -and ($siEnCols -join ',') -eq 'Date,Name,Path,Status' -and $siEn.RemoveStartupButton.Text -eq 'Remove from startup' -and $siEnState['AppLimpia'] -eq 'Removed' -and $siEnState['AppProtegida'] -eq 'Threat' -and $siEnState['Comando'] -eq 'Suspicious' -and $siEnState['AppNueva'] -eq 'Clean' -and $siEn.StartupDetail.Text.IndexOfAny($accents) -lt 0 -and $siEn.StartupCard.Description.IndexOfAny($accents) -lt 0) ("titulo=" + $siEn.StartupCard.Title + " cols=" + ($siEnCols -join ',') + " boton=" + $siEn.RemoveStartupButton.Text + " estados=" + (($siEnState.GetEnumerator() | ForEach-Object { $_.Key + '=' + $_.Value }) -join ' ') + " detalle=" + $siEn.StartupDetail.Text)
+    $enBalloons = @()
+    foreach ($ev in @($siClean, $siThreat, $siSusp)) {
+        $bt = $null; $bx = $null; $bi = [System.Windows.Forms.ToolTipIcon]::None
+        $null = [ClamGuard.MainForm]::StartupBalloon($ev, [ref]$bt, [ref]$bx, [ref]$bi)
+        $enBalloons += ($bt + '|' + $bx)
+    }
+    Check 'Inicio: globos en ingles' ($enBalloons[0].Contains('AppLimpia was added to Windows startup') -and $enBalloons[1].Contains('Threat in Windows startup: AppMala') -and $enBalloons[1].StartsWith('ClamGuard: threat detected|') -and $enBalloons[2].Contains('Suspicious command in Windows startup: Comando')) ($enBalloons -join ' / ')
+    $script:siAsks.Clear()
+    $siEn.Ask = $siAsk
+    $siEn.RemoveStartupEntry = [Func[ClamGuard.StartupEntry, string]]{ param($en) [ClamGuard.StartupRemover]::ErrorMicrosoft }
+    $script:siAnswer = [System.Windows.Forms.DialogResult]::Yes
+    Select-SiRow $siEn 'AppNueva'
+    $onClick.Invoke($siEn.RemoveStartupButton, @([EventArgs]::Empty))
+    Check 'Inicio: pregunta y aviso en ingles' ($script:siAsks.Count -eq 2 -and ($script:siAsks -join ' ').IndexOfAny($accents) -lt 0 -and $script:siAsks[1].Contains('Not removed: it is a Windows program signed by Microsoft.')) ($script:siAsks -join ' / ')
+} catch {
+    Check 'Inicio: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($siMf -ne $null) { $siMf.Dispose() }
+    if ($siMf2 -ne $null) { $siMf2.Dispose() }
+    if ($siForm -ne $null) { $siForm.Dispose() }
+    if ($siEnForm -ne $null) { $siEnForm.Dispose() }
+    [ClamGuard.L10n]::Load('es-ES')
+    if (Test-Path $siFile) { Remove-Item $siFile -Force }
+    if (Test-Path $siSaved) { Move-Item $siSaved $siFile -Force }
 }
 
 Write-Host ''

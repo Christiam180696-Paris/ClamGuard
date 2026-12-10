@@ -330,6 +330,8 @@ namespace ClamGuard
         [DataMember(Order = 24)] public int EngineUpdateTriedCount;
         /// <summary>Última versión de ClamGuard que se ofreció al usuario (sin firma o tras fallar).</summary>
         [DataMember(Order = 25)] public string OfferedVersion;
+        /// <summary>Último evento del arranque (StartupEvent.Id) que la interfaz ya avisó.</summary>
+        [DataMember(Order = 26)] public long LastStartupEventShown;
 
         public static DateTime? ParseUtc(string value)
         {

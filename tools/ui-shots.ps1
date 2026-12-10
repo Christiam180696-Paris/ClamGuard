@@ -1,5 +1,5 @@
 # Capturas de la interfaz: compila dist\ClamGuard.Shots.Test.exe con src\*.cs y
-# tools\UiShots.cs y guarda PNG del Panel, Ajustes, Cortafuegos, Cuarentena, IOC, Auditoria, Historial, Herramientas y Acerca de (es-ES y en, escala 1.0
+# tools\UiShots.cs y guarda PNG del Panel, Ajustes, Cortafuegos, Cuarentena, IOC, Auditoria, Historial (con la lista Inicio de Windows), Herramientas y Acerca de (es-ES y en, escala 1.0
 # y 1.5, y con el DPI real de la pantalla). Usa una carpeta de datos temporal y
 # no pide permisos de administrador: no despliega, no instala ni arranca servicios.
 param(

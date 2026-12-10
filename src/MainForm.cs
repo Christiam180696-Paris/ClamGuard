@@ -87,6 +87,16 @@ namespace ClamGuard
         private NotifyIcon _tray;
         // El último aviso de la bandeja fue el de una amenaza (al pulsarlo se abre el Historial).
         private bool _balloonShowsThreat;
+        // El último aviso de la bandeja es de una novedad del arranque: al pulsarlo se abre su lista.
+        private bool _balloonShowsStartup;
+        // Último evento del arranque ya avisado (también se guarda en el estado).
+        private long _lastStartupShown;
+
+        /// <summary>
+        /// Para pruebas: si no es null, los avisos de novedades del arranque se le pasan
+        /// (título, texto, icono) en lugar de mostrarse en la bandeja.
+        /// </summary>
+        public Action<string, string, ToolTipIcon> BalloonHook;
         private ToolStripMenuItem _trayResidentItem;
         private ToolStripMenuItem _trayScanItem;
         private ToolStripMenuItem _trayStateItem;
@@ -137,7 +147,9 @@ namespace ClamGuard
             if (!File.Exists(AppPaths.SettingsFile) && Elevation.IsElevated) _settings.Save();
             AppLog.Init("clamguard");
             L10n.Load(_settings.Language);
-            _lastThreatSeen = StateStore.Load().LastThreatUtc;
+            AppState initialState = StateStore.Load();
+            _lastThreatSeen = initialState.LastThreatUtc;
+            _lastStartupShown = initialState.LastStartupEventShown;
             BuildUi();
             TrySetIcon();
             CreateTray();
@@ -392,6 +404,7 @@ namespace ClamGuard
                 RefreshSignatureAge();
                 ApplyResidentState(ResidentService.GetState());
                 CheckThreatNotification();
+                CheckStartupNotifications();
             };
             _trayTimer.Start();
 
@@ -511,6 +524,7 @@ namespace ClamGuard
         private void ShowTrayBalloon(string title, string text)
         {
             _balloonShowsThreat = false;
+            _balloonShowsStartup = false;
             try
             {
                 if (_tray == null) return;
@@ -524,10 +538,23 @@ namespace ClamGuard
             }
         }
 
-        /// <summary>Tras pulsar un aviso de la bandeja: el de una amenaza lleva al Historial.</summary>
-        private void NavigateForBalloon()
+        /// <summary>
+        /// Tras pulsar un aviso de la bandeja: el de una amenaza lleva al Historial y el
+        /// de una novedad del arranque, a la lista «Inicio de Windows» del Historial.
+        /// </summary>
+        public void NavigateForBalloon()
         {
-            if (_balloonShowsThreat && !IsDisposed) ShowHistory();
+            if (IsDisposed) return;
+            if (_balloonShowsStartup)
+            {
+                if (!NavigateTo("history", true)) return;
+                HistoryPage history = _pages == null ? null : _pages.Get("history") as HistoryPage;
+                if (history != null) history.ShowStartupEvents();
+            }
+            else if (_balloonShowsThreat)
+            {
+                ShowHistory();
+            }
         }
 
         private void ShowFromTray()
@@ -2264,8 +2291,121 @@ namespace ClamGuard
                 _tray.BalloonTipIcon = ToolTipIcon.Warning;
                 // Al pulsar el aviso se abre el Historial.
                 _balloonShowsThreat = true;
+                _balloonShowsStartup = false;
                 _tray.ShowBalloonTip(8000);
                 AppendLog(LogLevel.Threat, "Amenaza detectada: " + state.LastThreatPath + " [" + state.LastThreatName + "]");
+            }
+            catch
+            {
+            }
+        }
+
+        /// <summary>
+        /// Avisa en la bandeja de las novedades del arranque que ha escrito el servicio
+        /// (startup-events.json): un globo por evento nuevo, una sola vez. Los eventos de
+        /// más de 24 h no avisan; solo aparecen en la lista del Historial.
+        /// </summary>
+        public void CheckStartupNotifications()
+        {
+            try
+            {
+                IList<StartupEvent> events = StartupEventStore.Load();
+                long last = _lastStartupShown;
+                long newest = last;
+                List<StartupEvent> fresh = new List<StartupEvent>();
+                DateTime limit = DateTime.UtcNow.AddHours(-24);
+                foreach (StartupEvent e in events)
+                {
+                    if (e == null || e.Id <= last) continue;
+                    if (e.Id > newest) newest = e.Id;
+                    if (e.Utc.ToUniversalTime() >= limit) fresh.Add(e);
+                }
+                if (newest == last) return;
+                _lastStartupShown = newest;
+                StateStore.Mutate(delegate (AppState s)
+                {
+                    if (s.LastStartupEventShown < newest) s.LastStartupEventShown = newest;
+                });
+                fresh.Sort(delegate (StartupEvent a, StartupEvent b) { return a.Id.CompareTo(b.Id); });
+
+                // Si el Historial está a la vista, muestra ya las novedades.
+                HistoryPage history = _pages == null ? null : _pages.Get("history") as HistoryPage;
+                if (history != null && string.Equals(_pages.CurrentKey, "history", StringComparison.Ordinal))
+                    history.RefreshStartupEvents();
+
+                foreach (StartupEvent e in fresh)
+                {
+                    string title, text;
+                    ToolTipIcon icon;
+                    if (!StartupBalloon(e, out title, out text, out icon)) continue;
+                    if (e.Verdict == StartupVerdict.Threat)
+                        AppendLog(LogLevel.Threat, "Amenaza en el inicio de Windows: " + e.Name + " [" + e.Signature + "]");
+                    ShowStartupBalloon(title, text, icon);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        /// <summary>
+        /// Título, texto (ya traducidos) e icono del aviso de un evento del arranque;
+        /// false si el evento no se avisa.
+        /// </summary>
+        public static bool StartupBalloon(StartupEvent e, out string title, out string text, out ToolTipIcon icon)
+        {
+            title = null;
+            text = null;
+            icon = ToolTipIcon.Info;
+            if (e == null) return false;
+            string name = string.IsNullOrEmpty(e.Name) ? "-" : e.Name;
+            string first;
+            switch (e.Verdict)
+            {
+                case StartupVerdict.Clean:
+                    title = L10n.T("ClamGuard");
+                    first = L10n.T("{0} se ha añadido al inicio de Windows", name);
+                    icon = ToolTipIcon.Info;
+                    break;
+                case StartupVerdict.Threat:
+                    title = L10n.T("ClamGuard: amenaza detectada");
+                    first = L10n.T("Amenaza en el inicio de Windows: {0}", name);
+                    icon = ToolTipIcon.Warning;
+                    break;
+                case StartupVerdict.Suspicious:
+                    title = L10n.T("ClamGuard");
+                    first = L10n.T("Comando sospechoso en el inicio de Windows: {0}", name);
+                    icon = ToolTipIcon.Warning;
+                    break;
+                default:
+                    return false;
+            }
+            string path = string.IsNullOrEmpty(e.Target) ? e.Command : e.Target;
+            text = string.IsNullOrEmpty(path) ? first : first + "\n" + path;
+            // El texto de un globo admite como mucho 255 caracteres.
+            if (text.Length > 255) text = text.Substring(0, 254) + "…";
+            return true;
+        }
+
+        private void ShowStartupBalloon(string title, string text, ToolTipIcon icon)
+        {
+            Action<string, string, ToolTipIcon> hook = BalloonHook;
+            if (hook != null)
+            {
+                hook(title, text, icon);
+                _balloonShowsThreat = false;
+                _balloonShowsStartup = true;
+                return;
+            }
+            try
+            {
+                if (_tray == null) return;
+                _tray.BalloonTipTitle = title;
+                _tray.BalloonTipText = text;
+                _tray.BalloonTipIcon = icon;
+                _balloonShowsThreat = false;
+                _balloonShowsStartup = true;
+                _tray.ShowBalloonTip(8000);
             }
             catch
             {

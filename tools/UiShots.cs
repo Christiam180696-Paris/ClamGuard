@@ -468,8 +468,45 @@ namespace ClamGuard
             Pump(400);
             Save(form, outDir, "historial-ejemplo-" + suffix); saved++;
 
+            // Tarjeta «Inicio de Windows» con novedades de ejemplo (limpia, amenaza quitada,
+            // amenaza de Microsoft sin accion, comando sospechoso y una de hace dias).
+            string events = StartupEventStore.FilePath;
+            if (File.Exists(events)) File.Delete(events);
+            AddStartupEvent(StartupVerdict.Clean, "OneDrive", @"C:\Users\Ana\AppData\Local\Microsoft\OneDrive\OneDrive.exe", 52, false, null, null);
+            AddStartupEvent(StartupVerdict.Threat, "Actualizador", @"C:\Users\Ana\AppData\Roaming\upd\svc_update.exe", 20, true, "Win.Trojan.Agent-1234567", null);
+            AddStartupEvent(StartupVerdict.Threat, "Windows Defender", @"C:\Program Files\Windows Defender\MsMpEng.exe", 6, false, "Win.Test.FalsoPositivo", StartupMonitor.NoteProtected);
+            AddStartupEvent(StartupVerdict.Suspicious, "Tarea de mantenimiento", @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", 2, false, null, null);
+            AddStartupEvent(StartupVerdict.Clean, "Spotify", @"C:\Users\Ana\AppData\Roaming\Spotify\Spotify.exe", 1, false, null, null);
+            page.ShowStartupEvents();
+            if (page.StartupList.Items.Count > 2)
+            {
+                page.StartupList.Items[2].Selected = true;
+                page.StartupList.Items[2].Focused = true;
+            }
+            Pump(400);
+            Save(form, outDir, "historial-inicio-" + suffix); saved++;
+
+            if (File.Exists(events)) File.Delete(events);
             if (File.Exists(AppPaths.ThreatHistoryFile)) File.Delete(AppPaths.ThreatHistoryFile);
             return saved;
+        }
+
+        private static void AddStartupEvent(StartupVerdict verdict, string name, string target, double hoursAgo, bool removed,
+            string signature, string note)
+        {
+            StartupEvent e = new StartupEvent();
+            e.Utc = DateTime.UtcNow.AddHours(-hoursAgo);
+            e.Location = StartupLocation.RunKey;
+            e.Name = name;
+            e.Command = "\"" + target + "\"";
+            e.Target = target;
+            e.Source = @"HKEY_USERS\S-1-5-21-1-2-3-1001\Software\Microsoft\Windows\CurrentVersion\Run";
+            e.Scope = "S-1-5-21-1-2-3-1001";
+            e.Verdict = verdict;
+            e.Removed = removed;
+            e.Signature = signature;
+            e.Note = note;
+            StartupEventStore.Append(e);
         }
 
         /// <summary>Pagina Acerca de.</summary>
