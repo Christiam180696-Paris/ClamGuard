@@ -62,6 +62,11 @@ namespace ClamGuard
 
         private ManualResetEvent _stopEvent;
         private AutoResetEvent _faultEvent;
+        // Serializa Start/Stop de la fuente: una suscripción que termina de arrancar después
+        // de un Stop la para quien la arrancó (nunca quedan dos ni una huérfana).
+        private readonly object _sourceSync = new object();
+        // Cada Start/Stop cambia la generación: los hilos de una anterior se retiran solos.
+        private int _generation;
         private Thread _worker;
         private Thread _supervisor;
         private volatile bool _running;
@@ -385,14 +390,17 @@ namespace ClamGuard
         public void Start()
         {
             if (_running) return;
+            int generation = Interlocked.Increment(ref _generation);
+            ManualResetEvent stopEvent = new ManualResetEvent(false);
+            AutoResetEvent faultEvent = new AutoResetEvent(false);
+            _stopEvent = stopEvent;
+            _faultEvent = faultEvent;
             _running = true;
-            _stopEvent = new ManualResetEvent(false);
-            _faultEvent = new AutoResetEvent(false);
-            _worker = new Thread(Work);
+            _worker = new Thread(delegate () { Work(generation); });
             _worker.IsBackground = true;
             _worker.Name = "ClamGuard análisis al arrancar";
             _worker.Start();
-            _supervisor = new Thread(Supervise);
+            _supervisor = new Thread(delegate () { Supervise(generation, stopEvent, faultEvent); });
             _supervisor.IsBackground = true;
             _supervisor.Name = "ClamGuard suscripción de arranques";
             _supervisor.Start();
@@ -401,6 +409,7 @@ namespace ClamGuard
         public void Stop()
         {
             if (!_running) return;
+            Interlocked.Increment(ref _generation);
             _running = false;
             try { _stopEvent.Set(); } catch { }
             lock (_queueSync)
@@ -408,8 +417,14 @@ namespace ClamGuard
                 _queue.Clear();
                 Monitor.PulseAll(_queueSync);
             }
-            try { if (_source != null) _source.Stop(); }
-            catch (Exception ex) { Write(LogLevel.Warn, "Análisis al arrancar: al detener la suscripción: " + ex.Message); }
+            // Si la fuente se está suscribiendo ahora, no se espera: el supervisor ve la
+            // generación cambiada al terminar y la para él mismo.
+            if (Monitor.TryEnter(_sourceSync))
+            {
+                try { if (_source != null) _source.Stop(); }
+                catch (Exception ex) { Write(LogLevel.Warn, "Análisis al arrancar: al detener la suscripción: " + ex.Message); }
+                finally { Monitor.Exit(_sourceSync); }
+            }
             try { if (_supervisor != null) _supervisor.Join(TimeSpan.FromSeconds(5)); } catch { }
             try { if (_worker != null) _worker.Join(TimeSpan.FromSeconds(5)); } catch { }
             _supervisor = null;
@@ -463,15 +478,20 @@ namespace ClamGuard
             }
         }
 
-        private void Work()
+        private bool IsCurrent(int generation)
         {
-            while (_running)
+            return _running && Thread.VolatileRead(ref _generation) == generation;
+        }
+
+        private void Work(int generation)
+        {
+            while (IsCurrent(generation))
             {
                 KeyValuePair<ProcessIdentity, string> item;
                 lock (_queueSync)
                 {
-                    while (_running && _queue.Count == 0) Monitor.Wait(_queueSync);
-                    if (!_running) return;
+                    while (IsCurrent(generation) && _queue.Count == 0) Monitor.Wait(_queueSync, 1000);
+                    if (!IsCurrent(generation)) return;
                     item = _queue.Dequeue();
                     _busy++;
                 }
@@ -500,44 +520,59 @@ namespace ClamGuard
             try { _faultEvent.Set(); } catch { }
         }
 
-        private bool Wait(TimeSpan delay)
+        private bool Wait(TimeSpan delay, int generation, ManualResetEvent stopEvent)
         {
-            if (Delay != null) return Delay(delay) || !_running;
-            return _stopEvent.WaitOne(delay);
+            if (Delay != null) return Delay(delay) || !IsCurrent(generation);
+            return stopEvent.WaitOne(delay) || !IsCurrent(generation);
         }
 
-        private void Supervise()
+        private void Supervise(int generation, ManualResetEvent stopEvent, AutoResetEvent faultEvent)
         {
             int failures = 0;
-            while (_running)
+            if (_source == null) return;
+            while (IsCurrent(generation))
             {
                 string error = null;
-                try
+                lock (_sourceSync)
                 {
-                    if (_source == null) return;
-                    _source.Start();
-                }
-                catch (Exception ex)
-                {
-                    error = ex.Message;
+                    // Otro Start/Stop llegó mientras se esperaba el candado.
+                    if (!IsCurrent(generation)) return;
+                    bool subscribed = false;
+                    try
+                    {
+                        _source.Start();
+                        subscribed = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        error = ex.Message;
+                    }
+                    // Un Stop llegó durante la suscripción: se deshace aquí (no queda huérfana).
+                    if (subscribed && !IsCurrent(generation))
+                    {
+                        try { _source.Stop(); } catch { }
+                        return;
+                    }
                 }
 
                 if (error == null)
                 {
                     failures = 0;
-                    if (!_running) return;
                     // Suscrito: hasta que se pare o se caiga.
-                    int which = WaitHandle.WaitAny(new WaitHandle[] { _stopEvent, _faultEvent });
-                    if (which == 0 || !_running) return;
+                    int which = WaitHandle.WaitAny(new WaitHandle[] { stopEvent, faultEvent });
+                    if (which == 0 || !IsCurrent(generation)) return;
                     error = _faultMessage ?? "la suscripción se ha caído";
-                    try { _source.Stop(); } catch { }
+                    lock (_sourceSync)
+                    {
+                        try { _source.Stop(); } catch { }
+                    }
                 }
 
                 TimeSpan delay = RetryDelay(failures);
                 failures++;
                 Write(LogLevel.Warn, "Análisis al arrancar: no se pudo suscribir a los arranques de procesos (WMI): " + error +
                     ". Se reintentará en " + Describe(delay) + ".");
-                if (Wait(delay)) return;
+                if (Wait(delay, generation, stopEvent)) return;
             }
         }
 

@@ -7553,6 +7553,56 @@ public class LfWatch
     if (Test-Path $lfDir) { Remove-Item $lfDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+Section 'Proteccion: al arrancar, parar durante la suscripcion'
+$rsW = $null
+try {
+Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Threading;
+public class PsSlowSource : ClamGuard.IProcessStartSource
+{
+    public event Action<int, string> Started;
+    private readonly object _l = new object();
+    public int Active;
+    public int MaxActive;
+    public int Starts;
+    public int StartDelayMs = 150;
+    public void Start()
+    {
+        Thread.Sleep(StartDelayMs);
+        lock (_l) { Starts++; Active++; if (Active > MaxActive) MaxActive = Active; }
+    }
+    public void Stop() { lock (_l) { if (Active > 0) Active--; } }
+    public void Raise() { if (Started != null) Started(1, null); }
+}
+"@
+    $rsSrc = New-Object PsSlowSource
+    $rsF = New-Object PsFake
+    $rsW = $rsF.New($rsSrc)
+    for ($i = 0; $i -lt 3; $i++) { $rsW.Start(); Start-Sleep -Milliseconds 30; $rsW.Stop() }
+    $rsW.Start()
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ($rsSrc.Active -lt 1 -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+    Start-Sleep -Milliseconds 500
+    Check 'Al arrancar: Start/Stop rapidos dejan como mucho una suscripcion activa' ($rsSrc.MaxActive -le 1 -and $rsSrc.Active -eq 1) ("max=" + $rsSrc.MaxActive + " activas=" + $rsSrc.Active + " inicios=" + $rsSrc.Starts)
+    $rsW.Stop()
+    Start-Sleep -Milliseconds 500
+    Check 'Al arrancar: tras el ultimo Stop no queda ninguna suscripcion' ($rsSrc.Active -eq 0 -and -not $rsW.IsRunning) ("activas=" + $rsSrc.Active)
+    # Stop mientras la fuente aun se esta suscribiendo (no espera a que termine).
+    $rsSrc.StartDelayMs = 600
+    $rsW.Start()
+    Start-Sleep -Milliseconds 50
+    $rsW.Stop()
+    $rsW.Start()
+    $rsW.Stop()
+    Start-Sleep -Milliseconds 2000
+    Check 'Al arrancar: Stop durante una suscripcion lenta no la deja activa' ($rsSrc.Active -eq 0 -and $rsSrc.MaxActive -le 1) ("max=" + $rsSrc.MaxActive + " activas=" + $rsSrc.Active)
+} catch {
+    Check 'Parar durante la suscripcion: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($rsW -ne $null) { try { $rsW.Stop() } catch { } }
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }
