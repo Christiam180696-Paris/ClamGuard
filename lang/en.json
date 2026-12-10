@@ -1178,6 +1178,7 @@
   "ClamGuard {0} · protección antivirus con el motor ClamAV": "ClamGuard {0} · antivirus protection with the ClamAV engine",
   "Interfaz y protección residente para el motor antivirus ClamAV.": "Interface and resident protection for the ClamAV antivirus engine.",
   "Creado por David Casas M": "Created by David Casas M",
+  "Continuado por Christiam: una readaptación más completa sobre la base de David Casas, con funciones nuevas y mejoradas, y con Windows Defender y ClamGuard funcionando juntos para reforzar la seguridad.": "Continued by Christiam: a more complete rework built on David Casas's foundation, with new and improved features, and Windows Defender and ClamGuard working together for stronger security.",
   "Enlaces": "Links",
   "Sigue el proyecto y a su autor.": "Follow the project and its author.",
   "Licencia y créditos": "License and credits",

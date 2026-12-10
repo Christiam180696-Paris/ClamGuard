@@ -1984,7 +1984,9 @@ try {
     $abNeeded = @('David Casas M', 'Creative Commons', 'GRATUITO', 'Cisco Talos', 'fuentes oficiales', 'Windows Defender', 'notificaci')
     $abMissing = @($abNeeded | Where-Object { -not $abAll.Contains($_) })
     Check 'Acerca de: autor, licencia y creditos de la ventana anterior' ($abMissing.Count -eq 0 -and -not $abAll.Contains('lo pausa y lo reactiva')) ("faltan: " + ($abMissing -join ', '))
-    Check 'Acerca de: sin boton Cerrar' (@(Get-Descendants $ab | Where-Object { $_.Text -eq 'Cerrar' }).Count -eq 0)
+    $abCreditEs = 'Continuado por Christiam: una readaptaci' + [char]0x00F3 + 'n m' + [char]0x00E1 + 's completa sobre la base de David Casas, con funciones nuevas y mejoradas, y con Windows Defender y ClamGuard funcionando juntos para reforzar la seguridad.'
+    Check 'Acerca de: credito a Christiam junto al de David Casas (es)' ($ab.Summary.Detail.Contains('Creado por David Casas M') -and $ab.Summary.Detail.Contains($abCreditEs) -and $ab.Summary.Detail.IndexOf($abCreditEs) -gt $ab.Summary.Detail.IndexOf('Creado por David Casas M')) $ab.Summary.Detail
+    Check 'Acerca de: sin boton Cerrar'(@(Get-Descendants $ab | Where-Object { $_.Text -eq 'Cerrar' }).Count -eq 0)
     $abForm.Scale((New-Object System.Drawing.SizeF 1.5, 1.5))
     $abForm.PerformLayout()
     $abCards = @(Get-Descendants $ab | Where-Object { $_ -is [ClamGuard.SectionCard] })
@@ -2013,6 +2015,8 @@ try {
         if ([string]::IsNullOrEmpty($t)) { continue }
         if ($t.IndexOfAny($accents) -ge 0 -or $t.Contains('Enlaces') -or $t.Contains('Licencia') -or $t.Contains('Creado') -or $t.Contains(' el ') -or $t.Contains(' de ') -or $t.Contains('Versi' + [char]0x00F3)) { [void]$abUntranslated.Add($t) }
     }
+    $abCreditEn = "Continued by Christiam: a more complete rework built on David Casas's foundation, with new and improved features, and Windows Defender and ClamGuard working together for stronger security."
+    Check 'Acerca de: credito a Christiam en ingles' ($abEn.Summary.Detail.Contains($abCreditEn) -and $abEn.Summary.Detail.Contains('Created by David Casas M')) $abEn.Summary.Detail
     Check 'Acerca de: todo traducido al ingles' ($abUntranslated.Count -eq 0 -and $abTexts.Count -gt 10) ("sin traducir: " + (($abUntranslated | Select-Object -First 4) -join ' / '))
 } catch {
     Check 'Acerca de: la prueba en ingles se ejecuta sin errores' $false $_.Exception.Message

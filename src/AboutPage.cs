@@ -50,7 +50,8 @@ namespace ClamGuard
             _summary.Dock = DockStyle.None;
             _summary.Pill.SetState(L10n.T("Versión {0}", AppPaths.ProductVersion), Theme.AccentSoft, Theme.Accent, Theme.AccentBorder);
             _summary.Detail = L10n.T("Interfaz y protección residente para el motor antivirus ClamAV.") + "\n" +
-                L10n.T("Creado por David Casas M");
+                L10n.T("Creado por David Casas M") + "\n" +
+                L10n.T("Continuado por Christiam: una readaptación más completa sobre la base de David Casas, con funciones nuevas y mejoradas, y con Windows Defender y ClamGuard funcionando juntos para reforzar la seguridad.");
             _summary.SizeChanged += delegate { if (!_layingOut) _scroll.PerformLayout(); };
             _scroll.Controls.Add(_summary);
 
