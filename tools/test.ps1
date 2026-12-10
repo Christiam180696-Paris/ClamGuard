@@ -6181,6 +6181,25 @@ public static class PkPred
     Check 'Politica: clamd.exe en Descargas se corta' ($PKP::Decide('C:\Users\a\Downloads\clamd.exe', 'Win.Trojan.X', $no, $no, $no) -eq $KD::Kill)
     Check 'Politica: ClamGuard.exe en su carpeta de instalacion es critico' ($PKP::IsCriticalName((Join-Path $env:ProgramFiles 'ClamGuard\ClamGuard.exe')))
     Check 'Politica: ClamGuard.exe en Temp no es critico' (-not $PKP::IsCriticalName('C:\Users\a\AppData\Local\Temp\ClamGuard.exe'))
+    # ClamGuard y ClamAV: solo archivos exactos, nunca su carpeta.
+    $ownSaved = $PKP::OwnExePath
+    try {
+        $PKP::OwnExePath = 'C:\Users\a\Downloads\cg\ClamGuard.exe'
+        Check 'Politica: el ClamGuard en marcha (ruta exacta) es critico' ($PKP::IsCriticalName('C:\Users\a\Downloads\cg\ClamGuard.exe'))
+        Check 'Politica: clamd.exe en una subcarpeta del ClamGuard en marcha se corta' ($PKP::Decide('C:\Users\a\Downloads\cg\sub\clamd.exe', 'Win.Trojan.X', $no, $no, $no) -eq $KD::Kill)
+        Check 'Politica: clamd.exe junto al ClamGuard en marcha se corta' ($PKP::Decide('C:\Users\a\Downloads\cg\clamd.exe', 'Win.Trojan.X', $no, $no, $no) -eq $KD::Kill)
+        Check 'Politica: ClamGuard.exe en una subcarpeta del ClamGuard en marcha se corta' ($PKP::Decide('C:\Users\a\Downloads\cg\sub\ClamGuard.exe', 'Win.Trojan.X', $no, $no, $no) -eq $KD::Kill)
+    } finally {
+        $PKP::OwnExePath = $ownSaved
+    }
+    Check 'Politica: clamd.exe en Program Files\ClamAV no se corta' ($PKP::Decide((Join-Path $env:ProgramFiles 'ClamAV\clamd.exe'), 'Win.Trojan.X', $no, $no, $no) -eq $KD::Protected)
+    Check 'Politica: clamd.exe en una subcarpeta de ClamAV se corta' ($PKP::Decide((Join-Path $env:ProgramFiles 'ClamAV\sub\clamd.exe'), 'Win.Trojan.X', $no, $no, $no) -eq $KD::Kill)
+    Check 'Politica: ClamGuard.exe en una subcarpeta de la instalacion se corta' ($PKP::Decide((Join-Path $env:ProgramFiles 'ClamGuard\sub\ClamGuard.exe'), 'Win.Trojan.X', $no, $no, $no) -eq $KD::Kill)
+    Check 'Politica: ClamAV configurado fuera de Program Files no protege' (-not $PKP::IsOwnBinary('C:\Users\a\x\clamd.exe', 'C:\Users\a\x') -and ($PKP::Decide('C:\Users\a\x\clamd.exe', 'Win.Trojan.X', $no, $no, $no) -eq $KD::Kill))
+    $cfgDir = Join-Path $work 'ClamAVcfg'; New-Item -ItemType Directory -Force $cfgDir | Out-Null
+    Check 'Politica: ClamAV configurado que existe pero fuera de Program Files no protege' (-not $PKP::IsOwnBinary((Join-Path $cfgDir 'clamd.exe'), $cfgDir))
+    Check 'Politica: ClamAV configurado que no existe no protege' (-not $PKP::IsOwnBinary((Join-Path $env:ProgramFiles 'NoExisteClamAV-cg\clamd.exe'), (Join-Path $env:ProgramFiles 'NoExisteClamAV-cg')))
+    Check 'Politica: ClamAV configurado en Program Files protege sus ejecutables' ($PKP::IsOwnBinary((Join-Path $env:ProgramFiles 'Common Files\clamscan.exe'), (Join-Path $env:ProgramFiles 'Common Files')))
     $thrower = [Func[string,bool]]{ param($s) throw 'falla' }
     Check 'Politica: si una comprobacion falla no se corta' ($PKP::Decide($evil, 'Win.Trojan.X', $thrower, $no, $no) -ne $KD::Kill)
 
@@ -6244,6 +6263,13 @@ public static class PkPred
     $k6 = New-Object PkKill
     $r6 = $PT::StopForDetection($evil, 'Win.Trojan.X', $src6, $k6.AsFunc(), $no, $no, $no)
     Check 'Corte: PID 4 o menor nunca se corta' ($k6.Killed.Count -eq 0 -and $r6.Protected -eq 1)
+
+    # El propio proceso (PID de quien corta): nunca.
+    $src6b = New-Object PkSource
+    $src6b.Images.Add([PkSource]::P($PID, $evil))
+    $k6b = New-Object PkKill
+    $r6b = $PT::StopForDetection($evil, 'Win.Trojan.X', $src6b, $k6b.AsFunc(), $no, $no, $no)
+    Check 'Corte: el propio proceso nunca se corta' ($k6b.Killed.Count -eq 0 -and $r6b.Protected -eq 1) ("{0}/{1}" -f $k6b.Killed.Count, $r6b.Protected)
 
     # Sin procesos.
     $k7 = New-Object PkKill

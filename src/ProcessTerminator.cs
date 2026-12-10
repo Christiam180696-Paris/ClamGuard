@@ -62,12 +62,20 @@ namespace ClamGuard
             }
         }
 
+        private static readonly string[] ClamAvExes = { "clamd.exe", "freshclam.exe", "clamscan.exe" };
+
+        /// <summary>
+        /// Ruta exacta del ClamGuard en marcha (sustituible en las pruebas). Por defecto, el
+        /// ensamblado de entrada; null si no lo hay.
+        /// </summary>
+        public static string OwnExePath = EntryExePath();
+
         /// <summary>
         /// True si el ejecutable es un proceso crítico del sistema, ClamGuard o ClamAV. Sin
         /// ruta basta el nombre (con o sin extensión). Con ruta, un nombre de Windows solo
-        /// cuenta bajo %WINDIR%\System32 o SysWOW64, y uno de ClamGuard o ClamAV solo en la
-        /// carpeta de instalación de ClamGuard, en la del propio ejecutable o en las de ClamAV:
-        /// un malware llamado lsass.exe en Temp sí se corta. Sin nombre cuenta como crítico.
+        /// cuenta directamente en %WINDIR%\System32 o SysWOW64, y uno de ClamGuard o ClamAV
+        /// solo si es uno de sus archivos exactos (<see cref="IsOwnBinary"/>): un malware
+        /// llamado lsass.exe o clamd.exe en otra carpeta sí se corta. Sin nombre es crítico.
         /// </summary>
         public static bool IsCriticalName(string image)
         {
@@ -90,16 +98,73 @@ namespace ClamGuard
                     if (IsDirectlyIn(trimmed, Path.Combine(windows, "SysWOW64"))) return true;
                     return false;
                 }
-                foreach (string dir in OwnDirectories())
-                {
-                    if (AppPaths.IsUnder(trimmed, dir)) return true;
-                }
-                return false;
+                return IsOwnBinary(trimmed, null);
             }
             catch
             {
                 return true;
             }
+        }
+
+        /// <summary>
+        /// True si la ruta es exactamente un ejecutable de ClamGuard o ClamAV: el ClamGuard en
+        /// marcha (<see cref="OwnExePath"/>), el instalado en %ProgramFiles%\ClamGuard, o
+        /// clamd/freshclam/clamscan directamente en una carpeta de ClamAV (las habituales y
+        /// <paramref name="configuredClamAvDir"/> si existe y está en Program Files). Nunca
+        /// subcarpetas.
+        /// </summary>
+        public static bool IsOwnBinary(string image, string configuredClamAvDir)
+        {
+            if (string.IsNullOrEmpty(image)) return false;
+            try
+            {
+                string full = Path.GetFullPath(image.Trim());
+                if (SamePath(full, OwnExePath)) return true;
+                if (SamePath(full, Deployment.InstalledExe)) return true;
+                string name = Path.GetFileName(full);
+                bool clamExe = false;
+                foreach (string exe in ClamAvExes)
+                {
+                    if (string.Equals(name, exe, StringComparison.OrdinalIgnoreCase)) clamExe = true;
+                }
+                if (!clamExe) return false;
+                List<string> dirs = new List<string>(AppPaths.ClamAvCandidates());
+                if (IsTrustedConfiguredDir(configuredClamAvDir)) dirs.Add(configuredClamAvDir);
+                foreach (string dir in dirs)
+                {
+                    if (!string.IsNullOrEmpty(dir) && IsDirectlyIn(full, dir)) return true;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Una carpeta de ClamAV de los ajustes solo cuenta si existe y está en Program Files.
+        private static bool IsTrustedConfiguredDir(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return false;
+            try
+            {
+                if (!Directory.Exists(dir)) return false;
+                string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                string pf64 = Environment.GetEnvironmentVariable("ProgramW6432");
+                return AppPaths.IsUnder(dir, pf) || AppPaths.IsUnder(dir, pf86) || AppPaths.IsUnder(dir, pf64);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool SamePath(string fullPath, string other)
+        {
+            if (string.IsNullOrEmpty(other)) return false;
+            try { return string.Equals(fullPath, Path.GetFullPath(other), StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
         }
 
         private static bool IsDirectlyIn(string path, string directory)
@@ -108,21 +173,17 @@ namespace ClamGuard
             return string.Equals(dir.TrimEnd('\\'), Path.GetFullPath(directory).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
         }
 
-        private static List<string> OwnDirectories()
+        private static string EntryExePath()
         {
-            List<string> dirs = new List<string>();
-            dirs.Add(Deployment.InstallDir);
             try
             {
                 System.Reflection.Assembly entry = System.Reflection.Assembly.GetEntryAssembly();
-                if (entry != null && !string.IsNullOrEmpty(entry.Location))
-                    dirs.Add(Path.GetDirectoryName(entry.Location));
+                if (entry != null && !string.IsNullOrEmpty(entry.Location)) return entry.Location;
             }
             catch
             {
             }
-            dirs.AddRange(AppPaths.ClamAvCandidates());
-            return dirs;
+            return null;
         }
     }
 
@@ -228,10 +289,10 @@ namespace ClamGuard
             try { settings = AppSettings.Load(); }
             catch { }
             string clamAvDir = settings == null ? null : settings.ClamAvDirectory;
-            // ClamAV en una carpeta configurada fuera de las habituales: también protegido.
+            // ClamAV de los ajustes (solo si existe y está en Program Files): también protegido.
             Func<string, bool> isProtected = delegate (string image)
             {
-                if (!string.IsNullOrEmpty(clamAvDir) && AppPaths.IsUnder(image, clamAvDir)) return true;
+                if (ProcessKillPolicy.IsOwnBinary(image, clamAvDir)) return true;
                 return IsMicrosoftProtected(image);
             };
             Func<string, bool> isAllowed = delegate (string image)
@@ -267,11 +328,13 @@ namespace ClamGuard
             List<int> stopped = new List<int>();
             List<string> failures = new List<string>();
             bool anyProtected = false;
+            int ownPid = CurrentPid();
             bool anySignedHeuristic = false;
             bool anyAllowed = false;
             foreach (ProcessIdentity p in targets)
             {
-                if (p.Pid <= 4)
+                // PID de sistema o el propio proceso que corta: nunca.
+                if (p.Pid <= 4 || p.Pid == ownPid)
                 {
                     report.Protected++;
                     anyProtected = true;
@@ -321,6 +384,18 @@ namespace ClamGuard
             if (failures.Count > 0) parts.Add(NoteFailed + string.Join("; ", failures.ToArray()));
             report.Note = string.Join(". ", parts.ToArray());
             return report;
+        }
+
+        private static int CurrentPid()
+        {
+            try
+            {
+                using (Process me = Process.GetCurrentProcess()) return me.Id;
+            }
+            catch
+            {
+                return -1;
+            }
         }
 
         private static void Collect(IList<ProcessIdentity> found, List<ProcessIdentity> targets, HashSet<int> seen)
