@@ -25,9 +25,15 @@ namespace ClamGuard
     /// </summary>
     public static class ProcessKillPolicy
     {
-        private static readonly HashSet<string> CriticalNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        // Procesos críticos de Windows: protegidos sin ruta o bajo System32/SysWOW64.
+        private static readonly HashSet<string> SystemNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "csrss", "wininit", "winlogon", "smss", "lsass", "services", "System", "Registry",
+            "csrss", "wininit", "winlogon", "smss", "lsass", "services", "System", "Registry"
+        };
+
+        // ClamGuard y ClamAV: protegidos sin ruta o en su carpeta de instalación.
+        private static readonly HashSet<string> OwnNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
             "ClamGuard", "clamd", "freshclam", "clamscan"
         };
 
@@ -57,23 +63,66 @@ namespace ClamGuard
         }
 
         /// <summary>
-        /// True si el nombre del ejecutable (con o sin ruta y extensión) es un proceso crítico
-        /// del sistema, ClamGuard o ClamAV. Sin nombre cuenta como crítico.
+        /// True si el ejecutable es un proceso crítico del sistema, ClamGuard o ClamAV. Sin
+        /// ruta basta el nombre (con o sin extensión). Con ruta, un nombre de Windows solo
+        /// cuenta bajo %WINDIR%\System32 o SysWOW64, y uno de ClamGuard o ClamAV solo en la
+        /// carpeta de instalación de ClamGuard, en la del propio ejecutable o en las de ClamAV:
+        /// un malware llamado lsass.exe en Temp sí se corta. Sin nombre cuenta como crítico.
         /// </summary>
         public static bool IsCriticalName(string image)
         {
             if (string.IsNullOrEmpty(image)) return true;
             try
             {
-                string name = Path.GetFileName(image.Trim());
+                string trimmed = image.Trim();
+                string name = Path.GetFileName(trimmed);
                 if (string.IsNullOrEmpty(name)) return true;
-                if (CriticalNames.Contains(name)) return true;
-                return CriticalNames.Contains(Path.GetFileNameWithoutExtension(name));
+                string bare = Path.GetFileNameWithoutExtension(name);
+                bool system = SystemNames.Contains(name) || SystemNames.Contains(bare);
+                bool own = OwnNames.Contains(name) || OwnNames.Contains(bare);
+                if (!system && !own) return false;
+                // Sin carpeta (System, Registry o un nombre suelto): crítico.
+                if (string.IsNullOrEmpty(Path.GetDirectoryName(trimmed))) return true;
+                if (system)
+                {
+                    string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                    if (IsDirectlyIn(trimmed, Path.Combine(windows, "System32"))) return true;
+                    if (IsDirectlyIn(trimmed, Path.Combine(windows, "SysWOW64"))) return true;
+                    return false;
+                }
+                foreach (string dir in OwnDirectories())
+                {
+                    if (AppPaths.IsUnder(trimmed, dir)) return true;
+                }
+                return false;
             }
             catch
             {
                 return true;
             }
+        }
+
+        private static bool IsDirectlyIn(string path, string directory)
+        {
+            string dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            return string.Equals(dir.TrimEnd('\\'), Path.GetFullPath(directory).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static List<string> OwnDirectories()
+        {
+            List<string> dirs = new List<string>();
+            dirs.Add(Deployment.InstallDir);
+            try
+            {
+                System.Reflection.Assembly entry = System.Reflection.Assembly.GetEntryAssembly();
+                if (entry != null && !string.IsNullOrEmpty(entry.Location))
+                    dirs.Add(Path.GetDirectoryName(entry.Location));
+            }
+            catch
+            {
+            }
+            dirs.AddRange(AppPaths.ClamAvCandidates());
+            return dirs;
         }
     }
 
@@ -166,6 +215,8 @@ namespace ClamGuard
         public const string NoteStopped = "Proceso detenido";
         public const string NoteProtected = "No se ha detenido: protegido";
         public const string NoteFailed = "No se pudo detener: ";
+        public const string NoteSignedHeuristic = "No se ha detenido: detección heurística en un programa firmado";
+        public const string NoteAllowed = "No se ha detenido: archivo permitido";
         private const string StillRunningReason = "el proceso sigue en marcha";
 
         private static readonly string[] ModuleExtensions = { ".dll", ".ocx", ".cpl" };
@@ -176,6 +227,13 @@ namespace ClamGuard
             AppSettings settings = null;
             try { settings = AppSettings.Load(); }
             catch { }
+            string clamAvDir = settings == null ? null : settings.ClamAvDirectory;
+            // ClamAV en una carpeta configurada fuera de las habituales: también protegido.
+            Func<string, bool> isProtected = delegate (string image)
+            {
+                if (!string.IsNullOrEmpty(clamAvDir) && AppPaths.IsUnder(image, clamAvDir)) return true;
+                return IsMicrosoftProtected(image);
+            };
             Func<string, bool> isAllowed = delegate (string image)
             {
                 string sha;
@@ -183,7 +241,7 @@ namespace ClamGuard
                 return settings != null && settings.IsUserExcluded(image);
             };
             return StopForDetection(path, signature, new SystemProcessSource(), KillReal,
-                IsMicrosoftProtected, HasValidSignature, isAllowed);
+                isProtected, HasValidSignature, isAllowed);
         }
 
         public static KillReport StopForDetection(string path, string signature, IProcessSource source,
@@ -208,17 +266,25 @@ namespace ClamGuard
 
             List<int> stopped = new List<int>();
             List<string> failures = new List<string>();
+            bool anyProtected = false;
+            bool anySignedHeuristic = false;
+            bool anyAllowed = false;
             foreach (ProcessIdentity p in targets)
             {
                 if (p.Pid <= 4)
                 {
                     report.Protected++;
+                    anyProtected = true;
                     continue;
                 }
                 KillDecision decision = ProcessKillPolicy.Decide(p.Image, signature, isMicrosoftProtected, hasValidSignature, isAllowed);
                 if (decision != KillDecision.Kill)
                 {
+                    // Protected cuenta todo lo que no se corta; la nota dice por qué.
                     report.Protected++;
+                    if (decision == KillDecision.SignedHeuristic) anySignedHeuristic = true;
+                    else if (decision == KillDecision.Allowed) anyAllowed = true;
+                    else anyProtected = true;
                     continue;
                 }
                 KillOutcome outcome;
@@ -249,7 +315,9 @@ namespace ClamGuard
                 foreach (int pid in stopped) pids.Add(pid.ToString());
                 parts.Add(NoteStopped + " (PID " + string.Join(", ", pids.ToArray()) + ")");
             }
-            if (report.Protected > 0) parts.Add(NoteProtected);
+            if (anyProtected) parts.Add(NoteProtected);
+            if (anySignedHeuristic) parts.Add(NoteSignedHeuristic);
+            if (anyAllowed) parts.Add(NoteAllowed);
             if (failures.Count > 0) parts.Add(NoteFailed + string.Join("; ", failures.ToArray()));
             report.Note = string.Join(". ", parts.ToArray());
             return report;

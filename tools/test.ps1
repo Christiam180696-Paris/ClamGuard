@@ -6173,6 +6173,14 @@ public static class PkPred
     $notCrit = @($crit | Where-Object { -not $PKP::IsCriticalName($_) })
     Check 'Politica: nombres criticos, ClamGuard y ClamAV' ($notCrit.Count -eq 0) ($notCrit -join ',')
     Check 'Politica: un nombre cualquiera no es critico' (-not $PKP::IsCriticalName($evil) -and -not $PKP::IsCriticalName('notepad.exe'))
+    # Con ruta, los nombres criticos solo cuentan en su carpeta.
+    Check 'Politica: lsass.exe en Temp se corta' ($PKP::Decide('C:\Users\a\AppData\Local\Temp\lsass.exe', 'Win.Trojan.X', $no, $no, $no) -eq $KD::Kill)
+    Check 'Politica: lsass.exe en System32 no se corta' ($PKP::Decide((Join-Path $env:WINDIR 'System32\lsass.exe'), 'Win.Trojan.X', $no, $no, $no) -eq $KD::Protected)
+    Check 'Politica: csrss.exe en SysWOW64 es critico' ($PKP::IsCriticalName((Join-Path $env:WINDIR 'SysWOW64\csrss.exe')))
+    Check 'Politica: csrss.exe en una subcarpeta de System32 no es critico' (-not $PKP::IsCriticalName((Join-Path $env:WINDIR 'System32\Tasks\csrss.exe')))
+    Check 'Politica: clamd.exe en Descargas se corta' ($PKP::Decide('C:\Users\a\Downloads\clamd.exe', 'Win.Trojan.X', $no, $no, $no) -eq $KD::Kill)
+    Check 'Politica: ClamGuard.exe en su carpeta de instalacion es critico' ($PKP::IsCriticalName((Join-Path $env:ProgramFiles 'ClamGuard\ClamGuard.exe')))
+    Check 'Politica: ClamGuard.exe en Temp no es critico' (-not $PKP::IsCriticalName('C:\Users\a\AppData\Local\Temp\ClamGuard.exe'))
     $thrower = [Func[string,bool]]{ param($s) throw 'falla' }
     Check 'Politica: si una comprobacion falla no se corta' ($PKP::Decide($evil, 'Win.Trojan.X', $thrower, $no, $no) -ne $KD::Kill)
 
@@ -6210,6 +6218,13 @@ public static class PkPred
     $k3 = New-Object PkKill
     $r3 = $PT::StopForDetection($signedApp, 'Heuristics.Encrypted.Zip', $src3, $k3.AsFunc(), $no, $yes, $no)
     Check 'Corte: programa firmado con heuristica no se cierra' ($k3.Killed.Count -eq 0 -and $r3.Stopped -eq 0 -and $r3.Protected -eq 1) ("{0}/{1}" -f $k3.Killed.Count, $r3.Protected)
+    Check 'Corte: la nota explica la heuristica en un programa firmado' ($r3.Note -eq [ClamGuard.ProcessTerminator]::NoteSignedHeuristic -and $r3.Note -like '*detecci?n heur?stica en un programa firmado*') $r3.Note
+
+    # Archivo permitido: no se corta y la nota lo dice.
+    $k3b = New-Object PkKill
+    $r3b = $PT::StopForDetection($signedApp, 'Win.Trojan.X', $src3, $k3b.AsFunc(), $no, $no, $yes)
+    Check 'Corte: archivo permitido no se corta' ($k3b.Killed.Count -eq 0 -and $r3b.Protected -eq 1 -and $r3b.Stopped -eq 0) ("{0}/{1}" -f $k3b.Killed.Count, $r3b.Protected)
+    Check 'Corte: la nota dice archivo permitido' ($r3b.Note -eq [ClamGuard.ProcessTerminator]::NoteAllowed -and $r3b.Note -like '*archivo permitido*' -and $r3b.Note -notlike '*protegido*') $r3b.Note
 
     # PID reutilizado: kill devuelve NotVerified.
     $src4 = New-Object PkSource
