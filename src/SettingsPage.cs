@@ -55,6 +55,7 @@ namespace ClamGuard
         private TextBox _txtClamDir;
         private Label _lblEngineInfo;
         private ToggleSwitch _tglOnAccess;
+        private ToggleSwitch _tglProcessStart;
         private ToggleSwitch _tglRemovable;
         private WheelSafeNumericUpDown _numMaxFile;
         private ComboBox _cboAction;
@@ -183,6 +184,18 @@ namespace ClamGuard
 
         // Tambien para pruebas
         public ToggleSwitch ExtendedPathsToggle { get { return _tglExtendedPaths; } }
+
+        // Tambien para pruebas
+        public ToggleSwitch OnAccessToggle { get { return _tglOnAccess; } }
+
+        // Tambien para pruebas
+        public ToggleSwitch ProcessStartToggle { get { return _tglProcessStart; } }
+
+        /// <summary>El análisis al arrancar solo se puede cambiar con la protección al acceder activa.</summary>
+        private void UpdateProcessStartEnabled()
+        {
+            if (_tglProcessStart != null && _tglOnAccess != null) _tglProcessStart.Enabled = _tglOnAccess.Checked;
+        }
 
         // Tambien para pruebas
         public RoundedButton SaveButton { get { return _save; } }
@@ -423,6 +436,12 @@ namespace ClamGuard
             _tglOnAccess = NewToggle();
             AddRow(card, new SettingRow("Analizar archivos nuevos o modificados en tiempo real",
                 "Requiere el servicio residente.", _tglOnAccess));
+
+            // Depende de la protección al acceder: sin ella se desactiva (conserva su valor).
+            _tglProcessStart = NewToggle();
+            AddRow(card, new SettingRow("Analizar los programas al arrancarlos",
+                ProcessStartWatcher.SettingDescription, _tglProcessStart));
+            _tglOnAccess.CheckedChanged += delegate { UpdateProcessStartEnabled(); };
 
             _tglRemovable = NewToggle();
             AddRow(card, new SettingRow("Analizar unidades extraíbles (USB) al conectarlas.", string.Empty, _tglRemovable));
@@ -853,6 +872,8 @@ namespace ClamGuard
             {
                 _txtClamDir.Text = s.ClamAvDirectory ?? string.Empty;
                 _tglOnAccess.Checked = s.OnAccessEnabled;
+                _tglProcessStart.Checked = s.ScanOnProcessStart;
+                UpdateProcessStartEnabled();
                 _tglRemovable.Checked = s.ScanRemovableDrives;
                 SetNumber(_numMaxFile, s.MaxScanFileSizeMB);
                 _cboAction.SelectedIndex = s.IsDeletePolicy ? 1 : 0;
@@ -893,6 +914,7 @@ namespace ClamGuard
             Action<object> add = delegate(object value) { sb.Append(value).Append('\u0001'); };
             add(_txtClamDir.Text);
             add(_tglOnAccess.Checked);
+            add(_tglProcessStart.Checked);
             add(_tglRemovable.Checked);
             add(_numMaxFile.PendingValue);
             add(_cboAction.SelectedIndex);
@@ -1060,6 +1082,7 @@ namespace ClamGuard
             _settings.MonitorPaths = CollectList(_lstMonitor);
             _settings.QuickScanPaths = CollectList(_lstQuick);
             _settings.OnAccessEnabled = _tglOnAccess.Checked;
+            _settings.ScanOnProcessStart = _tglProcessStart.Checked;
             _settings.ScanRemovableDrives = _tglRemovable.Checked;
             _settings.MaxScanFileSizeMB = (int)_numMaxFile.Value;
             _settings.QuarantineAction = _cboAction.SelectedIndex == 1 ? "delete" : "quarantine";

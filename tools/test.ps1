@@ -7061,6 +7061,298 @@ public class RvStops
     if (Test-Path $rvDir) { Remove-Item $rvDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+Section 'Proteccion: analizar los programas al arrancar'
+$psDb = Join-Path ([IO.Path]::GetTempPath()) ('ClamGuardTest-psdb-' + [Guid]::NewGuid().ToString('N'))
+$psWatcher = $null
+$psForm = $null
+try {
+Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Threading;
+public class PsFakeSource : ClamGuard.IProcessStartSource, ClamGuard.IProcessStartSourceFault
+{
+    public event Action<int, string> Started;
+    public event Action<string> Faulted;
+    public int StartCalls;
+    public int StopCalls;
+    public int FailFirst;
+    public void Start()
+    {
+        int n = Interlocked.Increment(ref StartCalls);
+        if (n <= FailFirst) throw new InvalidOperationException("WMI no responde");
+    }
+    public void Stop() { Interlocked.Increment(ref StopCalls); }
+    public void Raise(int pid, string commandLine) { if (Started != null) Started(pid, commandLine); }
+    public void Fault(string message) { if (Faulted != null) Faulted(message); }
+}
+public class PsFake
+{
+    public Dictionary<int, string> Images = new Dictionary<int, string>();
+    public Dictionary<string, string> Infected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, long> Ticks = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> Allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> Missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public List<string> Scanned = new List<string>();
+    public List<string> Threats = new List<string>();
+    public List<TimeSpan> Delays = new List<TimeSpan>();
+    public List<string> Logs = new List<string>();
+    public int TrustCalls;
+    public bool ThrowOnImage;
+    public bool ThrowOnScan;
+    public DateTime Now = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
+
+    public string ImageOf(int pid)
+    {
+        if (ThrowOnImage) throw new InvalidOperationException("imagen");
+        string image;
+        return Images.TryGetValue(pid, out image) ? image : null;
+    }
+    public ClamGuard.ClamdScanResult Scan(string path)
+    {
+        lock (Scanned) Scanned.Add(path);
+        if (ThrowOnScan) throw new InvalidOperationException("clamd");
+        string sig;
+        if (Infected.TryGetValue(path, out sig))
+        {
+            ClamGuard.ClamdScanResult r = new ClamGuard.ClamdScanResult();
+            r.Infected = true;
+            r.Signature = sig;
+            return r;
+        }
+        return ClamGuard.ClamdScanResult.CleanResult();
+    }
+    public bool Trusted(string path)
+    {
+        Interlocked.Increment(ref TrustCalls);
+        return path != null && path.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase);
+    }
+    public bool IsAllowed(string path) { return Allowed.Contains(path); }
+    public void OnThreat(string path, string signature) { lock (Threats) Threats.Add(path + "|" + signature); }
+    public string StampOf(string path)
+    {
+        if (Missing.Contains(path)) return null;
+        long t;
+        if (!Ticks.TryGetValue(path, out t)) t = 1;
+        return "100|" + t;
+    }
+    public bool Delay(TimeSpan t) { lock (Delays) Delays.Add(t); return false; }
+    public void Log(ClamGuard.LogLevel level, string message) { lock (Logs) Logs.Add(message); }
+
+    public ClamGuard.ProcessStartWatcher New(ClamGuard.IProcessStartSource source)
+    {
+        ClamGuard.ProcessStartWatcher w = new ClamGuard.ProcessStartWatcher(source, ImageOf, Scan, Trusted, IsAllowed, OnThreat,
+            delegate { return Now; });
+        w.StampOf = StampOf;
+        w.Delay = Delay;
+        w.Log = Log;
+        return w;
+    }
+}
+"@
+    $psSrc = New-Object PsFakeSource
+    $psF = New-Object PsFake
+    $w = $psF.New($psSrc)
+    $dl = 'C:\Users\a\Downloads\x.exe'
+    $psF.Images[10] = 'C:\Windows\System32\notepad.exe'
+    $psF.Images[11] = $dl
+    $psF.Images[12] = 'C:\Users\a\Downloads\bad.exe'
+    $psF.Images[13] = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+    $psF.Images[14] = 'C:\Windows\System32\svchost.exe'
+    $psF.Images[15] = 'C:\Users\a\Downloads\cmd.exe'
+    $psF.Images[16] = 'C:\Users\a\Downloads\permitido.exe'
+    $psF.Images[17] = 'C:\Users\a\Downloads\grande.exe'
+    $psF.Infected['C:\Users\a\Downloads\bad.exe'] = 'Win.Trojan.Test'
+    $psF.Infected['C:\Users\a\Downloads\grande.exe'] = 'Heuristics.Limits.Exceeded.MaxFileSize'
+    $psF.Infected['C:\Users\a\Downloads\cmd.exe'] = 'Win.Trojan.FakeCmd'
+    $psF.Allowed.Add('C:\Users\a\Downloads\permitido.exe') | Out-Null
+
+    $w.Handle(10, 'notepad.exe')
+    Check 'Al arrancar: un programa de Microsoft no se analiza' ($psF.Scanned.Count -eq 0) ($psF.Scanned -join ',')
+
+    $w.Handle(11, '"C:\Users\a\Downloads\x.exe"')
+    $w.Handle(11, '"C:\Users\a\Downloads\x.exe"')
+    Check 'Al arrancar: un programa de Descargas limpio se analiza una sola vez' (($psF.Scanned -join ',') -eq $dl -and $w.CacheCount -eq 1) ("analizados=" + ($psF.Scanned -join ',') + " cache=" + $w.CacheCount)
+
+    $psF.Ticks[$dl] = 2
+    $w.Handle(11, $dl)
+    Check 'Al arrancar: el mismo archivo con otra fecha se vuelve a analizar' ($psF.Scanned.Count -eq 2) ($psF.Scanned -join ',')
+
+    $w.Handle(12, 'bad.exe')
+    Check 'Al arrancar: un programa infectado llama a onThreat con ruta y firma' (($psF.Threats -join ',') -eq 'C:\Users\a\Downloads\bad.exe|Win.Trojan.Test') ($psF.Threats -join ',')
+
+    $psF.Scanned.Clear(); $psF.Threats.Clear()
+    $w.Handle(13, 'powershell.exe -File C:\t\a.ps1')
+    Check 'Al arrancar: powershell -File analiza el script, no powershell.exe' (($psF.Scanned -join ',') -eq 'C:\t\a.ps1') ($psF.Scanned -join ',')
+
+    $psF.Scanned.Clear()
+    $psF.Infected['C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'] = 'Win.Trojan.NoDeberia'
+    $w.Handle(13, 'powershell -enc AAA')
+    Check 'Al arrancar: powershell -enc no se analiza ni se corta' ($psF.Scanned.Count -eq 0 -and $psF.Threats.Count -eq 0) ("analizados=" + ($psF.Scanned -join ',') + " amenazas=" + ($psF.Threats -join ','))
+    $w.Handle(13, $null)
+    Check 'Al arrancar: un lanzador sin linea de comandos no se analiza' ($psF.Scanned.Count -eq 0 -and $psF.Threats.Count -eq 0)
+    $w.Handle(13, 'powershell.exe -File a.ps1')
+    Check 'Al arrancar: una carga util relativa no se adivina' ($psF.Scanned.Count -eq 0 -and $psF.Threats.Count -eq 0) ($psF.Scanned -join ',')
+
+    $w.Handle(15, '"C:\Users\a\Downloads\cmd.exe" /c echo')
+    Check 'Al arrancar: un cmd.exe falso fuera de Windows se analiza como programa' (($psF.Scanned -join ',') -eq 'C:\Users\a\Downloads\cmd.exe' -and ($psF.Threats -join ',') -eq 'C:\Users\a\Downloads\cmd.exe|Win.Trojan.FakeCmd') ("analizados=" + ($psF.Scanned -join ',') + " amenazas=" + ($psF.Threats -join ','))
+
+    # Review Focus 2: arranque en rafaga de procesos de Microsoft.
+    $psF.Scanned.Clear(); $psF.Threats.Clear()
+    $trustBefore = $psF.TrustCalls
+    for ($i = 0; $i -lt 300; $i++) { $w.Handle(14, 'C:\Windows\System32\svchost.exe -k netsvcs') }
+    Check 'Al arrancar: 300 arranques de svchost.exe no hacen ningun analisis' ($psF.Scanned.Count -eq 0) ($psF.Scanned.Count)
+    Check 'Al arrancar: la firma de Microsoft se comprueba una vez (cache)' (($psF.TrustCalls - $trustBefore) -eq 1) ($psF.TrustCalls - $trustBefore)
+
+    $psF.Scanned.Clear()
+    $w.Handle(16, 'permitido.exe')
+    Check 'Al arrancar: lo permitido o excluido por el usuario no se analiza' ($psF.Scanned.Count -eq 0)
+
+    $w.Handle(17, 'grande.exe')
+    Check 'Al arrancar: un analisis que supera los limites no es una amenaza' ($psF.Threats.Count -eq 0) ($psF.Threats -join ',')
+
+    $psF.Scanned.Clear()
+    $w.Handle(99, 'ya-termino.exe')
+    Check 'Al arrancar: un proceso que ya termino se ignora sin error' ($psF.Scanned.Count -eq 0)
+    $psF.Missing.Add('C:\Users\a\Downloads\borrado.exe') | Out-Null
+    $psF.Images[18] = 'C:\Users\a\Downloads\borrado.exe'
+    $w.Handle(18, 'borrado.exe')
+    Check 'Al arrancar: un ejecutable que ya no existe no se analiza' ($psF.Scanned.Count -eq 0)
+
+    $psF.Scanned.Clear()
+    $w.Handle(11, $dl)
+    $cachedSkip = ($psF.Scanned.Count -eq 0)
+    $w.InvalidateCache()
+    $w.Handle(11, $dl)
+    Check 'Al arrancar: InvalidateCache hace que el siguiente arranque vuelva a analizar' ($cachedSkip -and $psF.Scanned.Count -eq 1 -and $w.CacheCount -eq 1) ("antes=" + $cachedSkip + " analizados=" + $psF.Scanned.Count + " cache=" + $w.CacheCount)
+
+    # Limite de 5000 entradas: al llenarse se vacia entera.
+    $w.InvalidateCache()
+    for ($i = 0; $i -lt 5000; $i++) { $psF.Images[1000 + $i] = 'C:\Users\a\Downloads\f' + $i + '.exe'; $w.Handle(1000 + $i, $null) }
+    $full = $w.CacheCount
+    $psF.Images[7000] = 'C:\Users\a\Downloads\extra.exe'
+    $w.Handle(7000, $null)
+    Check 'Al arrancar: la cache llega a 5000 y al llenarse se vacia entera' ($full -eq 5000 -and $w.CacheCount -eq 1) ("lleno=" + $full + " despues=" + $w.CacheCount)
+
+    # Las excepciones no salen del manejador.
+    $psF.ThrowOnScan = $true
+    $okScan = $true
+    try { $w.Handle(12, 'bad.exe'); $psF.Ticks['C:\Users\a\Downloads\bad.exe'] = 5; $w.Handle(12, 'bad.exe') } catch { $okScan = $false }
+    $psF.ThrowOnScan = $false
+    Check 'Al arrancar: un fallo del analisis no sale de Handle' $okScan
+
+    $psWatcher = $psF.New($psSrc)
+    $psWatcher.Start()
+    $okRaise = $true
+    try {
+        $psF.ThrowOnImage = $true
+        $psSrc.Raise(12, 'bad.exe')
+        $psF.ThrowOnImage = $false
+        $psF.ThrowOnScan = $true
+        $psF.Ticks['C:\Users\a\Downloads\bad.exe'] = 6
+        $psSrc.Raise(12, 'bad.exe')
+    } catch { $okRaise = $false }
+    $psF.ThrowOnScan = $false
+    $idle1 = $psWatcher.WaitIdle(5000)
+    $psF.Threats.Clear()
+    $psF.Ticks['C:\Users\a\Downloads\bad.exe'] = 7
+    $psSrc.Raise(12, 'bad.exe')
+    $idle2 = $psWatcher.WaitIdle(5000)
+    Check 'Al arrancar: una excepcion en Started no se propaga a la fuente' ($okRaise -and $idle1)
+    Check 'Al arrancar: tras un fallo, el siguiente arranque se sigue analizando en segundo plano' ($idle2 -and ($psF.Threats -join ',') -eq 'C:\Users\a\Downloads\bad.exe|Win.Trojan.Test') ($psF.Threats -join ',')
+    $psWatcher.Stop()
+    $psWatcher = $null
+
+    # Reintentos de la suscripcion: 30 s, 2 min, 10 min y despues cada 10 min.
+    $PSW = [ClamGuard.ProcessStartWatcher]
+    $exp = @(30, 120, 600, 600, 600)
+    $got = @(0..4 | ForEach-Object { [int]$PSW::RetryDelay($_).TotalSeconds })
+    Check 'Al arrancar: esperas de los reintentos 30 s, 2 min, 10 min, 10 min...' (($got -join ',') -eq ($exp -join ',')) ($got -join ',')
+    $rSrc = New-Object PsFakeSource
+    $rSrc.FailFirst = 3
+    $rF = New-Object PsFake
+    $psWatcher = $rF.New($rSrc)
+    $psWatcher.Start()
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ($rSrc.StartCalls -lt 4 -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+    Start-Sleep -Milliseconds 100
+    $delaysText = (@($rF.Delays | ForEach-Object { [int]$_.TotalSeconds }) -join ',')
+    $failLogs = @($rF.Logs | Where-Object { $_ -like '*WMI no responde*' })
+    Check 'Al arrancar: la suscripcion fallida se reintenta con espera creciente' ($rSrc.StartCalls -eq 4 -and $delaysText -eq '30,120,600') ("intentos=" + $rSrc.StartCalls + " esperas=" + $delaysText)
+    Check 'Al arrancar: un registro por intento fallido' ($failLogs.Count -eq 3) ($rF.Logs -join ' / ')
+    $rSrc.Fault('suscripcion caida')
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ($rSrc.StartCalls -lt 5 -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+    Check 'Al arrancar: si la suscripcion se cae se vuelve a suscribir' ($rSrc.StartCalls -eq 5 -and @($rF.Logs | Where-Object { $_ -like '*suscripcion caida*' }).Count -eq 1) ("intentos=" + $rSrc.StartCalls + " " + ($rF.Logs -join ' / '))
+    $psWatcher.Stop()
+    Check 'Al arrancar: Stop detiene la fuente' ($rSrc.StopCalls -ge 1 -and -not $psWatcher.IsRunning)
+    $psWatcher = $null
+
+    # Cambio de firmas: la marca de la base de datos cambia.
+    New-Item -ItemType Directory -Path $psDb -Force | Out-Null
+    $dbFile = Join-Path $psDb 'daily.cvd'
+    [IO.File]::WriteAllText($dbFile, 'uno')
+    $st1 = $PSW::DatabaseStamp($psDb)
+    [IO.File]::WriteAllText($dbFile, 'uno-dos')
+    [IO.File]::SetLastWriteTimeUtc($dbFile, [DateTime]::UtcNow.AddMinutes(1))
+    $st2 = $PSW::DatabaseStamp($psDb)
+    Check 'Al arrancar: la marca de las firmas cambia al actualizarse' ($st1 -ne $st2 -and $PSW::DatabaseStamp($psDb) -eq $st2)
+
+    # Ajustes.
+    $defaults = New-Object ClamGuard.AppSettings
+    Check 'Al arrancar: activado por defecto' ($defaults.ScanOnProcessStart)
+    $sj = Join-Path $env:CLAMGUARD_DATA 'settings.json'
+    $sjBackup = [IO.File]::ReadAllText($sj)
+    try {
+        $legacy = $sjBackup -replace '"ScanOnProcessStart"\s*:\s*(true|false)\s*,?', ''
+        [IO.File]::WriteAllText($sj, $legacy)
+        $mig = [ClamGuard.AppSettings]::Load()
+        Check 'Al arrancar: migracion, true si falta en settings.json' ($mig.ScanOnProcessStart -and $legacy -notmatch 'ScanOnProcessStart')
+        $mig.ScanOnProcessStart = $false
+        $mig.Save()
+        Check 'Al arrancar: Ajustes guarda y lee ScanOnProcessStart' (-not ([ClamGuard.AppSettings]::Load()).ScanOnProcessStart)
+    } finally {
+        [IO.File]::WriteAllText($sj, $sjBackup)
+    }
+
+    # Interruptor en la pagina Ajustes.
+    $cgSettings = [ClamGuard.AppSettings]::Load()
+    $cgSettings.OnAccessEnabled = $true
+    $cgSettings.ScanOnProcessStart = $true
+    $cgSettings.Save()
+    $pairPs = New-SettingsTestPage
+    $psForm = $pairPs[0]; $psPage = $pairPs[1]
+    $tgl = $psPage.ProcessStartToggle
+    Check 'Ajustes: interruptor de analizar al arrancar, cargado y activo' ($tgl -ne $null -and $tgl.Checked -and $tgl.Enabled)
+    $psPage.OnAccessToggle.Toggle()
+    Check 'Ajustes: sin proteccion en tiempo real el interruptor se desactiva' (-not $tgl.Enabled)
+    $psPage.OnAccessToggle.Toggle()
+    Check 'Ajustes: con proteccion en tiempo real vuelve a estar activo' ($tgl.Enabled)
+    $tgl.Toggle()
+    $savedPs = $psPage.TrySave()
+    Check 'Ajustes: guardar el interruptor persiste ScanOnProcessStart' ($savedPs -and -not ([ClamGuard.AppSettings]::Load()).ScanOnProcessStart)
+    $labelEs = 'Analizar los programas al arrancarlos'
+    $cgSettings.ScanOnProcessStart = $true
+    $cgSettings.Save()
+
+    # Ingles.
+    [ClamGuard.L10n]::Load('en')
+    $enLabel = [ClamGuard.L10n]::Tr($labelEs)
+    $descEs = [ClamGuard.ProcessStartWatcher]::SettingDescription
+    $enDesc = [ClamGuard.L10n]::Tr($descEs)
+    $evEs = [ClamGuard.ProcessStartWatcher]::StoppedEventPrefix + 'C:\x\malo.exe'
+    $enEv = [ClamGuard.L10n]::Tr($evEs)
+    [ClamGuard.L10n]::Load('es-ES')
+    Check 'Al arrancar: textos en ingles' ($enLabel -eq 'Scan programs when they start' -and $enDesc -ne $descEs -and $enEv -eq 'Malicious program stopped: C:\x\malo.exe') ($enLabel + ' / ' + $enDesc + ' / ' + $enEv)
+} catch {
+    Check 'Al arrancar: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($psWatcher -ne $null) { try { $psWatcher.Stop() } catch { } }
+    if ($psForm -ne $null) { try { $psForm.Dispose() } catch { } }
+    try { [ClamGuard.L10n]::Load('es-ES') } catch { }
+    if (Test-Path $psDb) { Remove-Item $psDb -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

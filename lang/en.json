@@ -1368,5 +1368,9 @@
   " archivo(s) están en uso y se pondrán en cuarentena al reiniciar.": " file(s) are in use and will be quarantined on restart.",
   " archivo(s) están en uso y se eliminarán al reiniciar.": " file(s) are in use and will be deleted on restart.",
   "El archivo está en uso; se pondrá en cuarentena al reiniciar: ": "The file is in use; it will be quarantined on restart: ",
-  "Corte de procesos (": "Stopping processes ("
+  "Corte de procesos (": "Stopping processes (",
+  "Analizar los programas al arrancarlos": "Scan programs when they start",
+  "Analiza cada programa (o el script que ejecuta) al abrirse. Se salta lo firmado por Microsoft y lo ya analizado sin cambios. Requiere el análisis en tiempo real.": "Scans each program (or the script it runs) when it opens. Skips what is signed by Microsoft and what was already scanned and has not changed. Requires real-time scanning.",
+  "Programa malicioso detenido: ": "Malicious program stopped: ",
+  "AMENAZA al arrancar: ": "THREAT at program start: "
 }

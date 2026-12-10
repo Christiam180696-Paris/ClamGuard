@@ -53,6 +53,8 @@ namespace ClamGuard
         [DataMember(Order = 26)] public bool AntiRansomwareEnabled;
         /// <summary>Vigilar también AppData, Inicio, la raíz de ProgramData y los adjuntos de Outlook.</summary>
         [DataMember(Order = 27)] public bool MonitorExtendedPaths;
+        /// <summary>Analizar los programas al arrancar (requiere la protección al acceder). Si falta: true.</summary>
+        [DataMember(Order = 28)] public bool ScanOnProcessStart;
 
         public const int CurrentSettingsVersion = 3;
 
@@ -83,6 +85,7 @@ namespace ClamGuard
             MonitorAllProfiles = true;
             AntiRansomwareEnabled = true;
             MonitorExtendedPaths = true;
+            ScanOnProcessStart = true;
         }
 
         [OnDeserializing]

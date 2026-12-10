@@ -26,6 +26,10 @@ namespace ClamGuard
         private UpdaterLoop _updater;
         private ScheduledScanLoop _scheduled;
         private StartupMonitor _startup;
+        // Análisis de los programas al arrancar (lo crea y lo para el supervisor).
+        private readonly object _processStartSync = new object();
+        private ProcessStartWatcher _processStart;
+        private long _processStartStamp;
         private Thread _supervisor;
         private Thread _ransomwareRoots;
         // Copia de la configuración propia del anti-ransomware: se recarga en su hilo, sin
@@ -208,6 +212,7 @@ namespace ClamGuard
                     ReloadSettingsIfChanged();
 
                     AppSettings settings = CurrentSettings;
+                    UpdateProcessStartWatcher(settings);
                     if (settings.OnAccessEnabled)
                     {
                         if (!_monitor.IsRunning && running) _monitor.Start();
@@ -228,6 +233,60 @@ namespace ClamGuard
             }
 
             AppLog.Info("Supervisor detenido.");
+        }
+
+        /// <summary>
+        /// Arranca o para el análisis de los programas al arrancar según los ajustes (requiere
+        /// la protección al acceder) y vacía su caché cuando cambian las firmas (la marca de la
+        /// carpeta de la base de datos, como la caché del residente). Nunca lanza.
+        /// </summary>
+        private void UpdateProcessStartWatcher(AppSettings settings)
+        {
+            try
+            {
+                lock (_processStartSync)
+                {
+                    bool wanted = settings != null && settings.OnAccessEnabled && settings.ScanOnProcessStart
+                        && _stop != null && !_stop.IsCancellationRequested;
+                    if (wanted && _processStart == null)
+                    {
+                        _processStartStamp = ProcessStartWatcher.DatabaseStamp(AppPaths.DatabaseDir);
+                        _processStart = ProcessStartWatcher.CreateDefault(delegate { return CurrentSettings; });
+                        _processStart.Start();
+                        AppLog.Info("Análisis de los programas al arrancar activado.");
+                    }
+                    else if (!wanted && _processStart != null)
+                    {
+                        _processStart.Stop();
+                        _processStart = null;
+                        AppLog.Info("Análisis de los programas al arrancar detenido por configuración.");
+                    }
+                    if (_processStart != null)
+                    {
+                        long stamp = ProcessStartWatcher.DatabaseStamp(AppPaths.DatabaseDir);
+                        if (stamp != _processStartStamp)
+                        {
+                            _processStartStamp = stamp;
+                            _processStart.InvalidateCache();
+                            AppLog.Info("Firmas actualizadas: los programas se volverán a analizar al arrancar.");
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Análisis al arrancar: " + ex.Message);
+            }
+        }
+
+        private void StopProcessStartWatcher()
+        {
+            lock (_processStartSync)
+            {
+                if (_processStart == null) return;
+                _processStart.Stop();
+                _processStart = null;
+            }
         }
 
         /// <summary>Reintenta la cuarentena pendiente. Nunca lanza.</summary>
@@ -389,6 +448,7 @@ namespace ClamGuard
             {
                 if (_stop != null) _stop.Cancel();
                 if (_monitor != null) _monitor.Stop();
+                StopProcessStartWatcher();
                 if (_usb != null) _usb.Stop();
                 if (_usbRemoval != null) _usbRemoval.Dispose();
                 if (_ransomware != null) _ransomware.Stop();
@@ -398,6 +458,8 @@ namespace ClamGuard
                 if (_startup != null) _startup.Stop();
                 if (_clamd != null) _clamd.Stop();
                 if (_supervisor != null) _supervisor.Join(TimeSpan.FromSeconds(15));
+                // Por si el supervisor lo creó mientras se paraba.
+                StopProcessStartWatcher();
             }
             catch (Exception ex)
             {
