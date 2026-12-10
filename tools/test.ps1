@@ -4842,6 +4842,8 @@ try {
     Check 'Arranque: powershell con -Nombre:valor y prefijos' ($r.Payload -eq 'C:\x\d.ps1') "payload=$($r.Payload)"
     $r = [ClamGuard.StartupCommand]::Resolve('powershell -ConfigurationName x -Comm "iex 1"', $noFile)
     Check 'Arranque: powershell con un prefijo de -Command es solo en linea' ($r.InlineOnly) "payload=$($r.Payload)"
+    $r = [ClamGuard.StartupCommand]::Resolve('pwsh -i C:\x\e.ps1', $noFile)
+    Check 'Arranque: pwsh -i es -Interactive y no se come el script' ($r.Payload -eq 'C:\x\e.ps1') "payload=$($r.Payload)"
     $bat = @('C:\x\run.bat')
     $batExists = [Func[string,bool]]{ param($p) $bat -contains $p }.GetNewClosure()
     $r = [ClamGuard.StartupCommand]::Resolve('cmd.exe /c C:\x\run.bat', $batExists)
@@ -4981,7 +4983,7 @@ try {
     $s1 = New-StartupEntry 'Service' 'System' 'Svc1' 'C:\s\one.exe'
     $s2 = New-StartupEntry 'Service' 'System' 'Svc2' 'C:\s\two.exe'
     $t1 = New-StartupEntry 'ScheduledTask' 'System' 'Carpeta\T1' 'C:\t\t1.exe'
-    $t1b = New-StartupEntry 'ScheduledTask' 'System' 'Carpeta\T1#2' 'C:\t\t1b.exe'
+    $t1b = New-StartupEntry 'ScheduledTask' 'System' 'Carpeta\T1|2' 'C:\t\t1b.exe'
     $t2 = New-StartupEntry 'ScheduledTask' 'System' 'T2' 'C:\t\t2.exe'
     $r1 = New-StartupEntry 'RunKey' 'HKLM64' 'R1' 'C:\r\r1.exe'
     $all = @($s1, $s2, $t1, $t1b, $t2, $r1)
@@ -5010,6 +5012,26 @@ try {
     $d = $blf.Diff((New-StartupList @($s1, $s2, $t2, $t3, $r1)), $noScopes, (New-FailureList @($dirFail)), [ref]$first)
     $d2 = $blf.Diff((New-StartupList @($s1, $s2, $t1, $t1b, $t2, $t3, $r1)), $noScopes, (New-FailureList @()), [ref]$first)
     Check 'Arranque: una carpeta de tareas ilegible no avisa' ($d.Count -eq 0 -and $d2.Count -eq 0) "n=$($d.Count)/$($d2.Count)"
+
+    # Lo leido se juzga siempre, aunque su ubicacion tenga un fallo.
+    $t1x = New-StartupEntry 'ScheduledTask' 'System' 'Carpeta\T1#x' 'C:\t\malo.exe'
+    $d = $blf.Diff((New-StartupList @($s1, $s2, $t2, $t3, $t1x, $r1)), $noScopes, (New-FailureList @($taskFail)), [ref]$first)
+    Check 'Arranque: con T1 bloqueada, una tarea nueva T1#x si avisa' ($d.Count -eq 1 -and $d[0].Name -eq 'Carpeta\T1#x') "n=$($d.Count)"
+    $s4 = New-StartupEntry 'Service' 'System' 'Svc4' 'C:\s\four.exe'
+    $d = $blf.Diff((New-StartupList @($s1, $s2, $s4, $t1, $t1b, $t2, $t3, $t1x, $r1)), $noScopes, (New-FailureList @($svcFail)), [ref]$first)
+    Check 'Arranque: un servicio nuevo leido avisa aunque haya fallo de servicios' ($d.Count -eq 1 -and $d[0].Name -eq 'Svc4') "n=$($d.Count)"
+    # Limite de tareas: lo alcanzado se juzga y lo no alcanzado se conserva.
+    $capFail = [ClamGuard.StartupReadFailure]::new([ClamGuard.StartupLocation]::ScheduledTask, 'System', $null, $true)
+    $t4 = New-StartupEntry 'ScheduledTask' 'System' 'T4' 'C:\t\t4.exe'
+    $d = $blf.Diff((New-StartupList @($s1, $s2, $s4, $t2, $t4, $r1)), $noScopes, (New-FailureList @($capFail)), [ref]$first)
+    Check 'Arranque: con el limite de tareas, una tarea nueva leida avisa' ($d.Count -eq 1 -and $d[0].Name -eq 'T4') "n=$($d.Count)"
+    $d = $blf.Diff((New-StartupList @($s1, $s2, $s4, $t1, $t1b, $t2, $t3, $t1x, $t4, $r1)), $noScopes, (New-FailureList @()), [ref]$first)
+    Check 'Arranque: con el limite de tareas, lo no alcanzado se conserva' ($d.Count -eq 0) "n=$($d.Count)"
+    $blh = New-Object ClamGuard.StartupBaseline
+    $blh.FileExists = $noFile
+    $d = $blh.Diff((New-StartupList @($t2, $r1)), $noScopes, (New-FailureList @($capFail)), [ref]$first)
+    $d = $blh.Diff((New-StartupList @($t2, $t4, $r1)), $noScopes, (New-FailureList @()), [ref]$first)
+    Check 'Arranque: el limite de tareas en la foto inicial no silencia tareas nuevas' ($d.Count -eq 1 -and $d[0].Name -eq 'T4' -and $blh.Unread.Count -eq 0) "n=$($d.Count)"
 
     # Fallo durante la foto inicial: al leerse por fin, se incorpora en silencio.
     $blg = New-Object ClamGuard.StartupBaseline

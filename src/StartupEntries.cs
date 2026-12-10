@@ -366,11 +366,13 @@ namespace ClamGuard
         };
 
         // Alias documentados y abreviaturas que PowerShell resuelve aunque sean prefijos ambiguos.
-        private static int PsAliasKind(string name)
+        private static int PsAliasKind(string name, bool isPwsh)
         {
             switch (name)
             {
                 case "f": return PsFile;
+                // -i: -InputFormat en powershell.exe, -Interactive en pwsh.
+                case "i": return isPwsh ? PsSwitch : PsValue;
                 case "c":
                 case "e":
                 case "ec":
@@ -382,7 +384,6 @@ namespace ClamGuard
                 case "ex":
                 case "v":
                 case "o":
-                case "i":
                 case "of":
                 case "if":
                 case "wd":
@@ -401,9 +402,9 @@ namespace ClamGuard
         /// prefijo. Un prefijo ambiguo cuenta como en línea si alguno de los candidatos lo es
         /// (prudente: se avisa), si no, como con valor si alguno lo lleva. Desconocido: interruptor.
         /// </summary>
-        private static int PowerShellParameterKind(string name)
+        private static int PowerShellParameterKind(string name, bool isPwsh)
         {
-            int alias = PsAliasKind(name);
+            int alias = PsAliasKind(name, isPwsh);
             if (alias >= 0) return alias;
             bool inline = false, value = false, file = false;
             int matches = 0;
@@ -449,7 +450,7 @@ namespace ClamGuard
                         inlineValue = t.Substring(colon + 2);
                         name = name.Substring(0, colon);
                     }
-                    int kind = PowerShellParameterKind(name);
+                    int kind = PowerShellParameterKind(name, isPwsh);
                     if (kind == PsFile)
                     {
                         if (!string.IsNullOrEmpty(inlineValue)) target.Payload = inlineValue;
@@ -560,18 +561,27 @@ namespace ClamGuard
     }
 
     /// <summary>
-    /// Una parte del arranque que no se pudo leer en la última lectura. Sus entradas
-    /// guardadas se conservan tal cual: ni se dan por quitadas ni se avisan.
+    /// Una parte del arranque que no se pudo leer (entera) en la última lectura. Solo sirve
+    /// para conservar las entradas guardadas que no aparecen en la lectura: lo que sí se
+    /// leyó se juzga siempre con normalidad.
     /// </summary>
     public sealed class StartupReadFailure
     {
+        /// <summary>Separador de las acciones de una tarea («nombre|2»): no puede aparecer en un nombre de archivo.</summary>
+        public const char ActionSeparator = '|';
+
         public StartupLocation Location;
         public string Scope;
         /// <summary>
-        /// null o vacío: toda la ubicación de ese scope. Si no, el nombre de la entrada (también
-        /// cubre «nombre#2»...) o, si acaba en «\», una carpeta de tareas entera.
+        /// null o vacío: toda la ubicación de ese scope. Si no, el nombre exacto de la entrada
+        /// (también sus acciones «nombre|2»...) o, si acaba en «\», una carpeta de tareas entera.
         /// </summary>
         public string Name;
+        /// <summary>
+        /// Lectura cortada por el límite de tareas: conserva lo no alcanzado, pero no cuenta
+        /// como pendiente de la foto inicial (lo que aparezca después se avisa).
+        /// </summary>
+        public bool Truncated;
 
         public StartupReadFailure() { }
 
@@ -582,6 +592,12 @@ namespace ClamGuard
             Name = name;
         }
 
+        public StartupReadFailure(StartupLocation location, string scope, string name, bool truncated)
+            : this(location, scope, name)
+        {
+            Truncated = truncated;
+        }
+
         /// <summary>Indica si la entrada (ubicación, scope, nombre) queda cubierta por este fallo.</summary>
         public bool Covers(StartupLocation location, string scope, string name)
         {
@@ -590,7 +606,7 @@ namespace ClamGuard
             if (string.IsNullOrEmpty(Name)) return true;
             string n = name ?? "";
             if (string.Equals(n, Name, StringComparison.OrdinalIgnoreCase)) return true;
-            if (n.StartsWith(Name + "#", StringComparison.OrdinalIgnoreCase)) return true;
+            if (n.StartsWith(Name + ActionSeparator, StringComparison.OrdinalIgnoreCase)) return true;
             return Name.EndsWith("\\") && n.StartsWith(Name, StringComparison.OrdinalIgnoreCase);
         }
     }
@@ -876,8 +892,8 @@ namespace ClamGuard
                     string name = file.Substring(root.Length).TrimStart('\\');
                     if (++files > MaxTaskFiles)
                     {
-                        // Demasiadas tareas: lo que no se ha leído no se da por quitado.
-                        failures.Add(new StartupReadFailure(StartupLocation.ScheduledTask, SystemScope, null));
+                        // Demasiadas tareas: lo no alcanzado no se da por quitado; lo leído se juzga.
+                        failures.Add(new StartupReadFailure(StartupLocation.ScheduledTask, SystemScope, null, true));
                         return;
                     }
                     IList<string> commands;
@@ -892,7 +908,7 @@ namespace ClamGuard
                     }
                     for (int i = 0; i < commands.Count; i++)
                     {
-                        string entryName = i == 0 ? name : name + "#" + (i + 1).ToString();
+                        string entryName = i == 0 ? name : name + StartupReadFailure.ActionSeparator + (i + 1).ToString();
                         list.Add(NewEntry(StartupLocation.ScheduledTask, SystemScope, entryName, commands[i], file));
                     }
                 }
@@ -1147,8 +1163,7 @@ namespace ClamGuard
             foreach (StartupEntry e in current)
             {
                 if (e == null) continue;
-                // Lo que no se pudo leer entero no cuenta: se conserva lo guardado.
-                if (!fresh && Covered(failed, e.Location, e.Scope, e.Name)) continue;
+                // Lo leído se juzga siempre, aunque su ubicación tenga un fallo de lectura.
                 string scope = e.Scope ?? "";
                 Record rec = new Record();
                 rec.Key = KeyOf(e);
@@ -1173,7 +1188,7 @@ namespace ClamGuard
             }
 
             // Lo de los scopes leídos se sustituye; se conserva lo de los que no están (un SID
-            // descargado) y lo de las partes que no se pudieron leer.
+            // descargado) y lo guardado de las partes que no se pudieron leer y no ha aparecido.
             List<Record> merged = new List<Record>();
             foreach (Record r in Entries)
             {
@@ -1186,11 +1201,12 @@ namespace ClamGuard
             Entries = merged;
             foreach (string s in present) if (!known.Contains(s)) { Scopes.Add(s); known.Add(s); }
 
-            // En la foto inicial, lo que falló queda pendiente de incorporar en silencio.
+            // En la foto inicial, lo que falló queda pendiente de incorporar en silencio
+            // (salvo un corte por el límite de tareas: lo que aparezca después se avisa).
             if (fresh)
             {
                 foreach (StartupReadFailure f in failed)
-                    if (!stillUnread.Exists(delegate (StartupReadFailure u) { return SameArea(f, u); })) stillUnread.Add(f);
+                    if (!f.Truncated && !stillUnread.Exists(delegate (StartupReadFailure u) { return SameArea(f, u); })) stillUnread.Add(f);
             }
             Unread = stillUnread;
             _lastNewScopes = newScopes;
