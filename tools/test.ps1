@@ -5065,6 +5065,327 @@ try {
     Remove-Item $suDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# --- Arranque: vigilancia ----------------------------------------------------------------
+Section 'Arranque: vigilancia'
+Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public class FakeStartupSource : ClamGuard.IStartupSource
+{
+    public List<ClamGuard.StartupEntry> Entries = new List<ClamGuard.StartupEntry>();
+    public bool Fail;
+    public IList<ClamGuard.StartupEntry> Read()
+    {
+        if (Fail) throw new System.IO.IOException("lectura de prueba fallida");
+        return new List<ClamGuard.StartupEntry>(Entries);
+    }
+}
+public static class FakeStartupActions
+{
+    public static List<string> Scanned = new List<string>();
+    public static List<string> Quarantined = new List<string>();
+    public static List<string> Removed = new List<string>();
+    public static HashSet<string> Infected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public static HashSet<string> Trusted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public static HashSet<string> Existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public static bool TrustAll;
+    public static bool QuarantineInUse;
+    public static int ScanErrors;
+    public static bool RemoveThrows;
+    public static void Reset()
+    {
+        Scanned.Clear(); Quarantined.Clear(); Removed.Clear(); Infected.Clear(); Trusted.Clear(); Existing.Clear();
+        TrustAll = false; QuarantineInUse = false; ScanErrors = 0; RemoveThrows = false;
+    }
+    public static ClamGuard.ClamdScanResult Scan(string path)
+    {
+        Scanned.Add(path);
+        if (ScanErrors > 0) { ScanErrors--; return ClamGuard.ClamdScanResult.ErrorResult("motor no disponible"); }
+        ClamGuard.ClamdScanResult r = new ClamGuard.ClamdScanResult();
+        if (Infected.Contains(path)) { r.Infected = true; r.Signature = "Win.Test.EICAR_HDB-1"; }
+        else r.Clean = true;
+        return r;
+    }
+    public static bool IsTrusted(string path) { return TrustAll || Trusted.Contains(path); }
+    public static void Quarantine(string path, string signature)
+    {
+        Quarantined.Add(path);
+        if (QuarantineInUse) throw new System.IO.IOException("El archivo esta siendo utilizado por otro proceso (prueba).");
+    }
+    public static bool Remove(ClamGuard.StartupEntry e)
+    {
+        Removed.Add(e.Name);
+        if (RemoveThrows) throw new InvalidOperationException("retirada de prueba fallida");
+        return true;
+    }
+    public static bool Exists(string path) { return Existing.Contains(path); }
+}
+"@
+$svDir = Join-Path ([IO.Path]::GetTempPath()) ('ClamGuardTest-vigilancia-' + [Guid]::NewGuid().ToString('N'))
+$testRunKey = 'Software\ClamGuardTest\Run'
+try {
+    New-Item -ItemType Directory -Path $svDir | Out-Null
+    $fa = [FakeStartupActions]
+    function New-Monitor([object]$src, [string]$baseline) {
+        $m = New-Object ClamGuard.StartupMonitor -ArgumentList @(
+            $src,
+            [Func[string,ClamGuard.ClamdScanResult]]{ param($p) [FakeStartupActions]::Scan($p) },
+            [Func[string,bool]]{ param($p) [FakeStartupActions]::IsTrusted($p) },
+            [Action[string,string]]{ param($p, $s) [FakeStartupActions]::Quarantine($p, $s) },
+            $baseline)
+        $m.FileExists = [Func[string,bool]]{ param($p) [FakeStartupActions]::Exists($p) }
+        $m.RemoveEntry = [Func[ClamGuard.StartupEntry,bool]]{ param($e) [FakeStartupActions]::Remove($e) }
+        return $m
+    }
+    $eventsFile = Join-Path $env:CLAMGUARD_DATA 'startup-events.json'
+    $src = New-Object FakeStartupSource
+    $base0 = New-StartupEntry 'RunKey' 'HKLM64' 'Base' 'C:\Program Files\B\b.exe'
+    $src.Entries.Add($base0)
+    $blPath = Join-Path $svDir 'startup-baseline.json'
+    $fa::Reset()
+    $m = New-Monitor $src $blPath
+    $m.Poll()
+    Check 'Vigilancia: la primera ejecucion no genera eventos ni analiza' ($m.LastEvents.Count -eq 0 -and $fa::Scanned.Count -eq 0 -and (Test-Path $blPath)) "n=$($m.LastEvents.Count)"
+
+    # Run nuevo limpio.
+    $clean = New-StartupEntry 'RunKey' 'HKLM64' 'Limpio' '"C:\Program Files\L\limpio.exe" --min'
+    $src.Entries.Add($clean)
+    $m.Poll()
+    $ev = $m.LastEvents
+    Check 'Vigilancia: Run nuevo limpio da un evento Clean' ($ev.Count -eq 1 -and $ev[0].Verdict -eq [ClamGuard.StartupVerdict]::Clean -and $ev[0].Name -eq 'Limpio' -and $ev[0].Target -eq 'C:\Program Files\L\limpio.exe') "n=$($ev.Count)"
+    Check 'Vigilancia: Run limpio sin cuarentena ni retirada' ($fa::Quarantined.Count -eq 0 -and $fa::Removed.Count -eq 0)
+    $stored = [ClamGuard.StartupEventStore]::Load()
+    Check 'Vigilancia: el evento queda guardado' ($stored.Count -ge 1 -and $stored[$stored.Count - 1].Name -eq 'Limpio' -and $stored[$stored.Count - 1].Id -gt 0) "n=$($stored.Count)"
+    $m.Poll()
+    Check 'Vigilancia: la misma entrada no vuelve a avisar' ($m.LastEvents.Count -eq 0)
+
+    # Run nuevo infectado.
+    $fa::Reset()
+    $fa::Infected.Add('C:\Users\Public\malo.exe') | Out-Null
+    $bad = New-StartupEntry 'RunKey' 'HKLM64' 'Malo' 'C:\Users\Public\malo.exe /silent'
+    $src.Entries.Add($bad)
+    $m.Poll()
+    $ev = $m.LastEvents
+    Check 'Vigilancia: Run infectado da un evento Threat' ($ev.Count -eq 1 -and $ev[0].Verdict -eq [ClamGuard.StartupVerdict]::Threat -and $ev[0].Signature -eq 'Win.Test.EICAR_HDB-1') "n=$($ev.Count)"
+    Check 'Vigilancia: Run infectado va a cuarentena' ($fa::Quarantined.Count -eq 1 -and $fa::Quarantined[0] -eq 'C:\Users\Public\malo.exe')
+    Check 'Vigilancia: Run infectado se retira y el evento lo indica' ($fa::Removed.Count -eq 1 -and $fa::Removed[0] -eq 'Malo' -and $ev[0].Removed -and [string]::IsNullOrEmpty($ev[0].Note)) "note=$($ev[0].Note)"
+    $src.Entries.Remove($bad) | Out-Null
+
+    # Cuarentena que falla porque el archivo esta en uso.
+    $fa::Reset()
+    $fa::Infected.Add('C:\Users\Public\enuso.exe') | Out-Null
+    $fa::QuarantineInUse = $true
+    $busy = New-StartupEntry 'RunKey' 'HKLM64' 'EnUso' 'C:\Users\Public\enuso.exe'
+    $src.Entries.Add($busy)
+    $m.Poll()
+    $ev = $m.LastEvents
+    $inUseNote = 'Quitado del inicio; el archivo est' + [char]0x00E1 + ' en uso'
+    Check 'Vigilancia: archivo en uso, la retirada se hace igual' ($fa::Removed.Count -eq 1 -and $ev.Count -eq 1 -and $ev[0].Removed) "n=$($ev.Count)"
+    Check 'Vigilancia: archivo en uso, la nota lo dice' ($ev.Count -eq 1 -and $ev[0].Note -eq $inUseNote) "note=$($ev[0].Note)"
+    $src.Entries.Remove($busy) | Out-Null
+
+    # powershell -enc: sospechoso, sin analisis, cuarentena ni retirada.
+    $fa::Reset()
+    $enc = New-StartupEntry 'RunKey' 'HKLM64' 'Enc' 'powershell.exe -NoP -enc SQBFAFgA'
+    $src.Entries.Add($enc)
+    $m.Poll()
+    $ev = $m.LastEvents
+    Check 'Vigilancia: powershell -enc es Suspicious' ($ev.Count -eq 1 -and $ev[0].Verdict -eq [ClamGuard.StartupVerdict]::Suspicious) "n=$($ev.Count)"
+    Check 'Vigilancia: Suspicious sin cuarentena ni retirada' ($fa::Quarantined.Count -eq 0 -and $fa::Removed.Count -eq 0)
+
+    # Ejecutable de confianza: sin evento ni analisis.
+    $fa::Reset()
+    $winExe = Join-Path $env:WINDIR 'System32\SecurityHealthSystray.exe'
+    $fa::Trusted.Add($winExe) | Out-Null
+    $trusted = New-StartupEntry 'RunKey' 'HKLM64' 'SecurityHealth' ('"' + $winExe + '"')
+    $src.Entries.Add($trusted)
+    $m.Poll()
+    Check 'Vigilancia: ejecutable de confianza sin evento ni analisis' ($m.LastEvents.Count -eq 0 -and $fa::Scanned.Count -eq 0 -and $fa::Removed.Count -eq 0) "n=$($m.LastEvents.Count)"
+
+    # rundll32 de confianza con una DLL infectada.
+    $fa::Reset()
+    $fa::Trusted.Add('rundll32.exe') | Out-Null
+    $fa::Trusted.Add((Join-Path $env:WINDIR 'System32\rundll32.exe')) | Out-Null
+    $fa::Infected.Add('C:\Users\Public\carga.dll') | Out-Null
+    $rd = New-StartupEntry 'RunKey' 'HKLM64' 'Rundll' 'rundll32.exe C:\Users\Public\carga.dll,Inicio'
+    $src.Entries.Add($rd)
+    $m.Poll()
+    $ev = $m.LastEvents
+    Check 'Vigilancia: rundll32 con DLL infectada es Threat' ($ev.Count -eq 1 -and $ev[0].Verdict -eq [ClamGuard.StartupVerdict]::Threat -and $ev[0].Target -eq 'C:\Users\Public\carga.dll') "n=$($ev.Count) target=$($ev[0].Target)"
+    Check 'Vigilancia: rundll32 analiza y aisla la DLL y retira la entrada' ($fa::Scanned -contains 'C:\Users\Public\carga.dll' -and $fa::Quarantined -contains 'C:\Users\Public\carga.dll' -and $fa::Removed -contains 'Rundll')
+    $src.Entries.Remove($rd) | Out-Null
+
+    # Carga util de Windows firmada por Microsoft: se retira la entrada, nunca se aisla el archivo.
+    $fa::Reset()
+    $fa::TrustAll = $true
+    $sysDll = Join-Path $env:WINDIR 'System32\shell32.dll'
+    $fa::Infected.Add($sysDll) | Out-Null
+    $rd2 = New-StartupEntry 'RunKey' 'HKLM64' 'Rundll2' ('rundll32.exe "' + $sysDll + '",Control_RunDLL')
+    $src.Entries.Add($rd2)
+    $m.Poll()
+    $ev = $m.LastEvents
+    Check 'Vigilancia: un archivo de Windows nunca va a cuarentena' ($ev.Count -eq 1 -and $ev[0].Verdict -eq [ClamGuard.StartupVerdict]::Threat -and $fa::Quarantined.Count -eq 0 -and $fa::Removed -contains 'Rundll2' -and $ev[0].Note -eq [ClamGuard.StartupMonitor]::NoteSystemFile) "n=$($ev.Count) q=$($fa::Quarantined.Count) note=$($ev[0].Note)"
+    $src.Entries.Remove($rd2) | Out-Null
+
+    # Motor no disponible: se reintenta en el siguiente sondeo.
+    $fa::Reset()
+    $fa::ScanErrors = 1
+    $fa::Existing.Add('C:\Program Files\R\reintento.exe') | Out-Null
+    $retry = New-StartupEntry 'RunKey' 'HKLM64' 'Reintento' '"C:\Program Files\R\reintento.exe"'
+    $src.Entries.Add($retry)
+    $m.Poll()
+    $n1 = $m.LastEvents.Count
+    $m.Poll()
+    $ev = $m.LastEvents
+    Check 'Vigilancia: sin motor no avisa y reintenta despues' ($n1 -eq 0 -and $ev.Count -eq 1 -and $ev[0].Name -eq 'Reintento' -and $fa::Scanned.Count -eq 2) "n1=$n1 n2=$($ev.Count) scans=$($fa::Scanned.Count)"
+
+    # Errores: nunca salen de Poll.
+    $fa::Reset()
+    $fa::Infected.Add('C:\Users\Public\x2.exe') | Out-Null
+    $fa::RemoveThrows = $true
+    $x2 = New-StartupEntry 'RunKey' 'HKLM64' 'X2' 'C:\Users\Public\x2.exe'
+    $src.Entries.Add($x2)
+    $threw = $false
+    try { $m.Poll() } catch { $threw = $true }
+    $ev = $m.LastEvents
+    Check 'Vigilancia: una retirada que falla no rompe el sondeo' (-not $threw -and $ev.Count -eq 1 -and -not $ev[0].Removed -and -not [string]::IsNullOrEmpty($ev[0].Note)) "threw=$threw n=$($ev.Count)"
+    $src.Fail = $true
+    $threw = $false
+    try { $m.Poll() } catch { $threw = $true }
+    Check 'Vigilancia: una lectura que falla no rompe el sondeo' (-not $threw)
+    $src.Fail = $false
+
+    # Permitido por el usuario: ni cuarentena ni retirada.
+    $fa::Reset()
+    $fa::Infected.Add('C:\Users\Public\permitido.exe') | Out-Null
+    $m.IsAllowed = [Func[string,bool]]{ param($p) $p -eq 'C:\Users\Public\permitido.exe' }
+    $allowed = New-StartupEntry 'RunKey' 'HKLM64' 'Permitido' 'C:\Users\Public\permitido.exe'
+    $src.Entries.Add($allowed)
+    $m.Poll()
+    $ev = $m.LastEvents
+    Check 'Vigilancia: amenaza permitida por el usuario no se retira' ($ev.Count -eq 1 -and -not $ev[0].Removed -and $fa::Quarantined.Count -eq 0 -and $fa::Removed.Count -eq 0) "n=$($ev.Count)"
+
+    # Linea base persistente: un monitor nuevo no repite avisos.
+    $fa::Reset()
+    $m2 = New-Monitor $src $blPath
+    $m2.Poll()
+    Check 'Vigilancia: tras reiniciar no se repiten avisos' ($m2.LastEvents.Count -eq 0 -and $fa::Scanned.Count -eq 0) "n=$($m2.LastEvents.Count)"
+
+    # StartupEventStore: Id crecientes, recorte a 200 y MarkRemoved.
+    Remove-Item $eventsFile -Force -ErrorAction SilentlyContinue
+    $ids = New-Object System.Collections.ArrayList
+    for ($i = 1; $i -le 205; $i++) {
+        $e = New-Object ClamGuard.StartupEvent
+        $e.Name = 'E' + $i
+        $e.Verdict = [ClamGuard.StartupVerdict]::Clean
+        [ClamGuard.StartupEventStore]::Append($e)
+        $ids.Add($e.Id) | Out-Null
+    }
+    $growing = $true
+    for ($i = 1; $i -lt $ids.Count; $i++) { if ($ids[$i] -le $ids[$i - 1]) { $growing = $false } }
+    Check 'Eventos del arranque: los Id crecen' $growing
+    $all = [ClamGuard.StartupEventStore]::Load()
+    Check 'Eventos del arranque: se conservan los ultimos 200' ($all.Count -eq 200 -and $all[0].Name -eq 'E6' -and $all[199].Name -eq 'E205') "n=$($all.Count) first=$($all[0].Name)"
+    $target = $all[10].Id
+    [ClamGuard.StartupEventStore]::MarkRemoved($target, 'Quitado por el usuario')
+    $all = [ClamGuard.StartupEventStore]::Load()
+    $hit = $all | Where-Object { $_.Id -eq $target }
+    Check 'Eventos del arranque: MarkRemoved marca el evento' ($hit -ne $null -and $hit.Removed -and $hit.Note -eq 'Quitado por el usuario' -and -not $all[11].Removed)
+    $e = New-Object ClamGuard.StartupEvent
+    $e.Name = 'Siguiente'
+    [ClamGuard.StartupEventStore]::Append($e)
+    Check 'Eventos del arranque: el Id sigue creciendo tras recortar' ($e.Id -gt $ids[$ids.Count - 1])
+    Remove-Item $eventsFile -Force -ErrorAction SilentlyContinue
+    Check 'Eventos del arranque: sin archivo, lista vacia' ([ClamGuard.StartupEventStore]::Load().Count -eq 0)
+
+    # StartupRemover: valor Run en una clave de prueba de HKCU.
+    $rk = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testRunKey)
+    $rk.SetValue('ClamGuardPrueba', (Join-Path $svDir 'noexiste.exe'))
+    $rk.SetValue('Otro', 'C:\x\otro.exe')
+    $rk.Close()
+    $runEntry = New-StartupEntry 'RunKey' 'S-1-5-21-1-2-3-1001' 'ClamGuardPrueba' ('"' + (Join-Path $svDir 'noexiste.exe') + '"')
+    $runEntry.Source = 'HKEY_CURRENT_USER\' + $testRunKey
+    $err = $null
+    $ok = [ClamGuard.StartupRemover]::Remove($runEntry, [ref]$err)
+    $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testRunKey)
+    $left = $rk.GetValue('ClamGuardPrueba')
+    $other = $rk.GetValue('Otro')
+    $rk.Close()
+    Check 'Retirada: borra el valor Run de prueba' ($ok -and $left -eq $null -and $other -eq 'C:\x\otro.exe') "err=$err"
+    $ok = [ClamGuard.StartupRemover]::Remove($runEntry, [ref]$err)
+    Check 'Retirada: un valor que ya no esta cuenta como retirado' $ok "err=$err"
+
+    # Nunca algo firmado por Microsoft bajo Windows sin lanzador.
+    $rk = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testRunKey)
+    $rk.SetValue('Windows', ('"' + $winExe + '"'))
+    $rk.Close()
+    $msEntry = New-StartupEntry 'RunKey' 'S-1-5-21-1-2-3-1001' 'Windows' ('"' + $winExe + '"')
+    $msEntry.Source = 'HKEY_CURRENT_USER\' + $testRunKey
+    $prevTrust = [ClamGuard.StartupRemover]::IsTrustedMicrosoft
+    [ClamGuard.StartupRemover]::IsTrustedMicrosoft = [Func[string,bool]]{ param($p) $true }
+    try {
+        $err = $null
+        $ok = [ClamGuard.StartupRemover]::Remove($msEntry, [ref]$err)
+        $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testRunKey)
+        $left = $rk.GetValue('Windows')
+        $rk.Close()
+        Check 'Retirada: rechaza un destino de Microsoft sin lanzador' (-not $ok -and $left -ne $null -and -not [string]::IsNullOrEmpty($err)) "ok=$ok"
+        $rk = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testRunKey)
+        $rk.SetValue('Lanzador', 'powershell.exe -enc SQBFAFgA')
+        $rk.Close()
+        $lEntry = New-StartupEntry 'RunKey' 'S-1-5-21-1-2-3-1001' 'Lanzador' 'powershell.exe -enc SQBFAFgA'
+        $lEntry.Source = 'HKEY_CURRENT_USER\' + $testRunKey
+        $ok = [ClamGuard.StartupRemover]::Remove($lEntry, [ref]$err)
+        $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($testRunKey)
+        $left = $rk.GetValue('Lanzador')
+        $rk.Close()
+        Check 'Retirada: con lanzador si se retira aunque sea de Microsoft' ($ok -and $left -eq $null) "err=$err"
+    } finally {
+        [ClamGuard.StartupRemover]::IsTrustedMicrosoft = $prevTrust
+    }
+    $notRun = New-StartupEntry 'RunKey' 'S-1-5-21-1-2-3-1001' 'Otro' 'C:\x\otro.exe'
+    $notRun.Source = 'HKEY_CURRENT_USER\Software\ClamGuardTest'
+    $ok = [ClamGuard.StartupRemover]::Remove($notRun, [ref]$err)
+    Check 'Retirada: solo actua sobre claves Run o RunOnce' (-not $ok)
+
+    # StartupRemover: acceso directo en una carpeta de Inicio de prueba.
+    $sf = Join-Path $svDir 'Startup'
+    New-Item -ItemType Directory -Path $sf | Out-Null
+    $lnk = Join-Path $sf 'prueba.lnk'
+    Set-Content -Path $lnk -Value 'no es un acceso directo real' -Encoding ASCII
+    $keep = Join-Path $sf 'otro.lnk'
+    Set-Content -Path $keep -Value 'x' -Encoding ASCII
+    $lnkEntry = New-StartupEntry 'StartupFolder' 'Common' 'prueba.lnk' ('"' + (Join-Path $svDir 'noexiste.exe') + '"')
+    $lnkEntry.Source = $lnk
+    $ok = [ClamGuard.StartupRemover]::Remove($lnkEntry, [ref]$err)
+    Check 'Retirada: borra el acceso directo de la carpeta de Inicio' ($ok -and -not (Test-Path $lnk) -and (Test-Path $keep)) "err=$err"
+
+    # Tareas programadas: ruta para schtasks (sin ejecutarlo).
+    $tEntry = New-StartupEntry 'ScheduledTask' 'System' 'Carpeta\Tarea|2' 'C:\t\t.exe'
+    Check 'Retirada: ruta de la tarea sin el numero de accion' ([ClamGuard.StartupRemover]::TaskPathOf($tEntry) -eq '\Carpeta\Tarea') ([ClamGuard.StartupRemover]::TaskPathOf($tEntry))
+
+    # Confianza real: firma por catalogo de Windows (solo lectura).
+    Check 'Confianza: un binario de Windows firmado por catalogo es de Microsoft' ([ClamGuard.StartupTrust]::IsTrustedMicrosoft((Join-Path $env:WINDIR 'System32\notepad.exe')))
+    $plain = Join-Path $svDir 'sinfirma.exe'
+    Set-Content -Path $plain -Value 'MZ' -Encoding ASCII
+    Check 'Confianza: un archivo sin firmar no es de Microsoft' (-not [ClamGuard.StartupTrust]::IsTrustedMicrosoft($plain))
+    $copy = Join-Path $svDir 'notepad.exe'
+    Copy-Item (Join-Path $env:WINDIR 'System32\notepad.exe') $copy
+    Check 'Confianza: fuera de Windows no cuenta aunque este firmado' (-not [ClamGuard.StartupTrust]::IsTrustedMicrosoft($copy))
+
+    # Textos visibles traducidos.
+    foreach ($k in @($inUseNote, [ClamGuard.StartupMonitor]::NoteNotRemoved, [ClamGuard.StartupMonitor]::NoteQuarantineFailed,
+            [ClamGuard.StartupMonitor]::NoteNotScanned, [ClamGuard.StartupMonitor]::NoteMissing, [ClamGuard.StartupMonitor]::NoteAllowed, [ClamGuard.StartupMonitor]::NoteSystemFile,
+            [ClamGuard.StartupRemover]::ErrorMicrosoft)) {
+        Check ('Vigilancia: texto traducido: ' + $k) ($enDict.ContainsKey($k) -and -not [string]::IsNullOrEmpty($enDict[$k]))
+    }
+} catch {
+    Check 'Vigilancia: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree('Software\ClamGuardTest', $false) } catch { }
+    Remove-Item $svDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

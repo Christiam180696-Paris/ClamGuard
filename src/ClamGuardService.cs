@@ -25,6 +25,7 @@ namespace ClamGuard
         private RansomwareGuard _ransomware;
         private UpdaterLoop _updater;
         private ScheduledScanLoop _scheduled;
+        private StartupMonitor _startup;
         private Thread _supervisor;
         private Thread _ransomwareRoots;
         // Copia de la configuración propia del anti-ransomware: se recarga en su hilo, sin
@@ -112,8 +113,27 @@ namespace ClamGuard
             _ransomwareRoots.Name = "ClamGuard anti-ransomware (carpetas)";
             _ransomwareRoots.Start();
             _scheduled.Start();
+            StartStartupMonitor();
 
             AppLog.Ok("Servicio residente en marcha.");
+        }
+
+        /// <summary>
+        /// Vigilancia del arranque de Windows: sondeo cada 30 s y vigilantes de las carpetas
+        /// de Inicio y de Tasks. Un fallo aquí nunca impide arrancar el residente.
+        /// </summary>
+        private void StartStartupMonitor()
+        {
+            try
+            {
+                _startup = StartupMonitor.CreateDefault(delegate { return CurrentSettings; });
+                _startup.Start(_stop.Token);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Vigilancia del arranque no disponible: " + ex.Message);
+                _startup = null;
+            }
         }
 
         private void Supervise()
@@ -340,6 +360,7 @@ namespace ClamGuard
                 if (_ransomwareRoots != null) _ransomwareRoots.Join(TimeSpan.FromSeconds(5));
                 if (_updater != null) _updater.Stop();
                 if (_scheduled != null) _scheduled.Stop();
+                if (_startup != null) _startup.Stop();
                 if (_clamd != null) _clamd.Stop();
                 if (_supervisor != null) _supervisor.Join(TimeSpan.FromSeconds(15));
             }

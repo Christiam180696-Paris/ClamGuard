@@ -1317,5 +1317,16 @@
   "Las firmas están desactualizadas ({0} días)": "Signatures are out of date ({0} days)",
   "La actualización automática no está funcionando: ClamGuard no detecta las amenazas recientes.": "Automatic updates are not working: ClamGuard cannot detect recent threats.",
   "Las firmas no se han actualizado en los últimos días. Actualízalas para detectar las amenazas recientes.": "Signatures have not been updated in the last few days. Update them to detect recent threats.",
-  "Actualizar ahora": "Update now"
+  "Actualizar ahora": "Update now",
+  "Quitado del inicio; el archivo está en uso": "Removed from startup; the file is in use",
+  "Quitado del inicio; no se pudo poner en cuarentena": "Removed from startup; it could not be quarantined",
+  "No se pudo quitar del inicio": "Could not be removed from startup",
+  "Sin analizar: el motor no respondió": "Not scanned: the engine did not respond",
+  "Sin analizar: no se encontró el archivo": "Not scanned: the file was not found",
+  "Permitido por el usuario; no se ha quitado del inicio": "Allowed by the user; not removed from startup",
+  "Quitado del inicio; el archivo es de Windows y no se ha puesto en cuarentena": "Removed from startup; the file belongs to Windows and was not quarantined",
+  "No se quita: es un programa de Windows firmado por Microsoft.": "Not removed: it is a Windows program signed by Microsoft.",
+  "La entrada del arranque no es válida.": "The startup entry is not valid.",
+  "No se pudo borrar la tarea programada.": "The scheduled task could not be deleted.",
+  "No se deshabilita el servicio de ClamGuard.": "The ClamGuard service is not disabled."
 }
