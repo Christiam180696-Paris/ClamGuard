@@ -100,6 +100,9 @@ namespace ClamGuard
         private ToolStripMenuItem _trayResidentItem;
         private ToolStripMenuItem _trayScanItem;
         private ToolStripMenuItem _trayStateItem;
+        // Recomendación de reiniciar mientras hay cuarentena pendiente (oculta si no la hay).
+        private ToolStripMenuItem _trayPendingItem;
+        private int _pendingShown;
         private ToolStripMenuItem _trayUninstallItem;
         private System.Windows.Forms.Timer _trayTimer;
         private Icon _trayActiveIcon;
@@ -369,6 +372,11 @@ namespace ClamGuard
             _trayStateItem.Enabled = false;
             menu.Items.Add(_trayStateItem);
 
+            _trayPendingItem = new ToolStripMenuItem(PendingRestartText);
+            _trayPendingItem.Visible = false;
+            _trayPendingItem.Click += delegate { ShowFromTray(); ShowHistory(); };
+            menu.Items.Add(_trayPendingItem);
+
             _trayResidentItem = new ToolStripMenuItem("Activar protección residente");
             _trayResidentItem.Click += delegate { TrayResidentAction(); };
             menu.Items.Add(_trayResidentItem);
@@ -406,6 +414,7 @@ namespace ClamGuard
                 // Primero el arranque: así una amenaza del arranque solo muestra su propio globo.
                 CheckStartupNotifications();
                 CheckThreatNotification();
+                CheckPendingQuarantine();
             };
             _trayTimer.Start();
 
@@ -2291,7 +2300,8 @@ namespace ClamGuard
                 // de Windows»): no se muestran dos por la misma detección.
                 if (IsStartupThreat(state.LastThreatPath, AppState.ParseUtc(state.LastThreatUtc), StartupEventStore.Load()))
                     return;
-                string title = L10n.Tr("ClamGuard: amenaza detectada");
+                string title = L10n.Tr(ThreatBalloonTitle(state.LastThreatPath, AppState.ParseUtc(state.LastThreatUtc),
+                    ThreatHistory.Load()));
                 string text = (state.LastThreatName ?? "Amenaza") + "\n" + (state.LastThreatPath ?? string.Empty);
                 Action<string, string, ToolTipIcon> hook = BalloonHook;
                 // Al pulsar el aviso se abre el Historial.
@@ -2312,6 +2322,80 @@ namespace ClamGuard
             }
             catch
             {
+            }
+        }
+
+        public const string ThreatTitle = "ClamGuard: amenaza detectada";
+        public const string ThreatStoppedTitle = "ClamGuard: amenaza detectada y se ha detenido el proceso";
+        public const string PendingRestartText = "Reinicia el equipo para terminar de poner en cuarentena una amenaza";
+
+        // Un corte del historial cuenta para el globo si está a esta distancia de la amenaza.
+        private static readonly TimeSpan StoppedNoteWindow = TimeSpan.FromMinutes(10);
+
+        /// <summary>
+        /// Título del globo de amenaza (sin traducir): añade «y se ha detenido el proceso» si
+        /// el historial tiene, para ese archivo y cerca de esa hora, la nota del corte.
+        /// </summary>
+        public static string ThreatBalloonTitle(string path, DateTime? threatUtc, IList<ThreatRecord> history)
+        {
+            if (string.IsNullOrEmpty(path) || !threatUtc.HasValue || history == null) return ThreatTitle;
+            DateTime when = threatUtc.Value.ToUniversalTime();
+            string stopped = ProcessTerminator.NoteStopped + " (PID";
+            foreach (ThreatRecord r in history)
+            {
+                if (r == null || r.Action == null || !string.Equals(r.Path, path, StringComparison.OrdinalIgnoreCase)) continue;
+                if ((r.Utc.ToUniversalTime() - when).Duration() > StoppedNoteWindow) continue;
+                if (r.Action.IndexOf(stopped, StringComparison.Ordinal) >= 0) return ThreatStoppedTitle;
+            }
+            return ThreatTitle;
+        }
+
+        /// <summary>Recomendación de reiniciar (traducida) si hay cuarentena pendiente; null si no.</summary>
+        public static string PendingQuarantineHint(int pending)
+        {
+            return pending > 0 ? L10n.Tr(PendingRestartText) : null;
+        }
+
+        /// <summary>
+        /// Cuarentena pendiente: muestra en el menú de la bandeja la recomendación de
+        /// reiniciar y la avisa con un globo cuando aparece un archivo nuevo pendiente.
+        /// Devuelve la recomendación, o null si no hay nada pendiente.
+        /// </summary>
+        public string CheckPendingQuarantine()
+        {
+            try
+            {
+                int pending = PendingQuarantine.Load().Count;
+                string hint = PendingQuarantineHint(pending);
+                if (_trayPendingItem != null)
+                {
+                    _trayPendingItem.Visible = hint != null;
+                    if (hint != null) _trayPendingItem.Text = hint;
+                }
+                if (pending > _pendingShown)
+                {
+                    string title = L10n.Tr("ClamGuard");
+                    Action<string, string, ToolTipIcon> hook = BalloonHook;
+                    if (hook != null)
+                    {
+                        hook(title, hint, ToolTipIcon.Info);
+                    }
+                    else if (_tray != null)
+                    {
+                        _balloonShowsThreat = true;
+                        _balloonShowsStartup = false;
+                        _tray.BalloonTipTitle = title;
+                        _tray.BalloonTipText = hint;
+                        _tray.BalloonTipIcon = ToolTipIcon.Info;
+                        _tray.ShowBalloonTip(8000);
+                    }
+                }
+                _pendingShown = pending;
+                return hint;
+            }
+            catch
+            {
+                return null;
             }
         }
 

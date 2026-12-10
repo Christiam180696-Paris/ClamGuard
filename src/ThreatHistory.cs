@@ -20,6 +20,29 @@ namespace ClamGuard
         private const string Header = "FechaUTC;Ruta;Amenaza;Accion;SHA256";
         private const long MaxBytes = 5L * 1024 * 1024;
 
+        /// <summary>Separador entre la acción y las notas (por ejemplo, el corte de procesos).</summary>
+        public const string NoteSeparator = ". ";
+
+        /// <summary>La acción con la nota detrás («cuarentena. Proceso detenido (PID 12)»).</summary>
+        public static string WithNote(string action, string note)
+        {
+            if (string.IsNullOrEmpty(note)) return action ?? string.Empty;
+            if (string.IsNullOrEmpty(action)) return note;
+            return action + NoteSeparator + note;
+        }
+
+        /// <summary>
+        /// Traduce una acción del historial frase a frase: la acción y cada nota del corte
+        /// se traducen por separado (los PID y los motivos se conservan).
+        /// </summary>
+        public static string TranslateAction(string action)
+        {
+            if (string.IsNullOrEmpty(action)) return action;
+            string[] parts = action.Split(new string[] { NoteSeparator }, StringSplitOptions.None);
+            for (int i = 0; i < parts.Length; i++) parts[i] = L10n.Tr(parts[i]);
+            return string.Join(NoteSeparator, parts);
+        }
+
         public static void Add(string path, string threat, string action, string sha256)
         {
             DataLock historyLock = null;

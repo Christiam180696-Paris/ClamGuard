@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
@@ -41,6 +42,8 @@ namespace ClamGuard
         public bool Success;
         public bool OriginalDeleted;
         public bool DeleteScheduled;
+        // Se guardó la copia, pero el original sigue ahí porque está en uso.
+        public bool InUse;
         public string Error = string.Empty;
         public QuarantineEntry Entry;
     }
@@ -142,6 +145,21 @@ namespace ClamGuard
 
         public static QuarantineResult QuarantineFile(string filePath, string signature)
         {
+            return QuarantineFileCore(filePath, signature, null, true);
+        }
+
+        /// <summary>
+        /// Cuarentena de las vías automáticas: la nota (el corte de procesos) se añade a la
+        /// acción del historial. Si el original sigue en uso no se anota nada (InUse): quien
+        /// llama reintenta y lo apunta como pendiente.
+        /// </summary>
+        public static QuarantineResult QuarantineFile(string filePath, string signature, string note)
+        {
+            return QuarantineFileCore(filePath, signature, note, false);
+        }
+
+        private static QuarantineResult QuarantineFileCore(string filePath, string signature, string note, bool recordInUse)
+        {
             QuarantineResult result = new QuarantineResult();
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
             {
@@ -236,14 +254,19 @@ namespace ClamGuard
                 result.OriginalDeleted = deleted;
                 result.Entry = entry;
                 result.Success = deleted;
+                result.InUse = !deleted;
                 if (!deleted)
                     result.Error = "Se guardó una copia cifrada, pero no se pudo eliminar el original (" + deleteError +
                         "). Cierra el programa que lo usa y vuelve a intentarlo.";
 
-                AppLog.Threat("En cuarentena: " + entry.OriginalPath + " [" + entry.ThreatName + "]");
-                StateStore.RecordThreat(entry.OriginalPath, entry.ThreatName);
-                ThreatHistory.Add(entry.OriginalPath, entry.ThreatName,
-                    deleted ? "cuarentena" : "copia en cuarentena (original en uso)", entry.Sha256);
+                if (deleted || recordInUse)
+                {
+                    AppLog.Threat("En cuarentena: " + entry.OriginalPath + " [" + entry.ThreatName + "]");
+                    // Primero el historial: el globo de la bandeja lo lee al ver la amenaza.
+                    ThreatHistory.Add(entry.OriginalPath, entry.ThreatName,
+                        ThreatHistory.WithNote(deleted ? "cuarentena" : "copia en cuarentena (original en uso)", note), entry.Sha256);
+                    StateStore.RecordThreat(entry.OriginalPath, entry.ThreatName);
+                }
 
                 EnforceLimitsLocked(AppSettings.Load(), entry.Id);
                 return result;
@@ -440,7 +463,21 @@ namespace ClamGuard
 
         public static bool DeleteFilePermanently(string path, string signature, out bool scheduled, out string error)
         {
+            bool inUse;
+            return DeleteFilePermanently(path, signature, null, false, out scheduled, out inUse, out error);
+        }
+
+        /// <summary>
+        /// Borrado de las vías automáticas: la nota se añade a la acción del historial. Si el
+        /// archivo está en uso (inUse) y <paramref name="scheduleIfInUse"/>, se programa su
+        /// borrado al reiniciar con <see cref="RebootDelete"/>: devuelve true con
+        /// <paramref name="scheduled"/> y no anota nada (lo anota quien llama).
+        /// </summary>
+        public static bool DeleteFilePermanently(string path, string signature, string note, bool scheduleIfInUse,
+            out bool scheduled, out bool inUse, out string error)
+        {
             scheduled = false;
+            inUse = false;
             error = string.Empty;
             try
             {
@@ -466,17 +503,19 @@ namespace ClamGuard
                     if (!canDelete)
                     {
                         error = "No se pudo eliminar el archivo (está en uso o es un vínculo físico).";
-                        return false;
+                        inUse = true;
+                        return scheduleIfInUse && ScheduleAtReboot(path, out scheduled, ref error);
                     }
                     string hash = HashHandle(handle);
                     string deleteError;
                     if (!SecureFs.DeleteByHandle(handle, out deleteError))
                     {
                         error = "No se pudo eliminar el archivo: " + deleteError;
-                        return false;
+                        inUse = true;
+                        return scheduleIfInUse && ScheduleAtReboot(path, out scheduled, ref error);
                     }
                     AppLog.Ok("Archivo eliminado: " + path);
-                    ThreatHistory.Add(path, signature ?? string.Empty, "eliminado", hash);
+                    ThreatHistory.Add(path, signature ?? string.Empty, ThreatHistory.WithNote("eliminado", note), hash);
                 }
                 return true;
             }
@@ -485,6 +524,41 @@ namespace ClamGuard
                 error = "No se pudo eliminar: " + ex.Message;
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Programa el borrado de un archivo al reiniciar (sustituible en las pruebas). Por
+        /// defecto, MoveFileEx con MOVEFILE_DELAY_UNTIL_REBOOT.
+        /// </summary>
+        public static Func<string, bool> RebootDelete = DeleteAtReboot;
+
+        private const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileEx(string existingFileName, string newFileName, int flags);
+
+        private static bool DeleteAtReboot(string path)
+        {
+            if (MoveFileEx(path, null, MOVEFILE_DELAY_UNTIL_REBOOT)) return true;
+            AppLog.Warn("No se pudo programar el borrado al reiniciar de " + path + ": " +
+                new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message);
+            return false;
+        }
+
+        private static bool ScheduleAtReboot(string path, out bool scheduled, ref string error)
+        {
+            scheduled = false;
+            Func<string, bool> schedule = RebootDelete;
+            string full = Path.GetFullPath(path);
+            if (schedule != null && schedule(full))
+            {
+                scheduled = true;
+                error = string.Empty;
+                AppLog.Info("Se eliminará al reiniciar: " + full);
+                return true;
+            }
+            error += " No se pudo programar el borrado al reiniciar.";
+            return false;
         }
 
         private static string HashHandle(SafeFileHandle handle)
@@ -791,6 +865,155 @@ namespace ClamGuard
             {
                 return false;
             }
+        }
+    }
+
+    /// <summary>Un archivo que no se pudo poner en cuarentena porque estaba en uso.</summary>
+    [DataContract]
+    public sealed class PendingItem
+    {
+        [DataMember(Order = 1)] public string Path;
+        [DataMember(Order = 2)] public string Signature;
+        [DataMember(Order = 3)] public string AddedUtc;
+    }
+
+    /// <summary>
+    /// Cuarentena pendiente (pending-quarantine.json en la carpeta de datos, escritura
+    /// atómica): archivos detectados que siguen en uso tras cortar y reintentar, por
+    /// ejemplo una DLL cargada en un proceso protegido. El servicio los reintenta al
+    /// arrancar y cada 10 min.
+    /// </summary>
+    public static class PendingQuarantine
+    {
+        private static readonly object Sync = new object();
+        private const string LockName = "pending-quarantine";
+        private static readonly TimeSpan LockTimeout = TimeSpan.FromSeconds(10);
+
+        public static string FilePath
+        {
+            get { return System.IO.Path.Combine(AppPaths.DataDir, "pending-quarantine.json"); }
+        }
+
+        /// <summary>Apunta el archivo (una sola vez por ruta).</summary>
+        public static void Add(string path, string signature)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            string full;
+            try { full = System.IO.Path.GetFullPath(path); }
+            catch { return; }
+            lock (Sync)
+            {
+                DataLock fileLock = DataLock.Acquire(LockName, LockTimeout);
+                try
+                {
+                    List<PendingItem> items = Read();
+                    foreach (PendingItem item in items)
+                    {
+                        if (string.Equals(item.Path, full, StringComparison.OrdinalIgnoreCase))
+                        {
+                            item.Signature = signature;
+                            JsonStore.Save(FilePath, items);
+                            return;
+                        }
+                    }
+                    PendingItem added = new PendingItem();
+                    added.Path = full;
+                    added.Signature = signature;
+                    added.AddedUtc = AppState.ToUtc(DateTime.UtcNow);
+                    items.Add(added);
+                    JsonStore.Save(FilePath, items);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("No se pudo guardar la cuarentena pendiente: " + ex.Message);
+                }
+                finally
+                {
+                    if (fileLock != null) fileLock.Dispose();
+                }
+            }
+        }
+
+        public static IList<PendingItem> Load()
+        {
+            lock (Sync) return Read();
+        }
+
+        /// <summary>
+        /// Reintenta cada archivo con <paramref name="quarantine"/> (ruta, firma; true si ya
+        /// está resuelto). Lo que ya no existe sale sin reintentar. Devuelve cuántos quedan.
+        /// </summary>
+        public static int RetryAll(Func<string, string, bool> quarantine)
+        {
+            lock (Sync)
+            {
+                List<PendingItem> items = Read();
+                if (items.Count == 0) return 0;
+                List<PendingItem> left = new List<PendingItem>();
+                foreach (PendingItem item in items)
+                {
+                    bool done;
+                    try
+                    {
+                        done = !File.Exists(item.Path) || (quarantine != null && quarantine(item.Path, item.Signature));
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Warn("Cuarentena pendiente: no se pudo reintentar " + item.Path + ": " + ex.Message);
+                        done = false;
+                    }
+                    if (!done) left.Add(item);
+                }
+                // Se vuelve a leer dentro del candado: lo apuntado mientras se reintentaba se conserva.
+                DataLock fileLock = DataLock.Acquire(LockName, LockTimeout);
+                try
+                {
+                    List<PendingItem> current = Read();
+                    List<PendingItem> result = new List<PendingItem>(left);
+                    foreach (PendingItem item in current)
+                    {
+                        bool known = false;
+                        foreach (PendingItem old in items)
+                            if (string.Equals(old.Path, item.Path, StringComparison.OrdinalIgnoreCase)) known = true;
+                        if (!known) result.Add(item);
+                    }
+                    JsonStore.Save(FilePath, result);
+                    return result.Count;
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("No se pudo guardar la cuarentena pendiente: " + ex.Message);
+                    return left.Count;
+                }
+                finally
+                {
+                    if (fileLock != null) fileLock.Dispose();
+                }
+            }
+        }
+
+        private static List<PendingItem> Read()
+        {
+            List<PendingItem> result = new List<PendingItem>();
+            try
+            {
+                string file = FilePath;
+                if (!File.Exists(file)) return result;
+                using (FileStream fs = File.OpenRead(file))
+                {
+                    if (fs.Length == 0) return result;
+                    DataContractJsonSerializer ser = new DataContractJsonSerializer(typeof(List<PendingItem>));
+                    List<PendingItem> items = ser.ReadObject(fs) as List<PendingItem>;
+                    if (items == null) return result;
+                    foreach (PendingItem item in items)
+                        if (item != null && !string.IsNullOrEmpty(item.Path)) result.Add(item);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("No se pudo leer la cuarentena pendiente: " + ex.Message);
+            }
+            return result;
         }
     }
 }

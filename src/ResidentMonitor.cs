@@ -1067,6 +1067,30 @@ namespace ClamGuard
                 signature.IndexOf(".PUA.", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        /// <summary>Acción del historial cuando la cuarentena queda pendiente (archivo en uso).</summary>
+        public const string ActionPendingQuarantine = "se pondrá en cuarentena al reiniciar";
+        /// <summary>Acción del historial con la política de borrar y el archivo en uso.</summary>
+        public const string ActionPendingDelete = "se eliminará al reiniciar";
+
+        /// <summary>Espera antes de reintentar la cuarentena de un archivo en uso.</summary>
+        public static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(2);
+
+        /// <summary>Corte de los procesos del archivo detectado (sustituible en las pruebas).</summary>
+        public static Func<string, string, KillReport> StopProcesses = ProcessTerminator.StopForDetection;
+
+        /// <summary>Cuarentena con nota (sustituible en las pruebas; null = la real).</summary>
+        public static Func<string, string, string, QuarantineResult> Quarantine = QuarantineStore.QuarantineFile;
+
+        /// <summary>Espera del reintento (sustituible en las pruebas).</summary>
+        public static Action<TimeSpan> Wait = Thread.Sleep;
+
+        /// <summary>
+        /// Actúa sobre una detección del motor: primero corta sus procesos (según
+        /// <see cref="ProcessKillPolicy"/>), luego la cuarentena o el borrado. Si el archivo
+        /// sigue en uso se reintenta una vez tras <see cref="RetryDelay"/> y, si aún falla,
+        /// queda en <see cref="PendingQuarantine"/> (con la política de borrar, además se
+        /// programa su borrado al reiniciar). La nota del corte va al historial.
+        /// </summary>
         public static void Apply(AppSettings settings, string path, string signature,
             Action<LogLevel, string> log)
         {
@@ -1092,18 +1116,35 @@ namespace ClamGuard
                 return;
             }
 
+            // Primero se corta: así el archivo deja de estar en uso.
+            string note = StopFor(path, signature, log);
+
             if (settings.IsDeletePolicy && !IsHeuristic(signature))
             {
                 bool scheduled;
+                bool inUse;
                 string error;
-                bool deleted = QuarantineStore.DeleteFilePermanently(path, signature, out scheduled, out error);
-                if (deleted)
+                bool deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, false, out scheduled, out inUse, out error);
+                if (!deleted && inUse && File.Exists(path))
+                {
+                    Pause();
+                    deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, true, out scheduled, out inUse, out error);
+                }
+                if (deleted && !scheduled)
                 {
                     if (log != null) log(LogLevel.Ok, "Archivo eliminado: " + path);
                 }
                 else if (!File.Exists(path))
                 {
-                    NoteRemovedByOther(path, signature, log);
+                    NoteRemovedByOther(path, signature, note, log);
+                }
+                else if (inUse)
+                {
+                    PendingQuarantine.Add(path, signature);
+                    ThreatHistory.Add(FullPath(path), signature ?? string.Empty, ThreatHistory.WithNote(ActionPendingDelete, note), string.Empty);
+                    // Error: la vigilancia del arranque lo anota como «en uso».
+                    if (log != null) log(LogLevel.Error, "El archivo está en uso; se eliminará al reiniciar: " + path +
+                        (scheduled ? string.Empty : " (" + error + ")"));
                 }
                 else if (log != null)
                 {
@@ -1112,14 +1153,28 @@ namespace ClamGuard
                 return;
             }
 
-            QuarantineResult result = QuarantineStore.QuarantineFile(path, signature);
+            Func<string, string, string, QuarantineResult> quarantine = QuarantineAction();
+            QuarantineResult result = quarantine(path, signature, note);
+            if (!result.Success && result.InUse && File.Exists(path))
+            {
+                Pause();
+                result = quarantine(path, signature, note);
+            }
             if (result.Success)
             {
                 if (log != null) log(LogLevel.Ok, "Puesto en cuarentena: " + path);
             }
             else if (!File.Exists(path))
             {
-                NoteRemovedByOther(path, signature, log);
+                NoteRemovedByOther(path, signature, note, log);
+            }
+            else if (result.InUse)
+            {
+                PendingQuarantine.Add(path, signature);
+                ThreatHistory.Add(FullPath(path), signature ?? string.Empty, ThreatHistory.WithNote(ActionPendingQuarantine, note),
+                    result.Entry == null ? string.Empty : result.Entry.Sha256);
+                // Error: la vigilancia del arranque lo anota como «en uso».
+                if (log != null) log(LogLevel.Error, "El archivo está en uso; se pondrá en cuarentena al reiniciar: " + path);
             }
             else if (log != null)
             {
@@ -1128,14 +1183,79 @@ namespace ClamGuard
         }
 
         /// <summary>
+        /// Reintento de un archivo de <see cref="PendingQuarantine"/> (el servicio, al arrancar
+        /// y cada 10 min): corta y aplica la política sin volver a esperar ni apuntarlo. True
+        /// si ya está resuelto (en cuarentena, borrado, desaparecido, permitido o excluido).
+        /// </summary>
+        public static bool RetryPending(AppSettings settings, string path, string signature)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return true;
+            if (settings == null) settings = AppSettings.Load();
+            if (DefenderPaths.IsDefenderPath(path) || settings.IsUserExcluded(path)) return true;
+            string allowedHash;
+            if (AllowList.IsAllowed(path, out allowedHash)) return true;
+            string note = StopFor(path, signature, AppLog.Write);
+            if (settings.IsDeletePolicy && !IsHeuristic(signature))
+            {
+                bool scheduled;
+                bool inUse;
+                string error;
+                bool deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, false, out scheduled, out inUse, out error);
+                return deleted || !File.Exists(path);
+            }
+            QuarantineResult result = QuarantineAction()(path, signature, note);
+            if (result.Success) AppLog.Ok("Cuarentena pendiente completada: " + path);
+            return result.Success || !File.Exists(path);
+        }
+
+        // Corta los procesos del archivo; nunca lanza. Devuelve la nota para el historial.
+        private static string StopFor(string path, string signature, Action<LogLevel, string> log)
+        {
+            Func<string, string, KillReport> stop = StopProcesses;
+            if (stop == null) return string.Empty;
+            try
+            {
+                KillReport report = stop(path, signature);
+                if (report == null || string.IsNullOrEmpty(report.Note)) return string.Empty;
+                if (log != null) log(LogLevel.Info, "Corte de procesos (" + path + "): " + report.Note);
+                return report.Note;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Corte de procesos: " + ex.Message);
+                return string.Empty;
+            }
+        }
+
+        private static Func<string, string, string, QuarantineResult> QuarantineAction()
+        {
+            Func<string, string, string, QuarantineResult> quarantine = Quarantine;
+            if (quarantine != null) return quarantine;
+            return QuarantineStore.QuarantineFile;
+        }
+
+        private static void Pause()
+        {
+            Action<TimeSpan> wait = Wait;
+            try { if (wait != null) wait(RetryDelay); }
+            catch { }
+        }
+
+        private static string FullPath(string path)
+        {
+            try { return Path.GetFullPath(path); }
+            catch { return path; }
+        }
+
+        /// <summary>
         /// El archivo desapareció antes de poder actuar: lo normal es que Windows
         /// Defender lo detectara a la vez y lo eliminara. No es un error.
         /// </summary>
-        private static void NoteRemovedByOther(string path, string signature, Action<LogLevel, string> log)
+        private static void NoteRemovedByOther(string path, string signature, string note, Action<LogLevel, string> log)
         {
             if (log != null)
                 log(LogLevel.Info, "El archivo ya no existe; probablemente lo eliminó Windows Defender: " + path);
-            ThreatHistory.Add(path, signature, "eliminada por otro programa", string.Empty);
+            ThreatHistory.Add(path, signature, ThreatHistory.WithNote("eliminada por otro programa", note), string.Empty);
         }
     }
 

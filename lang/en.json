@@ -1354,5 +1354,15 @@
   "Comando: {0}": "Command: {0}",
   "¿Quitar «{0}» del inicio de Windows?\n\n{1}\n\nEl archivo no se borra: solo deja de iniciarse con Windows.": "Remove \"{0}\" from Windows startup?\n\n{1}\n\nThe file is not deleted: it just stops starting with Windows.",
   "No se pudo quitar del inicio: {0}": "Could not remove it from startup: {0}",
-  "Quitado del inicio por el usuario": "Removed from startup by the user"
+  "Quitado del inicio por el usuario": "Removed from startup by the user",
+  "Proceso detenido": "Process stopped",
+  "No se ha detenido: protegido": "Not stopped: protected",
+  "No se pudo detener: ": "Could not stop: ",
+  "No se ha detenido: detección heurística en un programa firmado": "Not stopped: heuristic detection in a signed program",
+  "No se ha detenido: archivo permitido": "Not stopped: allowed file",
+  "el proceso sigue en marcha": "the process is still running",
+  "se pondrá en cuarentena al reiniciar": "will be quarantined on restart",
+  "se eliminará al reiniciar": "will be deleted on restart",
+  "ClamGuard: amenaza detectada y se ha detenido el proceso": "ClamGuard: threat detected and the process was stopped",
+  "Reinicia el equipo para terminar de poner en cuarentena una amenaza": "Restart the computer to finish quarantining a threat"
 }

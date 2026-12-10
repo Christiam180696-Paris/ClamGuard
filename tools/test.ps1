@@ -64,6 +64,36 @@ function New-Junction([string]$link, [string]$target) {
 
 function Section([string]$title) { Write-Host ''; Write-Host "== $title" }
 
+# Ninguna prueba corta procesos reales, programa borrados al reiniciar ni espera los 2 s
+# del reintento: ganchos seguros (compilados, validos en cualquier hilo) para todo el archivo.
+try {
+    $safeRefDll = Join-Path $work 'ClamGuard.Ref0.dll'
+    Copy-Item $Exe $safeRefDll -Force
+    Add-Type -ReferencedAssemblies $safeRefDll -TypeDefinition @"
+using System;
+public static class TaSafe
+{
+    public static ClamGuard.KillReport NoStop(string path, string signature)
+    {
+        ClamGuard.KillReport r = new ClamGuard.KillReport();
+        r.Note = string.Empty;
+        return r;
+    }
+    public static void NoWait(TimeSpan t) { }
+    public static bool NoSchedule(string path) { return false; }
+    public static Func<string, string, ClamGuard.KillReport> Stop() { return NoStop; }
+    public static Action<TimeSpan> Wait() { return NoWait; }
+    public static Func<string, bool> Schedule() { return NoSchedule; }
+}
+"@
+    [ClamGuard.ThreatActions]::StopProcesses = [TaSafe]::Stop()
+    [ClamGuard.ThreatActions]::Wait = [TaSafe]::Wait()
+    [ClamGuard.QuarantineStore]::RebootDelete = [TaSafe]::Schedule()
+} catch {
+    Write-Host "  [FAIL] Ganchos seguros de corte y reintento no disponibles: $($_.Exception.Message)" -ForegroundColor Red
+    $script:failures++
+}
+
 # --- Carpetas de confianza ---------------------------------------------------
 Section 'Carpetas de ejecutables de confianza'
 $sys32 = Join-Path $env:WINDIR 'System32'
@@ -6292,6 +6322,211 @@ public static class PkPred
     Check 'Corte verificado: sin datos no se corta' ($CF::TerminateVerified($null, $no, [ref]$kd2) -eq [ClamGuard.KillOutcome]::NotVerified)
 } catch {
     Check 'Procesos: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+}
+
+# --- Proteccion: cortar en las vias del servicio y cuarentena pendiente -------------------
+Section 'Proteccion: cortar antes de la cuarentena y cuarentena pendiente'
+$taDir = Join-Path ([IO.Path]::GetTempPath()) ('ClamGuardTest-ta-' + [Guid]::NewGuid().ToString('N'))
+$taHold = $null
+$taMf = $null
+$TA = [ClamGuard.ThreatActions]
+$aAcute = [string][char]0x00E1
+$taPendingText = 'se pondr' + $aAcute + ' en cuarentena al reiniciar'
+$taDeleteText = 'se eliminar' + $aAcute + ' al reiniciar'
+try {
+    $PQ = [ClamGuard.PendingQuarantine]
+    New-Item -ItemType Directory -Path $taDir | Out-Null
+    Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public class TaRec
+{
+    public List<string> Calls = new List<string>();
+    public string Note = "Proceso detenido (PID 4242)";
+    public bool QuarantineInUse;
+    public List<string> Scheduled = new List<string>();
+    public bool RetryOk = true;
+    public List<string> Retried = new List<string>();
+    public ClamGuard.KillReport Stop(string path, string signature)
+    {
+        Calls.Add("stop");
+        ClamGuard.KillReport r = new ClamGuard.KillReport();
+        r.Stopped = 1;
+        r.Note = Note;
+        return r;
+    }
+    public ClamGuard.QuarantineResult Quarantine(string path, string signature, string note)
+    {
+        Calls.Add("quarantine");
+        if (QuarantineInUse)
+        {
+            ClamGuard.QuarantineResult f = new ClamGuard.QuarantineResult();
+            f.InUse = true;
+            f.Error = "en uso";
+            return f;
+        }
+        return ClamGuard.QuarantineStore.QuarantineFile(path, signature, note);
+    }
+    public void Wait(TimeSpan t) { Calls.Add("wait:" + (int)t.TotalSeconds); }
+    public bool Schedule(string path) { Scheduled.Add(path); return true; }
+    public bool Retry(string path, string signature) { Retried.Add(path); return RetryOk; }
+    public Func<string, string, ClamGuard.KillReport> StopFunc() { return Stop; }
+    public Func<string, string, string, ClamGuard.QuarantineResult> QuarantineFunc() { return Quarantine; }
+    public Action<TimeSpan> WaitFunc() { return Wait; }
+    public Func<string, bool> ScheduleFunc() { return Schedule; }
+    public Func<string, string, bool> RetryFunc() { return Retry; }
+}
+"@
+    $taLog = New-Object System.Collections.Generic.List[string]
+    $taLogger = [Action[ClamGuard.LogLevel, string]]{ param($l, $m) $taLog.Add("$l|$m") }
+    function Get-TaHistory([string]$path) {
+        @([ClamGuard.ThreatHistory]::Load() | Where-Object { [string]::Equals($_.Path, $path, [StringComparison]::OrdinalIgnoreCase) })
+    }
+
+    # 1. Orden: primero se corta, luego la cuarentena; la nota del corte va al historial.
+    $rec = New-Object TaRec
+    $TA::StopProcesses = $rec.StopFunc()
+    $TA::Quarantine = $rec.QuarantineFunc()
+    $TA::Wait = $rec.WaitFunc()
+    $f1 = Join-Path $taDir 'orden.exe'
+    [IO.File]::WriteAllText($f1, 'malo')
+    $TA::Apply((New-Object ClamGuard.AppSettings), $f1, 'Win.Trojan.TaOrden', $taLogger)
+    Check 'Corte: Apply corta antes de la cuarentena' (($rec.Calls -join ',') -eq 'stop,quarantine') ($rec.Calls -join ',')
+    Check 'Corte: el archivo queda en cuarentena' (-not (Test-Path $f1))
+    $h1 = Get-TaHistory $f1
+    Check 'Corte: el historial lleva la nota del corte' ($h1.Count -ge 1 -and $h1[0].Action -eq 'cuarentena. Proceso detenido (PID 4242)') (($h1 | ForEach-Object { $_.Action }) -join ' / ')
+
+    # 2. Cuarentena que falla por uso dos veces: espera 2 s, reintenta y queda pendiente.
+    $rec = New-Object TaRec
+    $rec.QuarantineInUse = $true
+    $TA::StopProcesses = $rec.StopFunc()
+    $TA::Quarantine = $rec.QuarantineFunc()
+    $TA::Wait = $rec.WaitFunc()
+    $f2 = Join-Path $taDir 'enuso.dll'
+    [IO.File]::WriteAllText($f2, 'malo')
+    $taLog.Clear()
+    $TA::Apply((New-Object ClamGuard.AppSettings), $f2, 'Win.Trojan.TaUso', $taLogger)
+    Check 'Pendiente: se reintenta una vez tras 2 s' (($rec.Calls -join ',') -eq 'stop,quarantine,wait:2,quarantine') ($rec.Calls -join ',')
+    $p2 = @($PQ::Load() | Where-Object { [string]::Equals($_.Path, [IO.Path]::GetFullPath($f2), [StringComparison]::OrdinalIgnoreCase) })
+    Check 'Pendiente: la ruta queda en pending-quarantine.json' ($p2.Count -eq 1 -and $p2[0].Signature -eq 'Win.Trojan.TaUso' -and (Test-Path (Join-Path $env:CLAMGUARD_DATA 'pending-quarantine.json'))) ("pendientes: " + @($PQ::Load()).Count)
+    $h2 = Get-TaHistory $f2
+    Check 'Pendiente: el historial dice que se pondra en cuarentena al reiniciar' ($h2.Count -eq 1 -and $h2[0].Action.StartsWith($taPendingText) -and $h2[0].Action.Contains('Proceso detenido (PID 4242)')) (($h2 | ForEach-Object { $_.Action }) -join ' / ')
+    Check 'Pendiente: el registro lo anota como error (la vigilancia del arranque lo ve en uso)' (@($taLog | Where-Object { $_ -like 'Error|*' }).Count -eq 1) ($taLog -join ' / ')
+    Check 'Pendiente: anadirlo otra vez no lo duplica' ($(
+        $PQ::Add($f2, 'Win.Trojan.TaUso')
+        @($PQ::Load() | Where-Object { [string]::Equals($_.Path, [IO.Path]::GetFullPath($f2), [StringComparison]::OrdinalIgnoreCase) }).Count -eq 1))
+
+    # 3. Politica de borrar con el archivo en uso: pendiente y borrado programado al reiniciar.
+    $rec = New-Object TaRec
+    $TA::StopProcesses = $rec.StopFunc()
+    $TA::Wait = $rec.WaitFunc()
+    [ClamGuard.QuarantineStore]::RebootDelete = $rec.ScheduleFunc()
+    $f3 = Join-Path $taDir 'borrar.exe'
+    [IO.File]::WriteAllText($f3, 'malo')
+    $taHold = New-Object IO.FileStream($f3, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $delSettings = New-Object ClamGuard.AppSettings
+    $delSettings.QuarantineAction = 'delete'
+    $TA::Apply($delSettings, $f3, 'Win.Trojan.TaBorrar', $taLogger)
+    Check 'Borrar en uso: se programa el borrado al reiniciar' ($rec.Scheduled.Count -eq 1 -and [string]::Equals($rec.Scheduled[0], [IO.Path]::GetFullPath($f3), [StringComparison]::OrdinalIgnoreCase)) ($rec.Scheduled -join ' / ')
+    Check 'Borrar en uso: corta, espera 2 s y reintenta' (($rec.Calls -join ',') -eq 'stop,wait:2') ($rec.Calls -join ',')
+    $p3 = @($PQ::Load() | Where-Object { [string]::Equals($_.Path, [IO.Path]::GetFullPath($f3), [StringComparison]::OrdinalIgnoreCase) })
+    Check 'Borrar en uso: tambien queda pendiente' ($p3.Count -eq 1)
+    $h3 = Get-TaHistory $f3
+    Check 'Borrar en uso: el historial dice que se eliminara al reiniciar' ($h3.Count -eq 1 -and $h3[0].Action.StartsWith($taDeleteText) -and $h3[0].Action.Contains('Proceso detenido (PID 4242)')) (($h3 | ForEach-Object { $_.Action }) -join ' / ')
+    # DeleteFilePermanently con borrado programado (archivo en uso).
+    $rec.Scheduled.Clear()
+    $sch = $false; $inUse = $false; $derr = $null
+    $dOk = [ClamGuard.QuarantineStore]::DeleteFilePermanently($f3, 'Win.Trojan.TaBorrar', '', $true, [ref]$sch, [ref]$inUse, [ref]$derr)
+    Check 'Borrar en uso: DeleteFilePermanently programa el borrado (scheduled)' ($dOk -and $sch -and $inUse -and $rec.Scheduled.Count -eq 1) ("ok={0} sch={1} uso={2} err={3}" -f $dOk, $sch, $inUse, $derr)
+    $rec.Scheduled.Clear()
+    $dOk2 = [ClamGuard.QuarantineStore]::DeleteFilePermanently($f3, 'Win.Trojan.TaBorrar', [ref]$sch, [ref]$derr)
+    Check 'Borrar en uso: sin pedirlo no se programa nada' ((-not $dOk2) -and (-not $sch) -and $rec.Scheduled.Count -eq 0)
+    $taHold.Dispose(); $taHold = $null
+    [ClamGuard.QuarantineStore]::RebootDelete = [TaSafe]::Schedule()
+
+    # 4. Reintento: lo que ya se puede poner en cuarentena sale de la lista.
+    $rec = New-Object TaRec
+    $rec.RetryOk = $false
+    $left = $PQ::RetryAll($rec.RetryFunc())
+    Check 'Reintento: si sigue fallando, se conserva' ($left -ge 2 -and $left -eq @($PQ::Load()).Count -and $rec.Retried.Count -eq $left) ("quedan {0}, reintentos {1}" -f $left, $rec.Retried.Count)
+    $PQ::Add((Join-Path $taDir 'ya-no-existe.exe'), 'Win.Trojan.TaFuera')
+    $rec = New-Object TaRec
+    $left = $PQ::RetryAll($rec.RetryFunc())
+    Check 'Reintento: con la cuarentena funcionando no queda ninguno' ($left -eq 0 -and @($PQ::Load()).Count -eq 0) ("quedan " + $left)
+    Check 'Reintento: un archivo que ya no existe no se reintenta' (@($rec.Retried | Where-Object { $_ -like '*ya-no-existe*' }).Count -eq 0) ($rec.Retried -join ' / ')
+    $pqFile = Join-Path $env:CLAMGUARD_DATA 'pending-quarantine.json'
+    $pqText = if (Test-Path $pqFile) { ([IO.File]::ReadAllText($pqFile)) -replace '\s', '' } else { '' }
+    Check 'Reintento: el archivo queda vacio' ($pqText -eq '' -or $pqText -eq '[]') $pqText
+
+    # 5. Reintento real del servicio: cuarentena segun la politica.
+    $f5 = Join-Path $taDir 'reintento.exe'
+    [IO.File]::WriteAllText($f5, 'malo')
+    $TA::Quarantine = $rec.QuarantineFunc()
+    Check 'Reintento del servicio: pone en cuarentena el archivo libre' ($TA::RetryPending((New-Object ClamGuard.AppSettings), $f5, 'Win.Trojan.TaReintento') -and -not (Test-Path $f5))
+
+    # 6. Archivo de Windows Defender: no se corta nada.
+    $rec = New-Object TaRec
+    $TA::StopProcesses = $rec.StopFunc()
+    $TA::Quarantine = $rec.QuarantineFunc()
+    $defFile = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Microsoft\Windows Defender\Scans\ta-prueba.bin'
+    $TA::Apply((New-Object ClamGuard.AppSettings), $defFile, 'Win.Trojan.TaDefender', $taLogger)
+    Check 'Corte: un archivo de Windows Defender no se corta' ($rec.Calls.Count -eq 0) ($rec.Calls -join ',')
+
+    # 7. Bandeja: con pendientes se recomienda reiniciar.
+    $PQ::Add($f2, 'Win.Trojan.TaUso')
+    Check 'Bandeja: sin pendientes no hay aviso' ($null -eq [ClamGuard.MainForm]::PendingQuarantineHint(0))
+    $taBalloons = New-Object System.Collections.ArrayList
+    $taHook = [Action[string, string, System.Windows.Forms.ToolTipIcon]]{ param($t, $x, $i) [void]$taBalloons.Add([string]$t + '|' + [string]$x) }
+    $taMf = [ClamGuard.MainForm]::new($false, $null, $true)
+    $taMf.BalloonHook = $taHook
+    $hint = $taMf.CheckPendingQuarantine()
+    $restart = 'Reinicia el equipo para terminar de poner en cuarentena una amenaza'
+    Check 'Bandeja: con pendientes recomienda reiniciar' ($hint -eq $restart -and $taBalloons.Count -eq 1 -and $taBalloons[0].Contains($restart)) (($taBalloons -join ' / ') + ' | ' + $hint)
+    $null = $taMf.CheckPendingQuarantine()
+    Check 'Bandeja: el globo de reiniciar sale una sola vez' ($taBalloons.Count -eq 1) ($taBalloons -join ' / ')
+
+    # 8. Globo de amenaza: menciona el proceso detenido cuando el historial lo dice.
+    $now = [DateTime]::UtcNow
+    $recs = New-Object 'System.Collections.Generic.List[ClamGuard.ThreatRecord]'
+    $r1 = New-Object ClamGuard.ThreatRecord; $r1.Utc = $now; $r1.Path = 'C:\x\malo.exe'; $r1.Action = 'cuarentena. Proceso detenido (PID 12)'
+    $recs.Add($r1)
+    $stoppedTitle = 'ClamGuard: amenaza detectada y se ha detenido el proceso'
+    Check 'Globo: con el proceso detenido lo menciona' ([ClamGuard.MainForm]::ThreatBalloonTitle('C:\X\MALO.exe', $now, $recs) -eq $stoppedTitle)
+    Check 'Globo: otro archivo, globo normal' ([ClamGuard.MainForm]::ThreatBalloonTitle('C:\x\otro.exe', $now, $recs) -eq 'ClamGuard: amenaza detectada')
+    $r1.Action = 'cuarentena. No se ha detenido: protegido'
+    Check 'Globo: si no se detuvo, globo normal' ([ClamGuard.MainForm]::ThreatBalloonTitle('C:\x\malo.exe', $now, $recs) -eq 'ClamGuard: amenaza detectada')
+    $r1.Action = 'cuarentena. Proceso detenido (PID 12)'; $r1.Utc = $now.AddHours(-3)
+    Check 'Globo: un corte antiguo del mismo archivo no cuenta' ([ClamGuard.MainForm]::ThreatBalloonTitle('C:\x\malo.exe', $now, $recs) -eq 'ClamGuard: amenaza detectada')
+
+    # 9. Ingles de los textos nuevos.
+    [ClamGuard.L10n]::Load('en')
+    $TH = [ClamGuard.ThreatHistory]
+    Check 'Ingles: cuarentena con proceso detenido' ($TH::TranslateAction('cuarentena. Proceso detenido (PID 12, 13)') -eq 'quarantined. Process stopped (PID 12, 13)') $TH::TranslateAction('cuarentena. Proceso detenido (PID 12, 13)')
+    $enPending = $TH::TranslateAction($taPendingText + '. No se ha detenido: protegido')
+    Check 'Ingles: pendiente y protegido' ($enPending -eq 'will be quarantined on restart. Not stopped: protected') $enPending
+    $enDelete = $TH::TranslateAction($taDeleteText + '. No se ha detenido: archivo permitido')
+    Check 'Ingles: borrado al reiniciar y permitido' ($enDelete -eq 'will be deleted on restart. Not stopped: allowed file') $enDelete
+    $enHeur = $TH::TranslateAction('eliminado. No se ha detenido: detecci' + [char]0x00F3 + 'n heur' + [char]0x00ED + 'stica en un programa firmado')
+    Check 'Ingles: heuristica firmada' ($enHeur -eq 'deleted. Not stopped: heuristic detection in a signed program') $enHeur
+    $enFail = $TH::TranslateAction('cuarentena. No se pudo detener: el proceso sigue en marcha (PID 9)')
+    Check 'Ingles: no se pudo detener' ($enFail -eq 'quarantined. Could not stop: the process is still running (PID 9)') $enFail
+    Check 'Ingles: globo con proceso detenido' ([ClamGuard.L10n]::Tr($stoppedTitle) -eq 'ClamGuard: threat detected and the process was stopped')
+    Check 'Ingles: recomendacion de reiniciar' ([ClamGuard.MainForm]::PendingQuarantineHint(1) -eq 'Restart the computer to finish quarantining a threat')
+} catch {
+    Check 'Corte en las vias del servicio: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    [ClamGuard.L10n]::Load('es-ES')
+    if ($taHold -ne $null) { $taHold.Dispose() }
+    if ($taMf -ne $null) { $taMf.Dispose() }
+    try {
+        $TA::StopProcesses = [TaSafe]::Stop()
+        $TA::Wait = [TaSafe]::Wait()
+        [ClamGuard.QuarantineStore]::RebootDelete = [TaSafe]::Schedule()
+        $TA::Quarantine = $null
+    } catch { }
+    $pqLeft = Join-Path $env:CLAMGUARD_DATA 'pending-quarantine.json'
+    if (Test-Path $pqLeft) { Remove-Item $pqLeft -Force }
+    if (Test-Path $taDir) { Remove-Item $taDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host ''

@@ -541,7 +541,7 @@ namespace ClamGuard
                     }
                     ListViewItem item = new ListViewItem(r.LocalText);
                     item.SubItems.Add(string.IsNullOrEmpty(r.Threat) ? "-" : L10n.Tr(r.Threat));
-                    item.SubItems.Add(string.IsNullOrEmpty(r.Action) ? "-" : L10n.Tr(r.Action));
+                    item.SubItems.Add(string.IsNullOrEmpty(r.Action) ? "-" : ThreatHistory.TranslateAction(r.Action));
                     item.SubItems.Add(r.Path);
                     item.Tag = r;
                     _list.Items.Add(item);

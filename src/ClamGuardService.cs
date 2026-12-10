@@ -72,6 +72,10 @@ namespace ClamGuard
                 AppLog.Warn("Preparación inicial: " + ex.Message);
             }
 
+            // Cuarentena pendiente (archivos que estaban en uso): antes de arrancar el
+            // residente y de que inicie la sesión, cuando nada los tiene abiertos.
+            RetryPendingQuarantine();
+
             _clamd = new ClamdHost(delegate { return CurrentSettings; }, _stop.Token);
             _monitor = new FileMonitor(delegate { return CurrentSettings; }, _clamd, _stop.Token);
             _usb = new RemovableDriveWatcher(delegate { return CurrentSettings; }, _stop.Token);
@@ -145,6 +149,7 @@ namespace ClamGuard
             CancellationToken token = _stop.Token;
             bool started = false;
             int quarantineTicks = 0;
+            int pendingTicks = 0;
 
             // Convivencia con Windows Defender: exclusiones y reactivarlo si una
             // versión anterior lo dejó en pausa (también tras un cierre inesperado).
@@ -170,6 +175,13 @@ namespace ClamGuard
                     {
                         quarantineTicks = 0;
                         QuarantineStore.EnforceLimits(CurrentSettings);
+                    }
+
+                    // Cuarentena pendiente cada ~10 minutos.
+                    if (++pendingTicks >= 30)
+                    {
+                        pendingTicks = 0;
+                        RetryPendingQuarantine();
                     }
 
                     if (!defenderRetried && defenderTask.IsCompleted && ++defenderTicks >= 30)
@@ -216,6 +228,25 @@ namespace ClamGuard
             }
 
             AppLog.Info("Supervisor detenido.");
+        }
+
+        /// <summary>Reintenta la cuarentena pendiente. Nunca lanza.</summary>
+        private void RetryPendingQuarantine()
+        {
+            try
+            {
+                if (PendingQuarantine.Load().Count == 0) return;
+                int left = PendingQuarantine.RetryAll(delegate (string path, string signature)
+                {
+                    return ThreatActions.RetryPending(CurrentSettings, path, signature);
+                });
+                if (left > 0) AppLog.Warn("Cuarentena pendiente: " + left + " archivo(s) siguen en uso.");
+                else AppLog.Ok("Cuarentena pendiente completada.");
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Cuarentena pendiente: " + ex.Message);
+            }
         }
 
         /// <summary>
