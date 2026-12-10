@@ -214,6 +214,8 @@ watches Windows startup (see
 
 ### More watched folders
 
+New in version **1.4.0**.
+
 The **Also watch AppData, Startup, ProgramData and Outlook attachments** switch
 (**Settings → Advanced protection**, on by default) adds, for each user profile:
 
@@ -238,6 +240,8 @@ same folders as in earlier versions are watched.
 
 ### USB drives and external disks
 
+New in version **1.4.0**.
+
 Besides flash drives (removable drives), ClamGuard treats **fixed disks
 connected over USB** (external disks) as USB, according to WMI
 (`MSFT_Disk.BusType = 7` or `Win32_DiskDrive.InterfaceType = 'USB'`).
@@ -255,6 +259,8 @@ connected over USB** (external disks) as USB, according to WMI
   USB drive is scanned or watched.
 
 ### Windows startup monitoring
+
+New in version **1.4.0**.
 
 The resident service watches what runs automatically when Windows starts:
 

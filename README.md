@@ -223,6 +223,8 @@ vigila el arranque de Windows (ver
 
 ### Más carpetas vigiladas
 
+Novedad de la versión **1.4.0**.
+
 El interruptor **Vigilar también AppData, Inicio, ProgramData y adjuntos de
 Outlook** (**Ajustes → Protección avanzada**, activado por defecto) añade a la
 vigilancia, en cada perfil de usuario:
@@ -248,6 +250,8 @@ al apagar el interruptor se vigila lo mismo que en versiones anteriores.
 
 ### Unidades USB y discos externos
 
+Novedad de la versión **1.4.0**.
+
 Además de los pendrives (unidades extraíbles), ClamGuard trata como USB los
 **discos fijos conectados por USB** (discos externos), según WMI
 (`MSFT_Disk.BusType = 7` o `Win32_DiskDrive.InterfaceType = 'USB'`).
@@ -268,6 +272,8 @@ Además de los pendrives (unidades extraíbles), ClamGuard trata como USB los
   analiza ni se vigila ninguna unidad USB.
 
 ### Vigilancia del arranque de Windows
+
+Novedad de la versión **1.4.0**.
 
 El servicio residente vigila lo que se ejecuta solo al iniciar Windows:
 
