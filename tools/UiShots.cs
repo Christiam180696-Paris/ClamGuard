@@ -121,6 +121,15 @@ namespace ClamGuard
                     Save(form, outDir, "ajustes-" + section.Value + "-" + suffix); saved++;
                 }
 
+                // Interruptor de la vigilancia ampliada (Protección avanzada, más abajo).
+                FieldInfo scrollField = typeof(SettingsPage).GetField("_scroll", BindingFlags.Instance | BindingFlags.NonPublic);
+                ScrollableControl scroll = scrollField == null ? null : scrollField.GetValue(page) as ScrollableControl;
+                if (scroll == null || page.ExtendedPathsToggle == null)
+                    throw new InvalidOperationException("No se encontro el interruptor de vigilancia ampliada en Ajustes.");
+                scroll.ScrollControlIntoView(page.ExtendedPathsToggle);
+                Pump(400);
+                Save(form, outDir, "ajustes-vigilancia-" + suffix); saved++;
+
                 page.ShowSection(SettingsSection.General);
                 Pump(200);
                 // Con un cambio sin guardar aparece la barra Guardar cambios / Descartar.

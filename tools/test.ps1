@@ -4381,6 +4381,156 @@ try {
     Remove-Item $saCvd -Force -ErrorAction SilentlyContinue
 }
 
+# --- Proteccion: mas carpetas vigiladas -------------------------------------------------
+Section 'Proteccion: carpetas vigiladas ampliadas'
+try {
+    $ppType = $asm.GetType('ClamGuard.PathPatterns')
+    Check 'Vigilancia ampliada: existe PathPatterns' ($ppType -ne $null)
+    $ex = [ClamGuard.AppPaths]::MonitorExclusions()
+    $u = 'C:\Users\a\AppData'
+    $cachePaths = @(
+        "$u\Local\Google\Chrome\User Data\Default\Cache\x",
+        "$u\Local\Google\Chrome\User Data\Profile 1\Code Cache\js\y",
+        "$u\Local\Google\Chrome\User Data\Default\GPUCache\data_0",
+        "$u\Local\Microsoft\Edge\User Data\Default\Cache\Cache_Data\f_0001",
+        "$u\Local\Mozilla\Firefox\Profiles\abc.default-release\cache2\entries\1A2B",
+        "$u\Local\Packages\Microsoft.Windows.Photos\LocalState\x.dat",
+        "$u\Local\Microsoft\Windows\INetCache\IE\x.htm",
+        "$u\Local\Microsoft\Windows\Explorer\thumbcache_256.db",
+        "$u\Local\CrashDumps\app.dmp",
+        "$u\Local\D3DSCache\a\b.idx",
+        "$u\Local\NVIDIA\DXCache\x.bin",
+        "$u\Local\AMD\DxCache\x.bin")
+    $notExcluded = @($cachePaths | Where-Object { -not [ClamGuard.PathPatterns]::IsExcluded($_, $ex) })
+    Check 'Vigilancia ampliada: caches de Chrome, Edge, Firefox y similares excluidas' ($notExcluded.Count -eq 0) ($notExcluded -join ' | ')
+    Check 'Vigilancia ampliada: patron con * vale un segmento' ([ClamGuard.PathPatterns]::Matches('C:\Users\a\AppData\Local\Google\Chrome\User Data\Default\Cache', 'c:\users\*\appdata\local\google\chrome\user data\*\cache'))
+    Check 'Vigilancia ampliada: * no vale dos segmentos' (-not [ClamGuard.PathPatterns]::Matches('C:\Users\a\b\AppData\Local', 'C:\Users\*\AppData\Local'))
+    Check 'Vigilancia ampliada: un patron mas largo que la ruta no coincide' (-not [ClamGuard.PathPatterns]::Matches('C:\Users\a\AppData', 'C:\Users\*\AppData\Local'))
+    Check 'Vigilancia ampliada: nombre parecido no coincide' (-not [ClamGuard.PathPatterns]::Matches('C:\Users\a\AppData\Local\Packages2\x', 'C:\Users\*\AppData\Local\Packages'))
+    Check 'Vigilancia ampliada: AppData\Roaming\evil.exe no excluida' (-not [ClamGuard.PathPatterns]::IsExcluded("$u\Roaming\evil.exe", $ex))
+    Check 'Vigilancia ampliada: AppData\Local\Programs no excluida' (-not [ClamGuard.PathPatterns]::IsExcluded("$u\Local\Programs\x\x.exe", $ex))
+    Check 'Vigilancia ampliada: Chrome fuera de las caches no excluido' (-not [ClamGuard.PathPatterns]::IsExcluded("$u\Local\Google\Chrome\User Data\Default\Extensions\x\a.js", $ex))
+    Check 'Vigilancia ampliada: adjuntos de Outlook no excluidos' (-not [ClamGuard.PathPatterns]::IsExcluded("$u\Local\Microsoft\Windows\INetCache\Content.Outlook\AB12\factura.exe", $ex))
+    Check 'Vigilancia ampliada: la carpeta temporal sigue vigilada' (-not [ClamGuard.PathPatterns]::IsExcluded("$u\Local\Temp\x.exe", $ex))
+    Check 'Vigilancia ampliada: carpeta de datos de ClamGuard excluida' ([ClamGuard.PathPatterns]::IsExcluded((Join-Path ([ClamGuard.AppPaths]::DataDir) 'quarantine\x.exe'), $ex))
+    $pd = [Environment]::GetFolderPath('CommonApplicationData')
+    Check 'Vigilancia ampliada: carpeta de Windows Defender excluida' ([ClamGuard.PathPatterns]::IsExcluded("$pd\Microsoft\Windows Defender\Scans\x", $ex))
+    Check 'Vigilancia ampliada: el residente descarta las caches' ([ClamGuard.FileMonitor]::IsIgnoredPath("$u\Local\Google\Chrome\User Data\Default\Cache\x"))
+    Check 'Vigilancia ampliada: el residente no descarta AppData\Roaming' (-not [ClamGuard.FileMonitor]::IsIgnoredPath("$u\Roaming\evil.exe"))
+
+    Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public class FakeUserFolders : ClamGuard.IUserFolders
+{
+    public List<string> Profiles = new List<string>();
+    public Dictionary<string, string> Shell = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public IList<string> ProfileDirectories() { return Profiles; }
+    public string ShellFolder(string profileDir, string valueName)
+    {
+        string v;
+        return Shell.TryGetValue(profileDir + "|" + valueName, out v) ? v : null;
+    }
+}
+"@
+    $fake = New-Object FakeUserFolders
+    $fake.Profiles.Add('C:\Users\ana'); $fake.Profiles.Add('C:\Users\luis'); $fake.Profiles.Add('C:\Users\ANA')
+    $fake.Shell['C:\Users\ana|Desktop'] = 'D:\OneDrive\Escritorio'
+    $fake.Shell['C:\Users\ana|Personal'] = 'C:\Users\ana\AppData\Roaming'
+    $extended = [ClamGuard.AppPaths]::ExtendedMonitorPaths($fake)
+    $has = { param($p) @($extended | Where-Object { $_ -ieq $p }).Count -eq 1 }
+    $startup = 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'
+    Check 'Vigilancia ampliada: Escritorio redirigido' (& $has 'D:\OneDrive\Escritorio') ($extended -join ' | ')
+    Check 'Vigilancia ampliada: sin redirigir, Escritorio por defecto' ((& $has 'C:\Users\luis\Desktop') -and -not (& $has 'C:\Users\ana\Desktop'))
+    Check 'Vigilancia ampliada: Documentos por defecto' (& $has 'C:\Users\luis\Documents')
+    Check 'Vigilancia ampliada: Inicio de los dos usuarios' ((& $has "C:\Users\ana\$startup") -and (& $has "C:\Users\luis\$startup"))
+    Check 'Vigilancia ampliada: Inicio comun' (& $has "$pd\Microsoft\Windows\Start Menu\Programs\StartUp")
+    Check 'Vigilancia ampliada: AppData Roaming y Local' ((& $has 'C:\Users\luis\AppData\Roaming') -and (& $has 'C:\Users\luis\AppData\Local'))
+    Check 'Vigilancia ampliada: adjuntos de Outlook' ((& $has 'C:\Users\ana\AppData\Local\Microsoft\Windows\INetCache\Content.Outlook') -and (& $has 'C:\Users\luis\AppData\Local\Microsoft\Windows\INetCache\Content.Outlook'))
+    Check 'Vigilancia ampliada: raiz de ProgramData' (& $has $pd)
+    Check 'Vigilancia ampliada: carpeta Public' (@($extended | Where-Object { $_ -like '*\Users\Public' -or $_ -ieq $env:PUBLIC }).Count -eq 1)
+    $distinct = @($extended | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)
+    Check 'Vigilancia ampliada: sin duplicados' ($distinct.Count -eq $extended.Count) ("$($distinct.Count) de $($extended.Count)")
+
+    # EffectiveMonitorPaths con perfiles falsos que existen en la carpeta de prueba.
+    $pr = Join-Path $work 'perfiles\ana'
+    foreach ($d in 'AppData\Roaming', 'AppData\Local', 'Desktop', 'Documents', 'Downloads') { New-Item -ItemType Directory -Force -Path (Join-Path $pr $d) | Out-Null }
+    $fake2 = New-Object FakeUserFolders
+    $fake2.Profiles.Add($pr)
+    $es = New-Object ClamGuard.AppSettings
+    Check 'Vigilancia ampliada: activada por defecto' ($es.MonitorExtendedPaths)
+    $es.MonitorAllProfiles = $false
+    $es.MonitorPaths = New-Object 'System.Collections.Generic.List[string]'
+    $es.MonitorPaths.Add((Join-Path $pr 'Desktop'))
+    $es.MonitorPaths.Add((Join-Path $pr 'AppData\Roaming'))
+    $before = [ClamGuard.AppPaths]::BaseMonitorPaths($es)
+    $effOn = [ClamGuard.AppPaths]::EffectiveMonitorPaths($es, $fake2)
+    $onDistinct = @($effOn | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)
+    Check 'Vigilancia ampliada: incluida en las rutas efectivas' (@($effOn | Where-Object { $_ -ieq (Join-Path $pr 'AppData\Local') }).Count -eq 1) ($effOn -join ' | ')
+    Check 'Vigilancia ampliada: rutas efectivas sin duplicados' ($onDistinct.Count -eq $effOn.Count) ($effOn -join ' | ')
+    Check 'Vigilancia ampliada: no se anaden rutas que no existen' (@($effOn | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0)
+    $es.MonitorExtendedPaths = $false
+    $effOff = [ClamGuard.AppPaths]::EffectiveMonitorPaths($es, $fake2)
+    Check 'Vigilancia ampliada: desactivada, rutas como antes' ((($effOff -join '|') -eq ($before -join '|')) -and $effOff.Count -eq 2) ($effOff -join ' | ')
+
+    $ser = New-Object System.Runtime.Serialization.Json.DataContractJsonSerializer ([ClamGuard.AppSettings])
+    $ms = New-Object IO.MemoryStream (,[Text.Encoding]::UTF8.GetBytes('{"SettingsVersion":3}'))
+    $old = $ser.ReadObject($ms)
+    Check 'Vigilancia ampliada: configuracion antigua sin el valor queda activada' ($old.MonitorExtendedPaths)
+
+    # Solo la raiz de ProgramData; carpetas anidadas sin vigilante propio.
+    Check 'Vigilancia ampliada: ProgramData solo en su raiz' ([ClamGuard.AppPaths]::IsRootOnlyMonitorPath($pd) -and -not [ClamGuard.AppPaths]::IsRootOnlyMonitorPath("$pd\Microsoft"))
+    $wl = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($p in @($pd, "$pd\Microsoft\Windows\Start Menu\Programs\StartUp", 'C:\Users\a\AppData\Local', 'C:\Users\a\AppData\Local\Temp')) { $wl.Add($p) }
+    $roots = [ClamGuard.FileMonitor]::WatchRoots($wl)
+    Check 'Vigilancia ampliada: un vigilante por carpeta no anidada' ($roots.Count -eq 3 -and $roots.Contains("$pd\Microsoft\Windows\Start Menu\Programs\StartUp") -and -not $roots.Contains('C:\Users\a\AppData\Local\Temp')) ($roots -join ' | ')
+
+    # Analisis completo tras perder eventos: sin caches y sin recorrer ProgramData.
+    $rs = Join-Path $work 'rescan\Local'
+    $cacheDir = Join-Path $rs 'Google\Chrome\User Data\Default\Cache'
+    New-Item -ItemType Directory -Force -Path $cacheDir, (Join-Path $rs 'Programs\app') | Out-Null
+    Set-Content (Join-Path $cacheDir 'c.bin') 'x'
+    Set-Content (Join-Path $rs 'Google\Chrome\User Data\Default\Preferences') 'x'
+    Set-Content (Join-Path $rs 'Programs\app\a.exe') 'x'
+    Set-Content (Join-Path $rs 'top.exe') 'x'
+    $inet = Join-Path $rs 'Microsoft\Windows\INetCache'
+    New-Item -ItemType Directory -Force -Path (Join-Path $inet 'IE'), (Join-Path $inet 'Content.Outlook\AB12') | Out-Null
+    Set-Content (Join-Path $inet 'IE\x.htm') 'x'
+    Set-Content (Join-Path $inet 'Content.Outlook\AB12\factura.exe') 'x'
+    $pats = New-Object 'System.Collections.Generic.List[string]'
+    $pats.Add("$rs\Google\Chrome\User Data\*\Cache")
+    $pats.Add("$rs\Microsoft\Windows\INetCache")
+    $pats.Add("!$rs\Microsoft\Windows\INetCache\Content.Outlook")
+    $targets = [ClamGuard.FileMonitor]::RescanTargets($rs, $false, $pats)
+    Check 'Vigilancia ampliada: el analisis completo incluye los adjuntos de Outlook pero no el resto de INetCache' ($targets.Contains((Join-Path $inet 'Content.Outlook')) -and @($targets | Where-Object { $_ -like "$inet\IE*" -or $_ -ieq $inet }).Count -eq 0) ($targets -join ' | ')
+    $inCache = @($targets | Where-Object { $_ -like "$cacheDir*" -or $cacheDir -like "$_*" })
+    Check 'Vigilancia ampliada: el analisis completo omite las caches' ($inCache.Count -eq 0) ($targets -join ' | ')
+    Check 'Vigilancia ampliada: el analisis completo incluye el resto' ($targets.Contains((Join-Path $rs 'Programs')) -and $targets.Contains((Join-Path $rs 'top.exe')) -and $targets.Contains((Join-Path $rs 'Google\Chrome\User Data\Default\Preferences'))) ($targets -join ' | ')
+    $rootOnly = [ClamGuard.FileMonitor]::RescanTargets($rs, $true, $pats)
+    Check 'Vigilancia ampliada: el analisis de una raiz sin subcarpetas solo toma sus archivos' ($rootOnly.Count -eq 1 -and $rootOnly[0] -eq (Join-Path $rs 'top.exe')) ($rootOnly -join ' | ')
+} catch {
+    Check 'Vigilancia ampliada: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+}
+
+try {
+    $pair = New-SettingsTestPage
+    $xForm = $pair[0]; $xPage = $pair[1]
+    $origExt = $cgSettings.MonitorExtendedPaths
+    Check 'Ajustes: interruptor de vigilancia ampliada con el valor guardado' ($xPage.ExtendedPathsToggle -ne $null -and $xPage.ExtendedPathsToggle.Checked -eq $origExt)
+    $xPage.ExtendedPathsToggle.Toggle()
+    $saved = $xPage.TrySave()
+    $onDisk = [ClamGuard.AppSettings]::Load()
+    Check 'Ajustes: la vigilancia ampliada se guarda' ($saved -and $onDisk.MonitorExtendedPaths -eq (-not $origExt)) "saved=$saved disco=$($onDisk.MonitorExtendedPaths)"
+    $xPage.ExtendedPathsToggle.Toggle()
+    $saved = $xPage.TrySave()
+    Check 'Ajustes: la vigilancia ampliada se vuelve a leer' ($saved -and ([ClamGuard.AppSettings]::Load()).MonitorExtendedPaths -eq $origExt)
+    $xForm.Dispose()
+} catch {
+    Check 'Ajustes: la prueba de vigilancia ampliada se ejecuta sin errores' $false $_.Exception.Message
+}
+$extKey = 'Vigilar tambi' + [char]0xE9 + 'n AppData, Inicio, ProgramData y adjuntos de Outlook'
+Check 'Vigilancia ampliada: texto traducido al ingles' ($enDict.ContainsKey($extKey) -and $enDict[$extKey] -eq 'Also watch AppData, Startup, ProgramData and Outlook attachments')
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

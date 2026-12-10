@@ -35,6 +35,9 @@ namespace ClamGuard
         private const int RecentScanWindowSeconds = 120;
         private const int MaxRecentScans = 5000;
 
+        // Cachés y carpetas que no se analizan aunque estén dentro de una carpeta vigilada.
+        private static readonly List<string> Exclusions = AppPaths.MonitorExclusions();
+
         private readonly Func<AppSettings> _settings;
         private readonly ClamdHost _clamd;
         private readonly CancellationToken _token;
@@ -148,6 +151,7 @@ namespace ClamGuard
                 {
                 }
             }
+            valid = WatchRoots(valid);
             valid.Sort(StringComparer.OrdinalIgnoreCase);
             string signature = string.Join("|", valid.ToArray()).ToLowerInvariant();
 
@@ -166,7 +170,8 @@ namespace ClamGuard
                     try
                     {
                         FileSystemWatcher watcher = new FileSystemWatcher(valid[i]);
-                        watcher.IncludeSubdirectories = true;
+                        // La raíz de ProgramData se vigila sin sus subcarpetas.
+                        watcher.IncludeSubdirectories = !AppPaths.IsRootOnlyMonitorPath(valid[i]);
                         watcher.InternalBufferSize = 64 * 1024;
                         watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName |
                             NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime;
@@ -194,6 +199,33 @@ namespace ClamGuard
                 AppLog.Info("Vigilando " + valid.Count + " carpeta(s) en tiempo real.");
             else
                 AppLog.Warn("No hay carpetas válidas que vigilar.");
+        }
+
+        /// <summary>
+        /// Carpetas que necesitan vigilante propio: una carpeta dentro de otra
+        /// vigilada con subcarpetas (Temp dentro de AppData\Local) ya genera sus
+        /// eventos allí y no se vigila dos veces. Dentro de una carpeta vigilada
+        /// solo en su raíz (ProgramData), las anidadas sí llevan vigilante.
+        /// </summary>
+        public static List<string> WatchRoots(List<string> paths)
+        {
+            List<string> result = new List<string>();
+            if (paths == null) return result;
+            for (int i = 0; i < paths.Count; i++)
+            {
+                string path = paths[i];
+                if (string.IsNullOrEmpty(path) || AppPaths.ContainsPath(result, path)) continue;
+                bool nested = false;
+                for (int j = 0; j < paths.Count && !nested; j++)
+                {
+                    string other = paths[j];
+                    nested = !string.IsNullOrEmpty(other) &&
+                        !string.Equals(other, path, StringComparison.OrdinalIgnoreCase) &&
+                        !AppPaths.IsRootOnlyMonitorPath(other) && AppPaths.IsUnder(path, other);
+                }
+                if (!nested) result.Add(path);
+            }
+            return result;
         }
 
         /// <summary>Saca los vigilantes de la lista. Se llama con _sync tomado.</summary>
@@ -252,19 +284,51 @@ namespace ClamGuard
             _wake.Set();
         }
 
+        /// <summary>
+        /// Carpeta vigilada de la que viene la ruta: la más profunda que la
+        /// contiene. Una carpeta vigilada solo en su raíz solo cuenta para lo que
+        /// está directamente en ella.
+        /// </summary>
         private string RootOf(string path)
         {
+            string best = null;
             lock (_sync)
             {
                 for (int i = 0; i < _roots.Count; i++)
-                    if (AppPaths.IsUnder(path, _roots[i])) return _roots[i];
+                {
+                    string root = _roots[i];
+                    if (!AppPaths.IsUnder(path, root)) continue;
+                    if (AppPaths.IsRootOnlyMonitorPath(root) && !IsDirectChild(path, root)) continue;
+                    if (best == null || root.Length > best.Length) best = root;
+                }
             }
-            return null;
+            return best;
         }
 
-        private static bool IsIgnoredPath(string path)
+        private static bool IsDirectChild(string path, string directory)
         {
+            try
+            {
+                string parent = Path.GetDirectoryName(Path.GetFullPath(path).TrimEnd('\\'));
+                return string.Equals((parent ?? string.Empty).TrimEnd('\\'), directory.TrimEnd('\\'),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Rutas que el residente descarta sin encolarlas: datos de ClamGuard y de
+        /// Windows Defender, cachés de AppData (<see cref="AppPaths.MonitorExclusions"/>),
+        /// archivos trampa, papelera y System Volume Information.
+        /// </summary>
+        public static bool IsIgnoredPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return true;
             if (AppPaths.IsUnder(path, AppPaths.DataDir)) return true;
+            if (PathPatterns.IsExcluded(path, Exclusions)) return true;
             if (DefenderPaths.IsDefenderPath(path)) return true;
             if (CanaryStore.IsCanaryName(Path.GetFileName(path))) return true;
             if (path.IndexOf(@"\System Volume Information", StringComparison.OrdinalIgnoreCase) >= 0) return true;
@@ -283,8 +347,13 @@ namespace ClamGuard
                 if (Directory.Exists(path) && !File.Exists(path))
                 {
                     // Carpeta creada, movida o renombrada: su contenido no genera
-                    // eventos propios, así que se encola entero.
-                    if (expandDirectories) EnqueueDirectory(path);
+                    // eventos propios, así que se encola entero. En la raíz de
+                    // ProgramData no se recorren las subcarpetas.
+                    if (expandDirectories)
+                    {
+                        string root = RootOf(path);
+                        if (root == null || !AppPaths.IsRootOnlyMonitorPath(root)) EnqueueDirectory(path);
+                    }
                     return;
                 }
                 if (!File.Exists(path)) return;
@@ -363,7 +432,10 @@ namespace ClamGuard
                         }
                         Enqueue(file.FullName, false);
                     }
-                    foreach (DirectoryInfo sub in info.GetDirectories()) stack.Push(sub.FullName);
+                    foreach (DirectoryInfo sub in info.GetDirectories())
+                    {
+                        if (!SkipWhole(sub.FullName, Exclusions)) stack.Push(sub.FullName);
+                    }
                 }
                 catch
                 {
@@ -719,8 +791,8 @@ namespace ClamGuard
                 {
                     AppLog.Info("Analizando la carpeta completa " + root + " (se perdieron eventos del vigilante).");
                     AppSettings settings = _settings();
-                    List<string> targets = new List<string>();
-                    targets.Add(root);
+                    List<string> targets = RescanTargets(root, AppPaths.IsRootOnlyMonitorPath(root), Exclusions);
+                    if (targets.Count == 0) return;
                     ScanResult result = Scanner.Scan(settings, targets, _token, null,
                         delegate(LogLevel level, string message)
                         {
@@ -749,6 +821,81 @@ namespace ClamGuard
             thread.IsBackground = true;
             thread.Name = "ClamGuard rescan";
             thread.Start();
+        }
+
+        /// <summary>
+        /// Qué analizar cuando se perdieron eventos de una carpeta vigilada: la
+        /// carpeta entera salvo las rutas excluidas. Las carpetas donde puede haber
+        /// algo excluido se abren y se toman sus partes; el resto va entero. Si la
+        /// carpeta se vigila solo en su raíz, solo se toman sus archivos.
+        /// </summary>
+        public static List<string> RescanTargets(string root, bool rootOnly, IList<string> patterns)
+        {
+            List<string> targets = new List<string>();
+            if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return targets;
+            if (rootOnly)
+            {
+                try
+                {
+                    foreach (string file in Directory.GetFiles(root))
+                        if (!PathPatterns.IsExcluded(file, patterns)) targets.Add(file);
+                }
+                catch
+                {
+                }
+                return targets;
+            }
+
+            Stack<string> stack = new Stack<string>();
+            if (!SkipWhole(root, patterns)) stack.Push(root);
+            while (stack.Count > 0)
+            {
+                string dir = stack.Pop();
+                if (!NeedsSplit(dir, patterns))
+                {
+                    targets.Add(dir);
+                    continue;
+                }
+                try
+                {
+                    DirectoryInfo info = new DirectoryInfo(dir);
+                    if ((info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    foreach (FileInfo file in info.GetFiles())
+                        if (!PathPatterns.IsExcluded(file.FullName, patterns)) targets.Add(file.FullName);
+                    foreach (DirectoryInfo sub in info.GetDirectories())
+                        if (!SkipWhole(sub.FullName, patterns)) stack.Push(sub.FullName);
+                }
+                catch
+                {
+                }
+            }
+            return targets;
+        }
+
+        /// <summary>Carpeta excluida sin ninguna excepción dentro.</summary>
+        private static bool SkipWhole(string dir, IList<string> patterns)
+        {
+            if (!PathPatterns.IsExcluded(dir, patterns)) return false;
+            for (int i = 0; i < patterns.Count; i++)
+            {
+                string p = patterns[i];
+                if (PathPatterns.IsException(p) &&
+                    PathPatterns.CouldMatchBelow(dir, p.Substring(PathPatterns.ExceptionPrefix.Length))) return false;
+            }
+            return true;
+        }
+
+        /// <summary>Hay que abrirla: está excluida (con excepciones dentro) o algún patrón llega más abajo.</summary>
+        private static bool NeedsSplit(string dir, IList<string> patterns)
+        {
+            if (PathPatterns.IsExcluded(dir, patterns)) return true;
+            for (int i = 0; i < patterns.Count; i++)
+            {
+                string p = patterns[i];
+                if (PathPatterns.IsException(p)) p = p.Substring(PathPatterns.ExceptionPrefix.Length);
+                if (PathPatterns.CouldMatchBelow(dir, p)) return true;
+            }
+            return false;
         }
 
         private sealed class PendingFile

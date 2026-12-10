@@ -215,7 +215,9 @@ namespace ClamGuard
                 try
                 {
                     RefreshGuardSettings();
-                    _ransomware.UpdateRoots(AppPaths.EffectiveMonitorPaths(GuardSettings));
+                    // Los archivos trampa solo van en las carpetas de siempre: no en AppData,
+                    // Inicio ni ProgramData (vigilancia ampliada).
+                    _ransomware.UpdateRoots(AppPaths.BaseMonitorPaths(GuardSettings));
                 }
                 catch (Exception ex)
                 {

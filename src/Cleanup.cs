@@ -141,7 +141,7 @@ namespace ClamGuard
             }
         }
 
-        private static Dictionary<string, string> ReadProfileList(out string defaultProfile, out string publicProfile)
+        internal static Dictionary<string, string> ReadProfileList(out string defaultProfile, out string publicProfile)
         {
             Dictionary<string, string> result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             defaultProfile = null;

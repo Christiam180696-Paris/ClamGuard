@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
 
 namespace ClamGuard
 {
@@ -200,12 +202,33 @@ namespace ClamGuard
         }
 
         /// <summary>
-        /// Carpetas que vigila el residente: las configuradas y, si se eligió,
-        /// el Escritorio, Descargas, Documentos y la carpeta temporal de cada
-        /// usuario del equipo (el servicio se ejecuta como SYSTEM y no tiene
-        /// las carpetas de ningún usuario como propias).
+        /// Carpetas que vigila el residente: las de <see cref="BaseMonitorPaths"/>
+        /// y, si está activada la vigilancia ampliada, las de
+        /// <see cref="ExtendedMonitorPaths"/>. Solo las que existen y sin duplicados.
+        /// Es la única fuente de la lista de rutas del residente.
         /// </summary>
         public static List<string> EffectiveMonitorPaths(AppSettings settings)
+        {
+            return EffectiveMonitorPaths(settings, RegistryUserFolders.Instance);
+        }
+
+        public static List<string> EffectiveMonitorPaths(AppSettings settings, IUserFolders folders)
+        {
+            List<string> list = BaseMonitorPaths(settings);
+            if (settings != null && settings.MonitorExtendedPaths && folders != null)
+            {
+                foreach (string p in ExtendedMonitorPaths(folders)) AddIfDirectory(list, p);
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// Carpetas configuradas y, si se eligió, el Escritorio, Descargas,
+        /// Documentos y la carpeta temporal de cada usuario del equipo (el
+        /// servicio se ejecuta como SYSTEM y no tiene las carpetas de ningún
+        /// usuario como propias).
+        /// </summary>
+        public static List<string> BaseMonitorPaths(AppSettings settings)
         {
             List<string> list = new List<string>();
             if (settings == null) return list;
@@ -224,6 +247,137 @@ namespace ClamGuard
                 }
             }
             return list;
+        }
+
+        private const string StartupRelative = @"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup";
+        private const string OutlookRelative = @"AppData\Local\Microsoft\Windows\INetCache\Content.Outlook";
+
+        /// <summary>
+        /// Vigilancia ampliada: Inicio de cada usuario y común, AppData (Roaming y
+        /// Local), la caché de adjuntos de Outlook, el Escritorio y los Documentos
+        /// (redirigidos si lo están) de cada perfil, la raíz de ProgramData (solo
+        /// ese nivel, ver <see cref="IsRootOnlyMonitorPath"/>) y C:\Users\Public.
+        /// No comprueba si existen.
+        /// </summary>
+        public static List<string> ExtendedMonitorPaths(IUserFolders folders)
+        {
+            List<string> list = new List<string>();
+            IList<string> profiles = folders == null ? null : folders.ProfileDirectories();
+            if (profiles != null)
+            {
+                foreach (string profile in profiles)
+                {
+                    if (string.IsNullOrEmpty(profile)) continue;
+                    AddUnique(list, Path.Combine(profile, StartupRelative));
+                    AddUnique(list, Path.Combine(profile, @"AppData\Roaming"));
+                    AddUnique(list, Path.Combine(profile, @"AppData\Local"));
+                    AddUnique(list, Path.Combine(profile, OutlookRelative));
+                    AddUnique(list, ShellFolderOrDefault(folders, profile, "Desktop", "Desktop"));
+                    AddUnique(list, ShellFolderOrDefault(folders, profile, "Personal", "Documents"));
+                }
+            }
+            AddUnique(list, Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup));
+            foreach (string root in RootOnlyMonitorPaths()) AddUnique(list, root);
+            AddUnique(list, PublicProfileDirectory());
+            return list;
+        }
+
+        private static string ShellFolderOrDefault(IUserFolders folders, string profile, string valueName, string defaultName)
+        {
+            string value = null;
+            try { value = folders.ShellFolder(profile, valueName); }
+            catch { }
+            return string.IsNullOrEmpty(value) ? Path.Combine(profile, defaultName) : value;
+        }
+
+        /// <summary>
+        /// Carpetas que el residente vigila solo en su primer nivel, sin
+        /// subcarpetas: hoy, la raíz de ProgramData (allí se dejan caer
+        /// ejecutables sueltos, pero sus subcarpetas cambian sin parar).
+        /// </summary>
+        public static List<string> RootOnlyMonitorPaths()
+        {
+            List<string> list = new List<string>();
+            AddUnique(list, Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData));
+            return list;
+        }
+
+        public static bool IsRootOnlyMonitorPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                return ContainsPath(RootOnlyMonitorPaths(), Path.GetFullPath(path).TrimEnd('\\'));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>C:\Users\Public (o donde esté la carpeta pública de perfiles).</summary>
+        private static string PublicProfileDirectory()
+        {
+            string desktop = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+            string dir = string.IsNullOrEmpty(desktop) ? null : Path.GetDirectoryName(desktop);
+            if (string.IsNullOrEmpty(dir)) dir = Environment.GetEnvironmentVariable("PUBLIC");
+            return dir;
+        }
+
+        /// <summary>Carpeta que contiene los perfiles de usuario (C:\Users).</summary>
+        private static string UsersDirectory()
+        {
+            string pub = PublicProfileDirectory();
+            string dir = string.IsNullOrEmpty(pub) ? null : Path.GetDirectoryName(pub);
+            return string.IsNullOrEmpty(dir) ? @"C:\Users" : dir;
+        }
+
+        /// <summary>
+        /// Patrones (formato <see cref="PathPatterns"/>) que el residente no
+        /// analiza: cachés que cambian sin parar dentro de AppData, la carpeta de
+        /// datos de ClamGuard y la de Windows Defender. Los que empiezan por «!»
+        /// son excepciones (los adjuntos de Outlook dentro de INetCache).
+        /// </summary>
+        public static List<string> MonitorExclusions()
+        {
+            string local = Path.Combine(UsersDirectory(), @"*\AppData\Local") + "\\";
+            List<string> list = new List<string>();
+            foreach (string browser in new string[] { @"Google\Chrome\User Data\*\", @"Microsoft\Edge\User Data\*\" })
+            {
+                list.Add(local + browser + "Cache");
+                list.Add(local + browser + "Code Cache");
+                list.Add(local + browser + "GPUCache");
+            }
+            list.Add(local + @"Mozilla\Firefox\Profiles\*\cache2");
+            list.Add(local + "Packages");
+            list.Add(local + @"Microsoft\Windows\INetCache");
+            list.Add(PathPatterns.ExceptionPrefix + local + @"Microsoft\Windows\INetCache\Content.Outlook");
+            list.Add(local + @"Microsoft\Windows\Explorer");
+            list.Add(local + "CrashDumps");
+            list.Add(local + "D3DSCache");
+            list.Add(local + @"NVIDIA\DXCache");
+            list.Add(local + @"NVIDIA\GLCache");
+            list.Add(local + @"AMD\DxCache");
+            list.Add(local + @"AMD\DxcCache");
+            list.Add(local + @"AMD\GLCache");
+            list.Add(local + @"AMD\VkCache");
+            list.Add(DataDir);
+            list.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                @"Microsoft\Windows Defender"));
+            return list;
+        }
+
+        private static void AddUnique(List<string> list, string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            try
+            {
+                string full = Path.GetFullPath(path).TrimEnd('\\');
+                if (!ContainsPath(list, full)) list.Add(full);
+            }
+            catch
+            {
+            }
         }
 
         /// <summary>
@@ -329,6 +483,110 @@ namespace ClamGuard
             {
                 return 0;
             }
+        }
+    }
+
+    /// <summary>
+    /// Perfiles de usuario del equipo y sus carpetas de shell (Escritorio,
+    /// Documentos), que pueden estar redirigidas. Sustituible en las pruebas.
+    /// </summary>
+    public interface IUserFolders
+    {
+        IList<string> ProfileDirectories();
+
+        /// <summary>
+        /// Valor de «User Shell Folders» (por ejemplo, Desktop o Personal) del
+        /// perfil, ya expandido; null si no se puede saber (colmena no cargada).
+        /// </summary>
+        string ShellFolder(string profileDir, string valueName);
+    }
+
+    /// <summary>
+    /// Implementación real: ProfileList del registro y
+    /// HKU\&lt;SID&gt;\...\Explorer\User Shell Folders de cada colmena cargada.
+    /// </summary>
+    public sealed class RegistryUserFolders : IUserFolders
+    {
+        public static readonly RegistryUserFolders Instance = new RegistryUserFolders();
+
+        private const string ShellFoldersKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
+        private static readonly string[] SystemVariables = { "SystemDrive", "SystemRoot", "ProgramData", "ALLUSERSPROFILE", "PUBLIC" };
+
+        public IList<string> ProfileDirectories()
+        {
+            string defaultProfile, publicProfile;
+            Dictionary<string, string> profiles = CleanupRoots.ReadProfileList(out defaultProfile, out publicProfile);
+            return CleanupRoots.ParseProfileList(profiles, defaultProfile, publicProfile);
+        }
+
+        public string ShellFolder(string profileDir, string valueName)
+        {
+            if (string.IsNullOrEmpty(profileDir) || string.IsNullOrEmpty(valueName)) return null;
+            try
+            {
+                string sid = SidOf(profileDir);
+                if (sid == null) return null;
+                RegistryView view = Environment.Is64BitOperatingSystem ? RegistryView.Registry64 : RegistryView.Default;
+                using (RegistryKey users = RegistryKey.OpenBaseKey(RegistryHive.Users, view))
+                using (RegistryKey key = users.OpenSubKey(sid + "\\" + ShellFoldersKey))
+                {
+                    if (key == null) return null;
+                    string raw = key.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                    if (string.IsNullOrEmpty(raw)) return null;
+
+                    Dictionary<string, string> vars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string name in SystemVariables)
+                    {
+                        string value = Environment.GetEnvironmentVariable(name);
+                        if (!string.IsNullOrEmpty(value)) vars[name] = value;
+                    }
+                    vars["USERPROFILE"] = profileDir;
+                    // Variables propias del usuario (por ejemplo, %OneDrive%).
+                    using (RegistryKey env = users.OpenSubKey(sid + "\\Environment"))
+                    {
+                        if (env != null)
+                        {
+                            foreach (string name in env.GetValueNames())
+                            {
+                                string value = env.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                                if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(value) &&
+                                    !string.Equals(name, "USERPROFILE", StringComparison.OrdinalIgnoreCase))
+                                    vars[name] = Expand(value, vars);
+                            }
+                        }
+                    }
+                    string path = Expand(raw, vars).Trim();
+                    // Variables desconocidas, rutas relativas o de red: se usa la de por defecto.
+                    if (path.IndexOf('%') >= 0 || path.StartsWith(@"\\", StringComparison.Ordinal) ||
+                        !Path.IsPathRooted(path)) return null;
+                    return path;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string Expand(string value, Dictionary<string, string> vars)
+        {
+            return Regex.Replace(value, "%([^%]+)%", delegate(Match m)
+            {
+                string v;
+                return vars.TryGetValue(m.Groups[1].Value, out v) ? v : m.Value;
+            });
+        }
+
+        private static string SidOf(string profileDir)
+        {
+            string target = profileDir.Trim().TrimEnd('\\');
+            string defaultProfile, publicProfile;
+            foreach (KeyValuePair<string, string> kv in CleanupRoots.ReadProfileList(out defaultProfile, out publicProfile))
+            {
+                string path = Environment.ExpandEnvironmentVariables(kv.Value ?? string.Empty).Trim().TrimEnd('\\');
+                if (string.Equals(path, target, StringComparison.OrdinalIgnoreCase)) return kv.Key;
+            }
+            return null;
         }
     }
 }

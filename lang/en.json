@@ -801,6 +801,7 @@
   "Versión {0}": "Version {0}",
   "Viernes": "Friday",
   "Vigilar también Escritorio, Descargas, Documentos y temporal de todos los usuarios del equipo.": "Also watch the Desktop, Downloads, Documents and temp folders of every user on this computer.",
+  "Vigilar también AppData, Inicio, ProgramData y adjuntos de Outlook": "Also watch AppData, Startup, ProgramData and Outlook attachments",
   "Windows Defender en tiempo real ": "Windows Defender real-time protection ",
   "Windows Defender no aceptó las exclusiones: ": "Windows Defender did not accept the exclusions: ",
   "Windows Defender no retiró las exclusiones: ": "Windows Defender did not remove the exclusions: ",

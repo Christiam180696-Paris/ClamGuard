@@ -79,6 +79,7 @@ namespace ClamGuard
         private ListBox _lstCustomSignatures;
         private WheelSafeNumericUpDown _numThreads;
         private ToggleSwitch _tglAllProfiles;
+        private ToggleSwitch _tglExtendedPaths;
         private ToggleSwitch _tglLowPrivilege;
         private WheelSafeNumericUpDown _numQuarantineDays;
         private WheelSafeNumericUpDown _numQuarantineMB;
@@ -179,6 +180,9 @@ namespace ClamGuard
 
         // Tambien para pruebas
         public ToggleSwitch RemovableToggle { get { return _tglRemovable; } }
+
+        // Tambien para pruebas
+        public ToggleSwitch ExtendedPathsToggle { get { return _tglExtendedPaths; } }
 
         // Tambien para pruebas
         public RoundedButton SaveButton { get { return _save; } }
@@ -588,6 +592,11 @@ namespace ClamGuard
                 "Vigilar también Escritorio, Descargas, Documentos y temporal de todos los usuarios del equipo.",
                 string.Empty, _tglAllProfiles));
 
+            _tglExtendedPaths = NewToggle();
+            AddRow(card, new SettingRow(
+                "Vigilar también AppData, Inicio, ProgramData y adjuntos de Outlook",
+                string.Empty, _tglExtendedPaths));
+
             _tglLowPrivilege = NewToggle();
             AddRow(card, new SettingRow(
                 "Ejecutar el motor con una cuenta de pocos privilegios (LocalService) en lugar de SYSTEM (recomendado).",
@@ -864,6 +873,7 @@ namespace ClamGuard
                 _txtExtensions.Text = JoinList(s.ExcludedExtensions, ", ");
                 _txtSignatureUrls.Text = JoinList(s.ExtraSignatureUrls, "\r\n");
                 _tglAllProfiles.Checked = s.MonitorAllProfiles;
+                _tglExtendedPaths.Checked = s.MonitorExtendedPaths;
                 _tglLowPrivilege.Checked = s.ClamdLowPrivilege;
                 SetNumber(_numThreads, s.ScanThreads);
                 SetNumber(_numQuarantineDays, s.QuarantineMaxDays);
@@ -901,6 +911,7 @@ namespace ClamGuard
             add(_txtExtensions.Text);
             add(_txtSignatureUrls.Text);
             add(_tglAllProfiles.Checked);
+            add(_tglExtendedPaths.Checked);
             add(_tglLowPrivilege.Checked);
             add(_numThreads.PendingValue);
             add(_numQuarantineDays.PendingValue);
@@ -1091,6 +1102,7 @@ namespace ClamGuard
             }
 
             _settings.MonitorAllProfiles = _tglAllProfiles.Checked;
+            _settings.MonitorExtendedPaths = _tglExtendedPaths.Checked;
             _settings.ClamdLowPrivilege = _tglLowPrivilege.Checked;
             _settings.ScanThreads = (int)_numThreads.Value;
             _settings.QuarantineMaxDays = (int)_numQuarantineDays.Value;
