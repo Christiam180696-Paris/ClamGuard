@@ -27,6 +27,8 @@ namespace ClamGuard
         public string Command;
         /// <summary>Clave, ruta del .lnk, del XML de la tarea o clave del servicio, para poder retirarla.</summary>
         public string Source;
+        /// <summary>Servicio alojado en svchost.exe: la DLL que carga (Parameters\ServiceDll), o null.</summary>
+        public string ServiceDll;
     }
 
     /// <summary>Origen de las entradas del arranque (el real o uno de prueba).</summary>
@@ -45,6 +47,14 @@ namespace ClamGuard
         public bool IsLauncher;
         /// <summary>Lanzador sin archivo que analizar: comando en línea, -EncodedCommand, URL...</summary>
         public bool InlineOnly;
+        /// <summary>Servicio de svchost.exe: la carga útil es su ServiceDll (no es un lanzador).</summary>
+        public bool HostedDll;
+
+        /// <summary>Archivo que hay que juzgar: la carga útil de un lanzador o de svchost, o el ejecutable.</summary>
+        public string JudgedPath
+        {
+            get { return IsLauncher || HostedDll ? Payload : Executable; }
+        }
     }
 
     /// <summary>
@@ -61,6 +71,31 @@ namespace ClamGuard
         public static LaunchTarget Resolve(string command, Func<string, bool> fileExists)
         {
             return Resolve(command, fileExists, 0);
+        }
+
+        /// <summary>
+        /// Como <see cref="Resolve(string, Func{string, bool})"/>, pero un servicio alojado en
+        /// svchost.exe con ServiceDll se juzga por su DLL.
+        /// </summary>
+        public static LaunchTarget ResolveEntry(StartupEntry entry, Func<string, bool> fileExists)
+        {
+            if (entry == null) return new LaunchTarget();
+            LaunchTarget target = Resolve(entry.Command, fileExists);
+            if (entry.Location == StartupLocation.Service && !string.IsNullOrEmpty(entry.ServiceDll) && !target.IsLauncher
+                && IsSvchost(target.Executable))
+            {
+                string dll = NormalizeSystemPath(Environment.ExpandEnvironmentVariables(entry.ServiceDll.Trim().Trim('"')));
+                target.Payload = ResolveBareName(dll, fileExists ?? File.Exists);
+                target.HostedDll = true;
+            }
+            return target;
+        }
+
+        public static bool IsSvchost(string executable)
+        {
+            if (string.IsNullOrEmpty(executable)) return false;
+            try { return string.Equals(Path.GetFileName(executable), "svchost.exe", StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
         }
 
         private static LaunchTarget Resolve(string command, Func<string, bool> fileExists, int depth)
@@ -92,6 +127,14 @@ namespace ClamGuard
                 case "mshta": ResolveMshta(target, args); break;
                 case "rundll32": ResolveRundll32(target, args, fileExists); break;
                 case "regsvr32": ResolveRegsvr32(target, args, fileExists); break;
+                case "msiexec":
+                case "regasm":
+                case "regsvcs":
+                case "installutil":
+                case "msbuild":
+                case "cmstp":
+                case "odbcconf": ResolveProxy(target, args, fileExists); break;
+                // schtasks, wmic, bitsadmin, certutil, forfiles: solo comandos (sospechosos).
             }
             if (target.Payload == null) target.InlineOnly = true;
             return target;
@@ -115,6 +158,19 @@ namespace ClamGuard
                 case "mshta":
                 case "rundll32":
                 case "regsvr32":
+                // Binarios de Microsoft que suelen usarse para ejecutar otra cosa.
+                case "msiexec":
+                case "regasm":
+                case "regsvcs":
+                case "installutil":
+                case "msbuild":
+                case "cmstp":
+                case "odbcconf":
+                case "forfiles":
+                case "schtasks":
+                case "wmic":
+                case "bitsadmin":
+                case "certutil":
                     return name;
             }
             return null;
@@ -536,6 +592,28 @@ namespace ClamGuard
                 return;
             }
             target.Payload = ResolveBareName(dll, fileExists);
+        }
+
+        /// <summary>
+        /// msiexec, regasm, regsvcs, InstallUtil, MSBuild, cmstp, odbcconf: el primer argumento
+        /// que parece un archivo (con carpeta o extensión) es la carga útil. Una URL es en línea.
+        /// </summary>
+        private static void ResolveProxy(LaunchTarget target, string args, Func<string, bool> fileExists)
+        {
+            List<string> tokens = SplitArguments(args);
+            for (int i = 0; i < tokens.Count; i++)
+            {
+                string t = tokens[i].Trim().Trim('{', '}').Trim();
+                if (t.Length == 0 || t.StartsWith("/") || t.StartsWith("-")) continue;
+                if (IsRemoteOrScriptUri(t))
+                {
+                    target.InlineOnly = true;
+                    return;
+                }
+                if (t.IndexOf('\\') < 0 && !HasExtension(t)) continue;
+                target.Payload = ResolveBareName(t, fileExists);
+                return;
+            }
         }
 
         private static void ResolveRegsvr32(LaunchTarget target, string args, Func<string, bool> fileExists)
@@ -976,6 +1054,25 @@ namespace ClamGuard
             return null;
         }
 
+        /// <summary>ServiceDll de un servicio de svchost: en Parameters o, en los antiguos, en la propia clave.</summary>
+        private static string ReadServiceDll(RegistryKey svc)
+        {
+            try
+            {
+                using (RegistryKey parameters = svc.OpenSubKey("Parameters"))
+                {
+                    string dll = parameters == null ? null
+                        : parameters.GetValue("ServiceDll", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                    if (!string.IsNullOrEmpty(dll)) return dll;
+                }
+                return svc.GetValue("ServiceDll", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private static void ReadServices(List<StartupEntry> list, List<StartupReadFailure> failures)
         {
             const string servicesPath = @"SYSTEM\CurrentControlSet\Services";
@@ -991,8 +1088,10 @@ namespace ClamGuard
                             if (svc == null) continue;
                             string image = svc.GetValue("ImagePath", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
                             if (string.IsNullOrEmpty(image)) continue;
-                            list.Add(NewEntry(StartupLocation.Service, SystemScope, name, image,
-                                @"HKEY_LOCAL_MACHINE\" + servicesPath + @"\" + name));
+                            StartupEntry entry = NewEntry(StartupLocation.Service, SystemScope, name, image,
+                                @"HKEY_LOCAL_MACHINE\" + servicesPath + @"\" + name);
+                            if (image.IndexOf("svchost", StringComparison.OrdinalIgnoreCase) >= 0) entry.ServiceDll = ReadServiceDll(svc);
+                            list.Add(entry);
                         }
                     }
                     catch
@@ -1020,6 +1119,20 @@ namespace ClamGuard
             [DataMember(Order = 1)] public string Key;
             [DataMember(Order = 2)] public string Scope;
             [DataMember(Order = 3)] public string Target;
+            /// <summary>Firmante válido del archivo del destino; "" si no tiene firma válida; null sin calcular.</summary>
+            [DataMember(Order = 4, EmitDefaultValue = false)] public string Signer;
+
+            /// <summary>Archivo que se juzga de este destino (carga útil o ejecutable), o null si es en línea.</summary>
+            public string JudgedPath
+            {
+                get
+                {
+                    if (string.IsNullOrEmpty(Target) || Target.StartsWith("inline|")) return null;
+                    string[] parts = Target.Split('|');
+                    if (parts.Length > 1 && parts[1].Length > 0) return parts[1];
+                    return parts[0].Length > 0 ? parts[0] : null;
+                }
+            }
         }
 
         [DataMember(Order = 1)] public int Version;
@@ -1032,6 +1145,7 @@ namespace ClamGuard
         [DataMember(Order = 4)] public List<StartupReadFailure> Unread;
 
         private List<string> _lastNewScopes = new List<string>();
+        private Dictionary<StartupEntry, Record> _lastPrevious = new Dictionary<StartupEntry, Record>();
 
         /// <summary>Scopes incorporados en silencio en la última comparación (para saber cuáles son nuevos).</summary>
         public IList<string> LastNewScopes { get { return _lastNewScopes ?? new List<string>(); } }
@@ -1160,6 +1274,7 @@ namespace ClamGuard
             foreach (Record r in Entries) old[r.Key] = r;
 
             Dictionary<string, Record> now = new Dictionary<string, Record>(StringComparer.Ordinal);
+            Dictionary<StartupEntry, Record> previous = new Dictionary<StartupEntry, Record>();
             foreach (StartupEntry e in current)
             {
                 if (e == null) continue;
@@ -1168,14 +1283,20 @@ namespace ClamGuard
                 Record rec = new Record();
                 rec.Key = KeyOf(e);
                 rec.Scope = scope;
-                rec.Target = TargetOf(e.Command);
+                rec.Target = TargetOf(e);
                 bool scopeIsNew = !known.Contains(scope) && !IsMachineScope(scope);
                 bool pendingFirstRun = Covered(nowReadable, e.Location, e.Scope, e.Name);
                 if (scopeIsNew || pendingFirstRun) firstRunForScope = true;
                 if (scopeIsNew && !newScopes.Contains(scope)) newScopes.Add(scope);
                 Record prev;
-                bool seen = old.TryGetValue(rec.Key, out prev) && prev.Target == rec.Target;
-                if (!seen && !fresh && !scopeIsNew && !pendingFirstRun && !now.ContainsKey(rec.Key)) changed.Add(e);
+                bool existed = old.TryGetValue(rec.Key, out prev);
+                bool seen = existed && prev.Target == rec.Target;
+                if (seen) rec.Signer = prev.Signer;
+                if (!seen && !fresh && !scopeIsNew && !pendingFirstRun && !now.ContainsKey(rec.Key))
+                {
+                    changed.Add(e);
+                    if (existed) previous[e] = prev;
+                }
                 now[rec.Key] = rec;
             }
             foreach (string s in present)
@@ -1210,8 +1331,28 @@ namespace ClamGuard
             }
             Unread = stillUnread;
             _lastNewScopes = newScopes;
+            _lastPrevious = previous;
             _fresh = false;
             return changed;
+        }
+
+        /// <summary>
+        /// Registro anterior de una entrada que la última comparación dio como cambiada (misma
+        /// ubicación, scope y nombre con otro destino), o null si es nueva.
+        /// </summary>
+        public Record PreviousOf(StartupEntry e)
+        {
+            Record r;
+            return e != null && _lastPrevious != null && _lastPrevious.TryGetValue(e, out r) ? r : null;
+        }
+
+        /// <summary>Registro actual de una entrada, o null.</summary>
+        public Record RecordOf(StartupEntry e)
+        {
+            if (e == null || Entries == null) return null;
+            string key = KeyOf(e);
+            foreach (Record r in Entries) if (r != null && r.Key == key) return r;
+            return null;
         }
 
         private static bool SameArea(StartupReadFailure a, StartupReadFailure b)
@@ -1243,9 +1384,10 @@ namespace ClamGuard
             return ((int)e.Location).ToString() + "|" + (e.Scope ?? "").ToLowerInvariant() + "|" + (e.Name ?? "").ToLowerInvariant();
         }
 
-        private string TargetOf(string command)
+        private string TargetOf(StartupEntry e)
         {
-            LaunchTarget t = StartupCommand.Resolve(command, FileExists);
+            string command = e.Command;
+            LaunchTarget t = StartupCommand.ResolveEntry(e, FileExists);
             if (t.InlineOnly) return ("inline|" + (command ?? "").Trim()).ToLowerInvariant();
             return ((t.Executable ?? "") + "|" + (t.Payload ?? "")).ToLowerInvariant();
         }

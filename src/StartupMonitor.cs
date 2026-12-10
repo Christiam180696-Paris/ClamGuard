@@ -28,6 +28,8 @@ namespace ClamGuard
         [DataMember(Order = 10)] public string Signature;
         [DataMember(Order = 11)] public bool Removed;
         [DataMember(Order = 12)] public string Note;
+        /// <summary>DLL de un servicio de svchost.exe (para retirarlo con el mismo juicio), o null.</summary>
+        [DataMember(Order = 13, EmitDefaultValue = false)] public string ServiceDll;
 
         /// <summary>La entrada del arranque de este evento (para retirarla desde la interfaz).</summary>
         public StartupEntry ToEntry()
@@ -38,6 +40,7 @@ namespace ClamGuard
             e.Name = Name;
             e.Command = Command;
             e.Source = Source;
+            e.ServiceDll = ServiceDll;
             return e;
         }
     }
@@ -144,18 +147,56 @@ namespace ClamGuard
     {
         public static bool IsTrustedMicrosoft(string path)
         {
+            string windir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            return IsMicrosoftUnder(path, new string[] { windir });
+        }
+
+        /// <summary>Firmado por Microsoft en %ProgramFiles%\Windows Defender o en %ProgramData%\Microsoft\Windows Defender\Platform.</summary>
+        public static bool IsDefenderMicrosoft(string path)
+        {
+            List<string> roots = new List<string>();
+            foreach (string pf in new string[] {
+                Environment.GetEnvironmentVariable("ProgramW6432"),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) })
+            {
+                if (!string.IsNullOrEmpty(pf)) roots.Add(Path.Combine(pf, "Windows Defender"));
+            }
+            string data = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            if (!string.IsNullOrEmpty(data)) roots.Add(Path.Combine(data, @"Microsoft\Windows Defender\Platform"));
+            return IsMicrosoftUnder(path, roots.ToArray());
+        }
+
+        private static bool IsMicrosoftUnder(string path, string[] roots)
+        {
             try
             {
                 if (string.IsNullOrEmpty(path)) return false;
-                string windir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-                if (!AppPaths.IsUnder(path, windir) || !File.Exists(path)) return false;
-                string signer;
-                if (Authenticode.VerifyWithCatalog(path, out signer) != 0) return false;
+                bool under = false;
+                foreach (string root in roots) if (!string.IsNullOrEmpty(root) && AppPaths.IsUnder(path, root)) under = true;
+                if (!under || !File.Exists(path)) return false;
+                string signer = ValidSigner(path);
                 return signer != null && signer.IndexOf("Microsoft", StringComparison.OrdinalIgnoreCase) >= 0;
             }
             catch
             {
                 return false;
+            }
+        }
+
+        /// <summary>Firmante de un archivo con firma Authenticode válida (incrustada o de catálogo), o null.</summary>
+        public static string ValidSigner(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+                string signer;
+                if (Authenticode.VerifyWithCatalog(path, out signer) != 0) return null;
+                return string.IsNullOrEmpty(signer) ? null : signer;
+            }
+            catch
+            {
+                return null;
             }
         }
     }
@@ -185,11 +226,12 @@ namespace ClamGuard
                     error = ErrorInvalid;
                     return false;
                 }
-                LaunchTarget target = StartupCommand.Resolve(entry.Command, File.Exists);
-                if (!target.IsLauncher && !string.IsNullOrEmpty(target.Executable))
+                // Con svchost se juzga la ServiceDll, no svchost.exe.
+                LaunchTarget target = StartupCommand.ResolveEntry(entry, File.Exists);
+                if (!target.IsLauncher && !string.IsNullOrEmpty(target.JudgedPath))
                 {
                     Func<string, bool> trusted = IsTrustedMicrosoft ?? StartupTrust.IsTrustedMicrosoft;
-                    if (trusted(target.Executable))
+                    if (trusted(target.JudgedPath))
                     {
                         error = ErrorMicrosoft;
                         return false;
@@ -373,7 +415,12 @@ namespace ClamGuard
         public const string NoteNotScanned = "Sin analizar: el motor no respondió";
         public const string NoteMissing = "Sin analizar: no se encontró el archivo";
         public const string NoteAllowed = "Permitido por el usuario; no se ha quitado del inicio";
-        public const string NoteSystemFile = "Quitado del inicio; el archivo es de Windows y no se ha puesto en cuarentena";
+        public const string NoteProtected = "Archivo de Microsoft: no se ha puesto en cuarentena ni quitado del inicio";
+        /// <summary>Firmantes que se calculan por sondeo para las entradas ya vistas (para las actualizaciones).</summary>
+        public const int SignersPerPoll = 20;
+
+        private static readonly System.Text.RegularExpressions.Regex VersionRun =
+            new System.Text.RegularExpressions.Regex(@"\d+(?:[._]\d+)+");
 
         private readonly IStartupSource _source;
         private readonly Func<string, ClamdScanResult> _scan;
@@ -399,6 +446,15 @@ namespace ClamGuard
 
         /// <summary>Archivo permitido o excluido por el usuario: no se pone en cuarentena ni se retira. Opcional.</summary>
         public Func<string, bool> IsAllowed;
+
+        /// <summary>
+        /// Archivo de Microsoft protegido fuera de %WINDIR% (Windows Defender): nunca se aísla ni
+        /// se retira. Por defecto <see cref="StartupTrust.IsDefenderMicrosoft"/>.
+        /// </summary>
+        public Func<string, bool> IsProtectedMicrosoft = StartupTrust.IsDefenderMicrosoft;
+
+        /// <summary>Firmante con firma válida de un archivo, o null. Por defecto <see cref="StartupTrust.ValidSigner"/>.</summary>
+        public Func<string, string> SignerOf = StartupTrust.ValidSigner;
 
         public StartupMonitor(IStartupSource source, Func<string, ClamdScanResult> scan, Func<string, bool> isTrustedMicrosoft,
             Action<string, string> quarantine, string baselinePath)
@@ -460,7 +516,14 @@ namespace ClamGuard
             return ClamAv.ScanStream(path, settings.ClamdPort, 180000);
         }
 
-        /// <summary>Cuarentena (o borrado) según la política; si el archivo sigue ahí tras un error, lanza IOException.</summary>
+        private const int SharingViolation = unchecked((int)0x80070020);
+        private const int LockViolation = unchecked((int)0x80070021);
+
+        /// <summary>
+        /// Cuarentena (o borrado) según la política. Si falla y el archivo sigue ahí, lanza
+        /// IOException con HResult de violación de uso compartido si está en uso, o
+        /// InvalidOperationException si no.
+        /// </summary>
         private static void QuarantineWithPolicy(AppSettings settings, string path, string signature)
         {
             string failure = null;
@@ -469,7 +532,38 @@ namespace ClamGuard
                 AppLog.Write(level, message);
                 if (level == LogLevel.Error) failure = message;
             });
-            if (failure != null && File.Exists(path)) throw new IOException(failure);
+            if (failure == null || !File.Exists(path)) return;
+            if (IsFileInUse(path)) throw new IOException(failure, SharingViolation);
+            throw new InvalidOperationException(failure);
+        }
+
+        /// <summary>El archivo no se puede abrir para escribir por una violación de uso compartido o de bloqueo.</summary>
+        private static bool IsFileInUse(string path)
+        {
+            try
+            {
+                using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete)) { }
+                return false;
+            }
+            catch (IOException ex)
+            {
+                return ex.HResult == SharingViolation || ex.HResult == LockViolation;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>Hay en la cadena una IOException de violación de uso compartido (0x80070020) o de bloqueo (0x80070021).</summary>
+        public static bool IsSharingViolation(Exception ex)
+        {
+            for (Exception e = ex; e != null; e = e.InnerException)
+            {
+                IOException io = e as IOException;
+                if (io != null && (io.HResult == SharingViolation || io.HResult == LockViolation)) return true;
+            }
+            return false;
         }
 
         // --- Sondeo --------------------------------------------------------------------------
@@ -529,6 +623,7 @@ namespace ClamGuard
                 if (_pending.ContainsKey(key)) continue;
                 Pending p = new Pending();
                 p.Entry = e;
+                p.Previous = _baseline.PreviousOf(e);
                 work.Add(p);
             }
 
@@ -546,14 +641,74 @@ namespace ClamGuard
                 }
             }
 
+            FillSigners();
             SaveBaselineIfChanged();
+        }
+
+        /// <summary>
+        /// Calcula poco a poco el firmante de las entradas ya vistas, para reconocer después una
+        /// actualización aunque el archivo anterior ya no exista.
+        /// </summary>
+        private void FillSigners()
+        {
+            int done = 0;
+            foreach (StartupBaseline.Record r in _baseline.Entries)
+            {
+                if (done >= SignersPerPoll) break;
+                if (r == null || r.Signer != null) continue;
+                string path = r.JudgedPath;
+                done++;
+                r.Signer = string.IsNullOrEmpty(path) || !SafeExists(path) ? "" : (SafeSigner(path) ?? "");
+            }
+        }
+
+        private string SafeSigner(string path)
+        {
+            if (SignerOf == null || string.IsNullOrEmpty(path)) return null;
+            try
+            {
+                string signer = SignerOf(path);
+                return string.IsNullOrEmpty(signer) ? null : signer;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>Ruta sin los trozos de versión (1.2.3, app-4.5.6, 120.0.6099.71), en minúsculas.</summary>
+        public static string WithoutVersions(string path)
+        {
+            if (path == null) return null;
+            return VersionRun.Replace(path.ToLowerInvariant(), "#");
+        }
+
+        /// <summary>
+        /// Actualización de confianza: la entrada ya existía, el destino solo cambia en los
+        /// trozos de versión y el archivo nuevo y el anterior tienen firma válida del mismo editor.
+        /// </summary>
+        private bool IsTrustedUpdate(Pending p, string target)
+        {
+            StartupBaseline.Record prev = p.Previous;
+            if (prev == null || string.IsNullOrEmpty(prev.Target) || string.IsNullOrEmpty(target)) return false;
+            StartupBaseline.Record now = _baseline.RecordOf(p.Entry);
+            string nowTarget = now == null ? null : now.Target;
+            if (string.IsNullOrEmpty(nowTarget) || nowTarget == prev.Target) return false;
+            if (WithoutVersions(nowTarget) != WithoutVersions(prev.Target)) return false;
+
+            string newSigner = SafeSigner(target);
+            if (newSigner == null) return false;
+            if (now != null) now.Signer = newSigner;
+            string oldPath = prev.JudgedPath;
+            string oldSigner = !string.IsNullOrEmpty(oldPath) && SafeExists(oldPath) ? SafeSigner(oldPath) : prev.Signer;
+            return !string.IsNullOrEmpty(oldSigner) && string.Equals(oldSigner, newSigner, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>Revisa una entrada. Devuelve false si hay que reintentarla (motor sin responder).</summary>
         private bool Review(Pending p)
         {
             StartupEntry entry = p.Entry;
-            LaunchTarget launch = StartupCommand.Resolve(entry.Command, FileExists);
+            LaunchTarget launch = StartupCommand.ResolveEntry(entry, FileExists);
 
             if (launch.IsLauncher && launch.InlineOnly)
             {
@@ -562,17 +717,27 @@ namespace ClamGuard
                 return true;
             }
 
-            string target = launch.IsLauncher ? launch.Payload : launch.Executable;
+            string target = launch.JudgedPath;
             if (string.IsNullOrEmpty(target))
             {
                 Emit(entry, null, StartupVerdict.Clean, null, false, NoteNotScanned);
                 return true;
             }
 
+            // Ni lanzador ni svchost: el ejecutable firmado por Microsoft en Windows es de confianza.
+            // Con svchost se juzga su ServiceDll.
             if (!launch.IsLauncher && IsTrusted(target))
             {
                 AppLog.Info("Arranque: entrada nueva de Windows (firmada por Microsoft): " + entry.Name + " -> " + target);
                 return true;
+            }
+
+            // Actualización de un programa (misma entrada, otra versión, mismo editor): no se avisa,
+            // pero se analiza igualmente.
+            if (!p.UpdateChecked)
+            {
+                p.UpdateChecked = true;
+                p.TrustedUpdate = IsTrustedUpdate(p, target);
             }
 
             ClamdScanResult scan = null;
@@ -586,6 +751,12 @@ namespace ClamGuard
             }
             if (scan != null && (scan.Clean || scan.Infected))
             {
+                RememberSigner(entry, target);
+                if (p.TrustedUpdate)
+                {
+                    AppLog.Info("Arranque: actualización de " + entry.Name + " (mismo editor): " + target);
+                    return true;
+                }
                 AppLog.Info("Arranque: " + entry.Name + " se ha añadido al inicio de Windows: " + target);
                 Emit(entry, target, StartupVerdict.Clean, null, false, null);
                 return true;
@@ -597,10 +768,28 @@ namespace ClamGuard
             if (missing || p.Attempts >= MaxScanAttempts)
             {
                 AppLog.Warn("Arranque: no se pudo analizar " + target + ": " + (scan == null ? "" : scan.Error));
+                if (p.TrustedUpdate) return true;
                 Emit(entry, target, StartupVerdict.Clean, null, false, missing ? NoteMissing : NoteNotScanned);
                 return true;
             }
             return false;
+        }
+
+        /// <summary>Guarda el firmante del destino revisado en la línea base (para futuras actualizaciones).</summary>
+        private void RememberSigner(StartupEntry entry, string target)
+        {
+            StartupBaseline.Record r = _baseline.RecordOf(entry);
+            if (r == null || r.Signer != null) return;
+            r.Signer = SafeSigner(target) ?? "";
+        }
+
+        /// <summary>Archivo de Microsoft que nunca se toca: firmado por Microsoft en %WINDIR% o en Windows Defender.</summary>
+        private bool IsProtected(string target)
+        {
+            if (IsTrusted(target)) return true;
+            if (IsProtectedMicrosoft == null) return false;
+            try { return IsProtectedMicrosoft(target); }
+            catch { return false; }
         }
 
         private void HandleThreat(StartupEntry entry, string target, string signature)
@@ -617,20 +806,22 @@ namespace ClamGuard
                 return;
             }
 
-            bool inUse = false, quarantineFailed = false;
-            // La carga útil de un lanzador puede ser un archivo de Windows (rundll32 shell32.dll,...):
-            // nunca se aísla algo firmado por Microsoft dentro de Windows; solo se retira la entrada.
-            bool systemFile = IsTrusted(target);
-            if (systemFile)
+            // Un archivo de Microsoft en Windows o en Windows Defender (también la carga útil de un
+            // lanzador, rundll32 shell32.dll,...) es casi seguro un falso positivo: no se toca nada.
+            if (IsProtected(target))
             {
-                AppLog.Warn("Arranque: archivo de Windows firmado por Microsoft; no se pone en cuarentena: " + target);
+                AppLog.Warn("Arranque: archivo firmado por Microsoft; no se pone en cuarentena ni se quita del inicio: " + target);
+                Emit(entry, target, StartupVerdict.Threat, signature, false, NoteProtected);
+                return;
             }
-            else if (_quarantine != null)
+
+            bool inUse = false, quarantineFailed = false;
+            if (_quarantine != null)
             {
                 try { _quarantine(target, signature); }
                 catch (Exception ex)
                 {
-                    if (FindIOException(ex) != null) inUse = true;
+                    if (IsSharingViolation(ex)) inUse = true;
                     else quarantineFailed = true;
                     AppLog.Warn("Arranque: no se pudo poner en cuarentena " + target + ": " + Innermost(ex).Message);
                 }
@@ -651,7 +842,6 @@ namespace ClamGuard
             if (!removed) note = NoteNotRemoved;
             else if (inUse) note = NoteInUse;
             else if (quarantineFailed) note = NoteQuarantineFailed;
-            else if (systemFile) note = NoteSystemFile;
             Emit(entry, target, StartupVerdict.Threat, signature, removed, note);
         }
 
@@ -666,16 +856,6 @@ namespace ClamGuard
         {
             try { return FileExists(path); }
             catch { return false; }
-        }
-
-        private static IOException FindIOException(Exception ex)
-        {
-            for (Exception e = ex; e != null; e = e.InnerException)
-            {
-                IOException io = e as IOException;
-                if (io != null) return io;
-            }
-            return null;
         }
 
         private static Exception Innermost(Exception ex)
@@ -698,6 +878,7 @@ namespace ClamGuard
             e.Signature = signature;
             e.Removed = removed;
             e.Note = note;
+            e.ServiceDll = entry.ServiceDll;
             StartupEventStore.Append(e);
             _lastEvents.Add(e);
         }
@@ -714,7 +895,7 @@ namespace ClamGuard
             StringBuilder sb = new StringBuilder();
             foreach (string s in _baseline.Scopes) sb.Append(s).Append('\n');
             sb.Append('\u0001');
-            foreach (StartupBaseline.Record r in _baseline.Entries) sb.Append(r.Key).Append('\t').Append(r.Target).Append('\n');
+            foreach (StartupBaseline.Record r in _baseline.Entries) sb.Append(r.Key).Append('\t').Append(r.Target).Append('\t').Append(r.Signer ?? "\u0002").Append('\n');
             sb.Append('\u0001');
             foreach (StartupReadFailure u in _baseline.Unread)
                 sb.Append((int)u.Location).Append('\t').Append(u.Scope).Append('\t').Append(u.Name).Append('\n');
@@ -728,6 +909,10 @@ namespace ClamGuard
         {
             public StartupEntry Entry;
             public int Attempts;
+            /// <summary>Registro anterior de la entrada (otro destino), o null si es nueva.</summary>
+            public StartupBaseline.Record Previous;
+            public bool UpdateChecked;
+            public bool TrustedUpdate;
         }
 
         // --- Bucle del servicio -----------------------------------------------------------

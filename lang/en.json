@@ -1324,7 +1324,7 @@
   "Sin analizar: el motor no respondió": "Not scanned: the engine did not respond",
   "Sin analizar: no se encontró el archivo": "Not scanned: the file was not found",
   "Permitido por el usuario; no se ha quitado del inicio": "Allowed by the user; not removed from startup",
-  "Quitado del inicio; el archivo es de Windows y no se ha puesto en cuarentena": "Removed from startup; the file belongs to Windows and was not quarantined",
+  "Archivo de Microsoft: no se ha puesto en cuarentena ni quitado del inicio": "Microsoft file: not quarantined or removed from startup",
   "No se quita: es un programa de Windows firmado por Microsoft.": "Not removed: it is a Windows program signed by Microsoft.",
   "La entrada del arranque no es válida.": "The startup entry is not valid.",
   "No se pudo borrar la tarea programada.": "The scheduled task could not be deleted.",
