@@ -4667,6 +4667,103 @@ public class FakeUsb
     Check 'USB: las pruebas se ejecutan sin errores' $false $_.Exception.Message
 }
 
+try {
+    Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public class FakeRemoval : ClamGuard.IDeviceRemovalNotifier
+{
+    public List<string> Tracked = new List<string>();
+    public List<string> Untracked = new List<string>();
+    public bool Throw;
+    public event Action<string> QueryRemove;
+    public event Action<string> QueryRemoveFailed;
+    public event Action<string> RemoveComplete;
+    public bool Track(string root) { if (Throw) throw new InvalidOperationException("falla"); Tracked.Add(root); return true; }
+    public void Untrack(string root) { if (Throw) throw new InvalidOperationException("falla"); Untracked.Add(root); }
+    public void FireQueryRemove(string root) { if (QueryRemove != null) QueryRemove(root); }
+    public void FireQueryRemoveFailed(string root) { if (QueryRemoveFailed != null) QueryRemoveFailed(root); }
+    public void FireRemoveComplete(string root) { if (RemoveComplete != null) RemoveComplete(root); }
+}
+public class RootsProbe
+{
+    public List<string> SeenDuringEvent = new List<string>();
+    public void Attach(ClamGuard.RemovableDriveWatcher w)
+    {
+        w.RootsChanged += delegate { SeenDuringEvent.Add(string.Join("|", new List<string>(w.ConnectedRoots).ToArray())); };
+    }
+}
+"@
+    $es2 = New-Object ClamGuard.AppSettings
+    $es2.ScanRemovableDrives = $true
+    $fu2 = New-Object FakeUsb
+    $fr = New-Object FakeRemoval
+    $ej = New-Object ClamGuard.RemovableDriveWatcher ([FakeUsb]::Fixed($es2)), ([Threading.CancellationToken]::None)
+    $fu2.Attach($ej)
+    $probe = New-Object RootsProbe
+    $probe.Attach($ej)
+    $ej.RemovalNotifier = $fr
+
+    $fu2.Volumes.Add([FakeUsb]::Volume('X:\', 'CAFE0001', $false))
+    $ej.Poll()
+    Check 'USB expulsar: la unidad conectada se registra para avisos de expulsion' ($fr.Tracked.Count -eq 1 -and $fr.Tracked[0] -eq 'X:\') ($fr.Tracked -join ' | ')
+    $ej.Poll()
+    Check 'USB expulsar: no se registra dos veces' ($fr.Tracked.Count -eq 1)
+
+    # Expulsion segura: se suelta antes de responder.
+    $chg = $fu2.Changes
+    $fr.FireQueryRemove('x:\')
+    Check 'USB expulsar: al pedir la expulsion sale de las raices vigiladas en el acto' ($ej.ConnectedRoots.Count -eq 0 -and $fu2.Changes -eq $chg + 1 -and $probe.SeenDuringEvent[$probe.SeenDuringEvent.Count - 1] -eq '') ($ej.ConnectedRoots -join ' | ')
+    $ej.Poll()
+    Check 'USB expulsar: mientras se expulsa no vuelve aunque siga visible' ($ej.ConnectedRoots.Count -eq 0 -and $fu2.Scanned.Count -eq 1 -and $fr.Tracked.Count -eq 1) "raices=$($ej.ConnectedRoots.Count) analisis=$($fu2.Scanned.Count)"
+
+    # Expulsion rechazada: vuelve a vigilarse y a registrarse.
+    $fr.FireQueryRemoveFailed('X:\')
+    Check 'USB expulsar: si la expulsion falla vuelve a vigilarse' ($ej.ConnectedRoots.Count -eq 1 -and $fu2.Changes -eq $chg + 2) ($ej.ConnectedRoots -join ' | ')
+    Check 'USB expulsar: si la expulsion falla se vuelve a registrar' ($fr.Tracked.Count -eq 2)
+    Check 'USB expulsar: si la expulsion falla no se vuelve a analizar' ($fu2.Scanned.Count -eq 1)
+
+    # Expulsion completada y unidad retirada.
+    $fr.FireQueryRemove('X:\')
+    $fr.FireRemoveComplete('X:\')
+    $fu2.Volumes.Clear()
+    $ej.Poll()
+    Check 'USB expulsar: tras expulsarla queda fuera' ($ej.ConnectedRoots.Count -eq 0)
+    $fu2.Volumes.Add([FakeUsb]::Volume('X:\', 'CAFE0001', $false))
+    $ej.Poll()
+    Check 'USB expulsar: al volver a conectarla se analiza, vigila y registra' ($ej.ConnectedRoots.Count -eq 1 -and $fu2.Scanned.Count -eq 2 -and $fr.Tracked.Count -eq 3) "raices=$($ej.ConnectedRoots.Count) analisis=$($fu2.Scanned.Count) registros=$($fr.Tracked.Count)"
+
+    # Retirada sin expulsar y opcion desactivada: se anula el registro.
+    $fu2.Volumes.Clear()
+    $ej.Poll()
+    Check 'USB expulsar: al quitarla sin expulsar se anula el registro' ($fr.Untracked.Count -eq 1 -and $fr.Untracked[0] -eq 'X:\') ($fr.Untracked -join ' | ')
+    $fu2.Volumes.Add([FakeUsb]::Volume('V:\', 'CAFE0002', $false))
+    $ej.Poll()
+    $es2.ScanRemovableDrives = $false
+    $ej.Poll()
+    Check 'USB expulsar: con la opcion desactivada se anulan los registros' ($fr.Untracked -contains 'V:\' -and $ej.ConnectedRoots.Count -eq 0) ($fr.Untracked -join ' | ')
+    $es2.ScanRemovableDrives = $true
+
+    # Avisos de unidades que no se vigilan y fallos del notificador: sin efecto ni excepcion.
+    $chg = $fu2.Changes
+    $fr.FireQueryRemove('Q:\'); $fr.FireQueryRemoveFailed('Q:\'); $fr.FireRemoveComplete('Q:\')
+    Check 'USB expulsar: avisos de una unidad desconocida no cambian nada' ($fu2.Changes -eq $chg -and $ej.ConnectedRoots.Count -eq 0)
+    $fr.Throw = $true
+    $threw = $null
+    try { $ej.Poll() } catch { $threw = $_.Exception.Message }
+    Check 'USB expulsar: un fallo del notificador no rompe la revision' ($threw -eq $null -and $ej.ConnectedRoots.Count -eq 1) $threw
+
+    # Notificador real: arranca y se detiene sin abrir ninguna unidad.
+    $real = New-Object ClamGuard.DeviceRemovalNotifier
+    $real.Start()
+    $started = $real.IsRunning
+    $real.Dispose()
+    Check 'USB expulsar: el notificador real arranca y se detiene limpio' ($started -and -not $real.IsRunning) "arrancado=$started"
+    Check 'USB expulsar: el notificador real rechaza rutas que no son raices' (-not $real.Track('C:\Windows') -and -not $real.Track($null))
+} catch {
+    Check 'USB expulsar: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

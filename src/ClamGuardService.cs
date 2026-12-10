@@ -21,6 +21,7 @@ namespace ClamGuard
         private ClamdHost _clamd;
         private FileMonitor _monitor;
         private RemovableDriveWatcher _usb;
+        private DeviceRemovalNotifier _usbRemoval;
         private RansomwareGuard _ransomware;
         private UpdaterLoop _updater;
         private ScheduledScanLoop _scheduled;
@@ -74,6 +75,17 @@ namespace ClamGuard
             _monitor = new FileMonitor(delegate { return CurrentSettings; }, _clamd, _stop.Token);
             _usb = new RemovableDriveWatcher(delegate { return CurrentSettings; }, _stop.Token);
             _usb.RootsChanged += delegate { ApplyMonitorPaths(); };
+            // Expulsión segura: se suelta el vigilante de la unidad antes de que Windows la expulse.
+            try
+            {
+                _usbRemoval = new DeviceRemovalNotifier();
+                _usbRemoval.Start();
+                _usb.RemovalNotifier = _usbRemoval;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Avisos de expulsión de USB no disponibles: " + ex.Message);
+            }
             lock (_guardSettingsSync)
             {
                 _guardSettings = _settings;
@@ -323,6 +335,7 @@ namespace ClamGuard
                 if (_stop != null) _stop.Cancel();
                 if (_monitor != null) _monitor.Stop();
                 if (_usb != null) _usb.Stop();
+                if (_usbRemoval != null) _usbRemoval.Dispose();
                 if (_ransomware != null) _ransomware.Stop();
                 if (_ransomwareRoots != null) _ransomwareRoots.Join(TimeSpan.FromSeconds(5));
                 if (_updater != null) _updater.Stop();

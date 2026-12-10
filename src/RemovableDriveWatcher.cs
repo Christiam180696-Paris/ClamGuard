@@ -31,6 +31,13 @@ namespace ClamGuard
         private readonly object _sync = new object();
         private readonly object _pollSync = new object();
         private List<string> _connected = new List<string>();
+        // Unidades presentes en la última revisión, las que se están expulsando
+        // (fuera de la vigilancia hasta que se retiren o falle la expulsión) y las
+        // registradas en el notificador de expulsión.
+        private List<string> _present = new List<string>();
+        private readonly HashSet<string> _ejecting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _tracked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private IDeviceRemovalNotifier _notifier;
         private string _fixedSignature;
         private HashSet<string> _usbFixedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private Thread _thread;
@@ -49,6 +56,33 @@ namespace ClamGuard
             _token = token;
             VolumeSource = DefaultVolumes;
             ScanAction = ScanVolume;
+        }
+
+        /// <summary>
+        /// Avisos de expulsión segura. Al pedir Windows la expulsión de una unidad,
+        /// sale de <see cref="ConnectedRoots"/> y se avisa con <see cref="RootsChanged"/>
+        /// antes de responder; si la expulsión falla, vuelve. Las pruebas usan uno falso.
+        /// </summary>
+        public IDeviceRemovalNotifier RemovalNotifier
+        {
+            get { return _notifier; }
+            set
+            {
+                if (_notifier != null)
+                {
+                    _notifier.QueryRemove -= OnQueryRemove;
+                    _notifier.QueryRemoveFailed -= OnQueryRemoveFailed;
+                    _notifier.RemoveComplete -= OnRemoveComplete;
+                }
+                lock (_sync) { _tracked.Clear(); }
+                _notifier = value;
+                if (_notifier != null)
+                {
+                    _notifier.QueryRemove += OnQueryRemove;
+                    _notifier.QueryRemoveFailed += OnQueryRemoveFailed;
+                    _notifier.RemoveComplete += OnRemoveComplete;
+                }
+            }
         }
 
         /// <summary>Raíces (E:\) de las unidades USB conectadas que se vigilan.</summary>
@@ -147,28 +181,135 @@ namespace ClamGuard
                 }
 
                 roots.Sort(StringComparer.OrdinalIgnoreCase);
-                bool changed;
+                List<string> toTrack = new List<string>();
+                List<string> toUntrack = new List<string>();
                 lock (_sync)
                 {
-                    changed = !string.Equals(string.Join("|", _connected.ToArray()), string.Join("|", roots.ToArray()),
-                        StringComparison.OrdinalIgnoreCase);
-                    if (changed) _connected = roots;
-                }
-                if (changed)
-                {
-                    EventHandler handler = RootsChanged;
-                    if (handler != null)
+                    _present = roots;
+                    // Una unidad expulsada deja de estar «en expulsión» cuando desaparece.
+                    _ejecting.RemoveWhere(delegate(string r) { return !roots.Contains(r); });
+                    if (_notifier != null)
                     {
-                        try
-                        {
-                            handler(this, EventArgs.Empty);
-                        }
-                        catch (Exception ex)
-                        {
-                            AppLog.Warn("Unidades extraíbles: " + ex.Message);
-                        }
+                        foreach (string r in _tracked)
+                            if (!roots.Contains(r)) toUntrack.Add(r);
+                        for (int i = 0; i < roots.Count; i++)
+                            if (!_tracked.Contains(roots[i]) && !_ejecting.Contains(roots[i])) toTrack.Add(roots[i]);
                     }
                 }
+                for (int i = 0; i < toUntrack.Count; i++) Untrack(toUntrack[i]);
+                for (int i = 0; i < toTrack.Count; i++) Track(toTrack[i]);
+                UpdateConnected();
+            }
+        }
+
+        private void Track(string root)
+        {
+            IDeviceRemovalNotifier notifier = _notifier;
+            if (notifier == null) return;
+            // Se da por registrada aunque falle, para no reintentarlo (ni anotarlo) en cada vuelta.
+            lock (_sync) { _tracked.Add(root); }
+            try
+            {
+                notifier.Track(root);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Avisos de expulsión de " + root + ": " + ex.Message);
+            }
+        }
+
+        private void Untrack(string root)
+        {
+            IDeviceRemovalNotifier notifier = _notifier;
+            lock (_sync) { _tracked.Remove(root); }
+            if (notifier == null) return;
+            try
+            {
+                notifier.Untrack(root);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Avisos de expulsión de " + root + ": " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Windows pide expulsar la unidad: sale de la vigilancia ya, en este hilo,
+        /// para que el residente suelte su vigilante antes de responder.
+        /// </summary>
+        private void OnQueryRemove(string root)
+        {
+            string r = DriveRoot(root);
+            if (r == null) return;
+            lock (_sync)
+            {
+                if (!_present.Contains(r)) return;
+                _ejecting.Add(r);
+            }
+            AppLog.Info("Expulsión segura de " + r + ": se deja de vigilar.");
+            UpdateConnected();
+        }
+
+        private void OnQueryRemoveFailed(string root)
+        {
+            string r = DriveRoot(root);
+            if (r == null) return;
+            bool retrack;
+            lock (_sync)
+            {
+                if (!_ejecting.Remove(r)) return;
+                retrack = _present.Contains(r) && _tracked.Contains(r);
+            }
+            AppLog.Info("La expulsión de " + r + " no se completó; se vuelve a vigilar.");
+            if (retrack)
+            {
+                try
+                {
+                    if (_notifier != null) _notifier.Track(r);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("Avisos de expulsión de " + r + ": " + ex.Message);
+                }
+            }
+            UpdateConnected();
+        }
+
+        private void OnRemoveComplete(string root)
+        {
+            string r = DriveRoot(root);
+            if (r == null) return;
+            // El registro ya no existe; sigue «en expulsión» hasta que la revisión vea que no está.
+            lock (_sync)
+            {
+                _tracked.Remove(r);
+                if (_present.Contains(r)) _ejecting.Add(r);
+            }
+        }
+
+        /// <summary>Conectadas = presentes menos las que se están expulsando; avisa si cambió.</summary>
+        private void UpdateConnected()
+        {
+            bool changed;
+            lock (_sync)
+            {
+                List<string> roots = new List<string>();
+                for (int i = 0; i < _present.Count; i++)
+                    if (!_ejecting.Contains(_present[i])) roots.Add(_present[i]);
+                changed = !string.Equals(string.Join("|", _connected.ToArray()), string.Join("|", roots.ToArray()),
+                    StringComparison.OrdinalIgnoreCase);
+                if (changed) _connected = roots;
+            }
+            if (!changed) return;
+            EventHandler handler = RootsChanged;
+            if (handler == null) return;
+            try
+            {
+                handler(this, EventArgs.Empty);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Unidades extraíbles: " + ex.Message);
             }
         }
 
