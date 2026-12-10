@@ -2407,6 +2407,11 @@ namespace ClamGuard
                     first = L10n.T("{0} se ha añadido al inicio de Windows", name);
                     icon = ToolTipIcon.Info;
                     break;
+                case StartupVerdict.NotScanned:
+                    title = L10n.T("ClamGuard");
+                    first = L10n.T("{0} se ha añadido al inicio de Windows sin analizar", name);
+                    icon = ToolTipIcon.Info;
+                    break;
                 case StartupVerdict.Threat:
                     title = L10n.T("ClamGuard: amenaza detectada");
                     first = L10n.T("Amenaza en el inicio de Windows: {0}", name);

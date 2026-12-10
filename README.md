@@ -215,7 +215,9 @@ vigila el arranque de Windows (ver
 - Analiza con varios hilos, recuerda los archivos limpios hasta que cambian las
   firmas y reintenta los archivos bloqueados. Si pierde eventos (por ejemplo, al
   copiar miles de archivos de golpe) analiza la carpeta completa en lugar de
-  descartarlos.
+  descartarlos, sin las cachés ni las exclusiones. Como mucho hace un análisis
+  completo de cada carpeta por hora: si vuelve a perder eventos antes, lo junta
+  todo en un único análisis al terminar ese plazo.
 - Los archivos que superan los límites de análisis no se tratan como amenaza.
 - Ejecuta el **análisis programado** (ver [Configuración avanzada](#configuración-avanzada)).
 
@@ -252,7 +254,10 @@ Además de los pendrives (unidades extraíbles), ClamGuard trata como USB los
 
 - Al conectarlos se analizan por completo, igual que los pendrives.
 - Mientras están conectados, el residente vigila todo su contenido como una
-  carpeta más, con la misma cola y los mismos límites.
+  carpeta más, con la misma cola y los mismos límites. Solo lo hace si Windows
+  acepta avisar a ClamGuard de su expulsión; si no, la unidad se analiza al
+  conectarla pero no se vigila (se anota en el registro y se reintenta cada
+  15 segundos), para no impedir la expulsión segura.
 - Al **expulsarlos de forma segura**, el residente suelta la unidad antes de que
   Windows responda, para que la expulsión no falle por estar en uso; si la
   expulsión no se completa, la unidad vuelve a vigilarse. Al desconectarlos sin
@@ -277,7 +282,9 @@ El servicio residente vigila lo que se ejecuta solo al iniciar Windows:
 Cuando aparece una entrada nueva (o cambia el programa de una existente),
 ClamGuard averigua el archivo que ejecuta (la ruta del valor `Run`, el destino
 del acceso directo, la acción de la tarea o el `ImagePath` del servicio, sin
-argumentos y con las variables expandidas) y lo analiza con el motor:
+argumentos y con las variables expandidas) y lo analiza con el motor. Las
+variables de las entradas de un usuario (`%APPDATA%`, `%LOCALAPPDATA%`, `%TEMP%`…)
+se expanden con su perfil y sus valores del registro, no con los de SYSTEM.
 
 - **Si es malicioso**: el archivo va a cuarentena (o se elimina) según la
   política de amenazas, la entrada se quita del inicio y se avisa con «Amenaza
@@ -287,6 +294,13 @@ argumentos y con las variables expandidas) y lo analiza con el motor:
   de Windows»). Al pulsar el aviso se abre la tarjeta **Inicio de Windows** del
   Historial, donde el botón **Quitar del inicio** permite retirarla (pregunta
   antes, con «No» por defecto).
+- **Si no se ha podido analizar**: aparece como «No analizado» con el motivo
+  («el archivo no existe», «demasiado grande para analizar» o «el motor no
+  respondió») y se avisa de forma informativa («X se ha añadido al inicio de
+  Windows sin analizar»). Si el archivo no existe
+  porque el residente ya lo puso en la cuarentena de ClamGuard (malware que se
+  deja en AppData y luego se añade al inicio), cuenta como amenaza y la entrada
+  se quita del inicio.
 - **Lanzadores**: si la entrada usa `cmd`, `powershell`/`pwsh`, `wscript`,
   `cscript`, `mshta`, `rundll32`, `regsvr32` u otras herramientas de Microsoft
   que suelen usarse para ejecutar otra cosa (`msiexec`, `regasm`, `regsvcs`,
@@ -300,8 +314,8 @@ argumentos y con las variables expandidas) y lo analiza con el motor:
   el número de versión de la ruta y está firmado por el mismo editor que el
   anterior (se analiza igualmente).
 - La primera vez se toma una foto de lo que ya hay, sin avisar; lo mismo la
-  primera vez que aparece la sesión cargada de cada usuario. Los avisos se muestran una sola vez y
-  los de más de 24 horas solo aparecen en la lista.
+  primera vez que aparece la sesión cargada de cada usuario. Los avisos se
+  muestran una sola vez y los de más de 24 horas solo aparecen en la lista.
 
 Lo que **no** hace:
 
@@ -314,6 +328,11 @@ Lo que **no** hace:
 - Nunca retira por sí solo una entrada «Comando sospechoso» ni una limpia: eso
   solo lo hace el usuario con **Quitar del inicio**. Lo que se hace sobre el
   arranque solo ocurre por una detección del motor o por tu confirmación.
+- **Quitar del inicio** tampoco retira una entrada cuyo archivo (o la carga útil
+  de su lanzador, por ejemplo la DLL de `rundll32`) esté firmado por Microsoft en
+  Windows o en Windows Defender, ni una tarea programada de la carpeta
+  `\Microsoft\` salvo que el motor haya detectado su archivo; lo explica en un
+  mensaje.
 - No usa avisos del registro (`RegNotifyChangeKeyValue`): comprueba el registro
   y las carpetas **cada 30 segundos**, y vigila además las carpetas de Inicio y
   de tareas para reaccionar antes. Una entrada puede ejecutarse antes de que se

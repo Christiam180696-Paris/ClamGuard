@@ -10,7 +10,7 @@ using Microsoft.Win32;
 namespace ClamGuard
 {
     /// <summary>Resultado de revisar una entrada nueva del arranque.</summary>
-    public enum StartupVerdict { Clean, Threat, Suspicious, Trusted }
+    public enum StartupVerdict { Clean, Threat, Suspicious, Trusted, NotScanned }
 
     /// <summary>Novedad del arranque que el servicio deja para la interfaz.</summary>
     [DataContract]
@@ -209,6 +209,7 @@ namespace ClamGuard
     public static class StartupRemover
     {
         public const string ErrorMicrosoft = "No se quita: es un programa de Windows firmado por Microsoft.";
+        public const string ErrorMicrosoftTask = "No se quita: es una tarea programada de Windows (\\Microsoft\\).";
         public const string ErrorInvalid = "La entrada del arranque no es válida.";
         public const string ErrorTask = "No se pudo borrar la tarea programada.";
         public const string ErrorOwnService = "No se deshabilita el servicio de ClamGuard.";
@@ -216,7 +217,31 @@ namespace ClamGuard
         /// <summary>Comprobación de confianza (sustituible en las pruebas).</summary>
         public static Func<string, bool> IsTrustedMicrosoft = StartupTrust.IsTrustedMicrosoft;
 
+        /// <summary>Archivo de Windows Defender firmado por Microsoft (sustituible en las pruebas).</summary>
+        public static Func<string, bool> IsProtectedMicrosoft = StartupTrust.IsDefenderMicrosoft;
+
+        /// <summary>
+        /// Retira la entrada (vía del motor: solo se llama tras una detección). Nunca toca
+        /// una entrada cuyo archivo juzgado (el ejecutable, la carga útil de un lanzador o la
+        /// ServiceDll) está firmado por Microsoft en Windows o en Windows Defender.
+        /// </summary>
         public static bool Remove(StartupEntry entry, out string error)
+        {
+            return RemoveCore(entry, false, false, out error);
+        }
+
+        /// <summary>
+        /// Retira la entrada a petición del usuario (botón «Quitar del inicio»). Además de lo
+        /// de <see cref="Remove"/>, rechaza las tareas de \Microsoft\, salvo que el motor haya
+        /// detectado su archivo (<paramref name="engineDetected"/>): el malware también se
+        /// esconde ahí.
+        /// </summary>
+        public static bool RemoveByUser(StartupEntry entry, bool engineDetected, out string error)
+        {
+            return RemoveCore(entry, true, engineDetected, out error);
+        }
+
+        private static bool RemoveCore(StartupEntry entry, bool byUser, bool engineDetected, out string error)
         {
             error = null;
             try
@@ -226,16 +251,19 @@ namespace ClamGuard
                     error = ErrorInvalid;
                     return false;
                 }
-                // Con svchost se juzga la ServiceDll, no svchost.exe.
+                // Con svchost se juzga la ServiceDll, no svchost.exe; con un lanzador, su carga
+                // útil (rundll32 con una DLL de Windows tampoco se toca). Un lanzador sin archivo
+                // (comando en línea) no tiene nada de Microsoft que proteger.
                 LaunchTarget target = StartupCommand.ResolveEntry(entry, File.Exists);
-                if (!target.IsLauncher && !string.IsNullOrEmpty(target.JudgedPath))
+                if (!string.IsNullOrEmpty(target.JudgedPath) && IsMicrosoftFile(target.JudgedPath))
                 {
-                    Func<string, bool> trusted = IsTrustedMicrosoft ?? StartupTrust.IsTrustedMicrosoft;
-                    if (trusted(target.JudgedPath))
-                    {
-                        error = ErrorMicrosoft;
-                        return false;
-                    }
+                    error = ErrorMicrosoft;
+                    return false;
+                }
+                if (byUser && !engineDetected && entry.Location == StartupLocation.ScheduledTask && IsMicrosoftTask(entry))
+                {
+                    error = ErrorMicrosoftTask;
+                    return false;
                 }
                 switch (entry.Location)
                 {
@@ -257,6 +285,27 @@ namespace ClamGuard
                 error = ex.Message;
                 return false;
             }
+        }
+
+        private static bool IsMicrosoftFile(string path)
+        {
+            Func<string, bool> trusted = IsTrustedMicrosoft ?? StartupTrust.IsTrustedMicrosoft;
+            Func<string, bool> defender = IsProtectedMicrosoft ?? StartupTrust.IsDefenderMicrosoft;
+            try
+            {
+                if (trusted(path) || defender(path)) return true;
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        /// <summary>Tarea de la carpeta \Microsoft\ del Programador de tareas.</summary>
+        public static bool IsMicrosoftTask(StartupEntry entry)
+        {
+            string task = TaskPathOf(entry);
+            return task != null && task.StartsWith("\\Microsoft\\", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>Ruta de la tarea para schtasks («\Carpeta\Tarea»), sin el número de acción.</summary>
@@ -412,8 +461,11 @@ namespace ClamGuard
         public const string NoteInUse = "Quitado del inicio; el archivo está en uso";
         public const string NoteQuarantineFailed = "Quitado del inicio; no se pudo poner en cuarentena";
         public const string NoteNotRemoved = "No se pudo quitar del inicio";
-        public const string NoteNotScanned = "Sin analizar: el motor no respondió";
-        public const string NoteMissing = "Sin analizar: no se encontró el archivo";
+        public const string NoteNotScanned = "No analizado: el motor no respondió";
+        public const string NoteMissing = "No analizado: el archivo no existe";
+        public const string NoteTooBig = "No analizado: demasiado grande para analizar";
+        /// <summary>Error del análisis cuando el archivo supera el tamaño máximo (no se reintenta).</summary>
+        public const string ErrorTooBig = "El archivo supera el tamaño máximo de análisis.";
         public const string NoteAllowed = "Permitido por el usuario; no se ha quitado del inicio";
         public const string NoteProtected = "Archivo de Microsoft: no se ha puesto en cuarentena ni quitado del inicio";
         /// <summary>Firmantes que se calculan por sondeo para las entradas ya vistas (para las actualizaciones).</summary>
@@ -455,6 +507,19 @@ namespace ClamGuard
 
         /// <summary>Firmante con firma válida de un archivo, o null. Por defecto <see cref="StartupTrust.ValidSigner"/>.</summary>
         public Func<string, string> SignerOf = StartupTrust.ValidSigner;
+
+        /// <summary>
+        /// Amenaza con la que está en la cuarentena de ClamGuard un archivo (por su ruta original),
+        /// o null. Por defecto <see cref="QuarantineStore.FindByOriginalPath"/>.
+        /// </summary>
+        public Func<string, string> QuarantinedThreat = DefaultQuarantinedThreat;
+
+        private static string DefaultQuarantinedThreat(string path)
+        {
+            QuarantineEntry entry = QuarantineStore.FindByOriginalPath(path);
+            if (entry == null) return null;
+            return string.IsNullOrEmpty(entry.ThreatName) ? "Desconocida" : entry.ThreatName;
+        }
 
         public StartupMonitor(IStartupSource source, Func<string, ClamdScanResult> scan, Func<string, bool> isTrustedMicrosoft,
             Action<string, string> quarantine, string baselinePath)
@@ -512,7 +577,7 @@ namespace ClamGuard
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return ClamdScanResult.ErrorResult("El archivo no existe.");
             long maxBytes = (long)Math.Max(1, settings.MaxScanFileSizeMB) * 1024 * 1024;
-            if (new FileInfo(path).Length > maxBytes) return ClamdScanResult.ErrorResult("El archivo supera el tamaño máximo de análisis.");
+            if (new FileInfo(path).Length > maxBytes) return ClamdScanResult.ErrorResult(ErrorTooBig);
             return ClamAv.ScanStream(path, settings.ClamdPort, 180000);
         }
 
@@ -720,7 +785,7 @@ namespace ClamGuard
             string target = launch.JudgedPath;
             if (string.IsNullOrEmpty(target))
             {
-                Emit(entry, null, StartupVerdict.Clean, null, false, NoteNotScanned);
+                Emit(entry, null, StartupVerdict.NotScanned, null, false, NoteMissing);
                 return true;
             }
 
@@ -749,6 +814,15 @@ namespace ClamGuard
                 HandleThreat(entry, target, scan.Signature);
                 return true;
             }
+            // Supera los límites del motor o el tamaño máximo: no se ha analizado (no es «limpio»).
+            if (scan != null && ((scan.Infected && FileMonitor.IsLimitsExceeded(scan.Signature)) ||
+                (!scan.Clean && !scan.Infected && string.Equals(scan.Error, ErrorTooBig, StringComparison.Ordinal))))
+            {
+                AppLog.Info("Arranque: " + entry.Name + " se ha añadido al inicio de Windows; demasiado grande para analizar: " + target);
+                if (p.TrustedUpdate) return true;
+                Emit(entry, target, StartupVerdict.NotScanned, null, false, NoteTooBig);
+                return true;
+            }
             if (scan != null && (scan.Clean || scan.Infected))
             {
                 RememberSigner(entry, target);
@@ -765,14 +839,58 @@ namespace ClamGuard
             // El motor no respondió: se reintenta en los siguientes sondeos.
             p.Attempts++;
             bool missing = !SafeExists(target);
+            if (missing)
+            {
+                // El residente ya lo detectó y lo puso en cuarentena (malware que se deja en
+                // AppData y luego se añade al inicio): es una detección del motor, así que la
+                // entrada, que ya no sirve más que para volver a intentarlo, se retira.
+                string quarantined = SafeQuarantinedThreat(target);
+                if (quarantined != null)
+                {
+                    HandleQuarantined(entry, target, quarantined);
+                    return true;
+                }
+            }
             if (missing || p.Attempts >= MaxScanAttempts)
             {
                 AppLog.Warn("Arranque: no se pudo analizar " + target + ": " + (scan == null ? "" : scan.Error));
                 if (p.TrustedUpdate) return true;
-                Emit(entry, target, StartupVerdict.Clean, null, false, missing ? NoteMissing : NoteNotScanned);
+                Emit(entry, target, StartupVerdict.NotScanned, null, false, missing ? NoteMissing : NoteNotScanned);
                 return true;
             }
             return false;
+        }
+
+        private string SafeQuarantinedThreat(string target)
+        {
+            if (QuarantinedThreat == null || string.IsNullOrEmpty(target)) return null;
+            try
+            {
+                string threat = QuarantinedThreat(target);
+                return string.IsNullOrEmpty(threat) ? null : threat;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Arranque: no se pudo consultar la cuarentena: " + ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>El archivo de la entrada ya está en cuarentena: amenaza, y la entrada se retira.</summary>
+        private void HandleQuarantined(StartupEntry entry, string target, string signature)
+        {
+            AppLog.Threat("AMENAZA en el inicio de Windows (ya en cuarentena): " + entry.Name + " -> " + target + "  [" + signature + "]");
+            bool removed = false;
+            try
+            {
+                Func<StartupEntry, bool> remove = RemoveEntry ?? DefaultRemove;
+                removed = remove(entry);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Arranque: no se pudo quitar " + entry.Name + " del inicio: " + Innermost(ex).Message);
+            }
+            Emit(entry, target, StartupVerdict.Threat, signature, removed, removed ? null : NoteNotRemoved);
         }
 
         /// <summary>Guarda el firmante del destino revisado en la línea base (para futuras actualizaciones).</summary>

@@ -77,10 +77,14 @@ namespace ClamGuard
             _usb = new RemovableDriveWatcher(delegate { return CurrentSettings; }, _stop.Token);
             _usb.RootsChanged += delegate { ApplyMonitorPaths(); };
             // Expulsión segura: se suelta el vigilante de la unidad antes de que Windows la expulse.
+            // Una unidad solo se vigila si sus avisos quedan registrados; si el notificador no
+            // arranca, las unidades USB se analizan al conectarlas pero no se vigilan.
             try
             {
                 _usbRemoval = new DeviceRemovalNotifier();
                 _usbRemoval.Start();
+                if (!_usbRemoval.IsRunning)
+                    AppLog.Warn("Avisos de expulsión de USB no disponibles: las unidades USB se analizarán al conectarlas, sin vigilancia en tiempo real.");
                 _usb.RemovalNotifier = _usbRemoval;
             }
             catch (Exception ex)

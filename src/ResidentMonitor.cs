@@ -34,6 +34,12 @@ namespace ClamGuard
         private const int MaxQuietMilliseconds = 60000;
         private const int RecentScanWindowSeconds = 120;
         private const int MaxRecentScans = 5000;
+        /// <summary>
+        /// Como mucho un análisis completo por carpeta en este periodo: perder eventos en
+        /// AppData o en un disco USB con mucho movimiento no debe analizarlo todo una y
+        /// otra vez. Lo que se pida mientras tanto se junta en uno solo, al acabar el periodo.
+        /// </summary>
+        public static readonly TimeSpan RescanCooldown = TimeSpan.FromMinutes(60);
 
         // Cachés y carpetas que no se analizan aunque estén dentro de una carpeta vigilada.
         private static readonly List<string> Exclusions = AppPaths.MonitorExclusions();
@@ -48,7 +54,7 @@ namespace ClamGuard
             new Dictionary<string, PendingFile>(StringComparer.OrdinalIgnoreCase);
         private readonly Queue<PendingFile> _ready = new Queue<PendingFile>();
         private readonly HashSet<string> _inFlight = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _rescanRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly RescanThrottle _rescans = new RescanThrottle(RescanCooldown, null);
         private readonly Dictionary<string, CacheEntry> _cache =
             new Dictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, RecentScan> _recentScans =
@@ -196,6 +202,7 @@ namespace ClamGuard
                 old = DetachWatchers();
                 _roots.Clear();
                 _roots.AddRange(valid);
+                _rescans.Keep(valid);
                 for (int i = 0; i < valid.Count; i++)
                 {
                     try
@@ -309,9 +316,11 @@ namespace ClamGuard
                 return;
             }
             Exception ex = e.GetException();
-            AppLog.Warn("El vigilante de " + root + " perdió eventos (" + (ex == null ? "desconocido" : ex.Message) +
-                "); se analizará la carpeta completa.");
-            RequestRescan(root);
+            // Solo se anota la primera pérdida de cada análisis pendiente: con mucho
+            // movimiento el vigilante se desborda a menudo y llenaría el registro.
+            if (RequestRescan(root))
+                AppLog.Warn("El vigilante de " + root + " perdió eventos (" + (ex == null ? "desconocido" : ex.Message) +
+                    "); se analizará la carpeta completa.");
         }
 
         /// <summary>
@@ -329,7 +338,7 @@ namespace ClamGuard
                 if (removed)
                 {
                     _roots.Remove(root);
-                    _rescanRoots.Remove(root);
+                    _rescans.Forget(root);
                     _pathsSignature = string.Join("|", _roots.ToArray()).ToLowerInvariant();
                 }
             }
@@ -339,10 +348,25 @@ namespace ClamGuard
             ThreadPool.QueueUserWorkItem(delegate { DisposeWatchers(new FileSystemWatcher[] { watcher }); });
         }
 
-        private void RequestRescan(string root)
+        /// <summary>
+        /// Pide un análisis completo de la carpeta. Devuelve false si ya había uno
+        /// pendiente (la petición se junta con él). Si la carpeta se analizó entera
+        /// hace poco, espera a que pase <see cref="RescanCooldown"/>.
+        /// </summary>
+        private bool RequestRescan(string root)
         {
-            lock (_sync) { _rescanRoots.Add(root); }
+            bool fresh;
+            DateTime next;
+            lock (_sync)
+            {
+                fresh = _rescans.Request(root);
+                next = _rescans.NextAllowedUtc(root);
+            }
+            if (fresh && next > DateTime.UtcNow)
+                AppLog.Info("La carpeta " + root + " ya se analizó entera hace poco; el próximo análisis completo será a las " +
+                    next.ToLocalTime().ToString("HH:mm") + ".");
             _wake.Set();
+            return fresh;
         }
 
         /// <summary>
@@ -839,9 +863,8 @@ namespace ClamGuard
             string root = null;
             lock (_sync)
             {
-                if (_rescanRoots.Count == 0 || _pending.Count > 0 || _ready.Count > 0) return;
-                foreach (string r in _rescanRoots) { root = r; break; }
-                _rescanRoots.Remove(root);
+                if (_rescans.PendingCount == 0 || _pending.Count > 0 || _ready.Count > 0) return;
+                root = _rescans.TakeDue();
             }
             if (root == null) return;
 
@@ -852,7 +875,10 @@ namespace ClamGuard
                 {
                     AppLog.Info("Analizando la carpeta completa " + root + " (se perdieron eventos del vigilante).");
                     AppSettings settings = _settings();
-                    List<string> targets = RescanTargets(root, AppPaths.IsRootOnlyMonitorPath(root), Exclusions);
+                    // Lo que el residente no analizaría (datos de ClamGuard y de Defender, papelera,
+                    // System Volume Information, exclusiones del usuario) tampoco entra aquí.
+                    List<string> targets = RescanTargets(root, AppPaths.IsRootOnlyMonitorPath(root), Exclusions,
+                        delegate(string path) { return IsIgnoredPath(path) || settings.IsUserExcluded(path); });
                     if (targets.Count == 0) return;
                     ScanResult result = Scanner.Scan(settings, targets, _token, null,
                         delegate(LogLevel level, string message)
@@ -892,15 +918,26 @@ namespace ClamGuard
         /// </summary>
         public static List<string> RescanTargets(string root, bool rootOnly, IList<string> patterns)
         {
+            return RescanTargets(root, rootOnly, patterns, null);
+        }
+
+        /// <summary>
+        /// Como <see cref="RescanTargets(string, bool, IList{string})"/>, pero además
+        /// salta lo que <paramref name="skip"/> descarte (archivos y carpetas). Una
+        /// carpeta con algo descartado dentro se abre para no analizarlo.
+        /// </summary>
+        public static List<string> RescanTargets(string root, bool rootOnly, IList<string> patterns, Func<string, bool> skip)
+        {
             List<string> targets = new List<string>();
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return targets;
+            if (patterns == null) patterns = new List<string>();
             PathPatternSet compiled = PathPatterns.Compile(patterns);
             if (rootOnly)
             {
                 try
                 {
                     foreach (string file in Directory.GetFiles(root))
-                        if (!PathPatterns.IsExcluded(file, compiled)) targets.Add(file);
+                        if (!PathPatterns.IsExcluded(file, compiled) && !Skips(skip, file)) targets.Add(file);
                 }
                 catch
                 {
@@ -909,11 +946,11 @@ namespace ClamGuard
             }
 
             Stack<string> stack = new Stack<string>();
-            if (!SkipWhole(root, patterns)) stack.Push(root);
+            if (!SkipWhole(root, patterns) && !Skips(skip, root)) stack.Push(root);
             while (stack.Count > 0)
             {
                 string dir = stack.Pop();
-                if (!NeedsSplit(dir, patterns))
+                if (!NeedsSplit(dir, patterns) && !HasSkippedChild(skip, dir))
                 {
                     targets.Add(dir);
                     continue;
@@ -923,15 +960,42 @@ namespace ClamGuard
                     DirectoryInfo info = new DirectoryInfo(dir);
                     if ((info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
                     foreach (FileInfo file in info.GetFiles())
-                        if (!PathPatterns.IsExcluded(file.FullName, compiled)) targets.Add(file.FullName);
+                        if (!PathPatterns.IsExcluded(file.FullName, compiled) && !Skips(skip, file.FullName)) targets.Add(file.FullName);
                     foreach (DirectoryInfo sub in info.GetDirectories())
-                        if (!SkipWhole(sub.FullName, patterns)) stack.Push(sub.FullName);
+                        if (!SkipWhole(sub.FullName, patterns) && !Skips(skip, sub.FullName)) stack.Push(sub.FullName);
                 }
                 catch
                 {
                 }
             }
             return targets;
+        }
+
+        private static bool Skips(Func<string, bool> skip, string path)
+        {
+            if (skip == null) return false;
+            try { return skip(path); }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Alguna subcarpeta directa se descarta: entonces la carpeta no se pasa entera
+        /// al motor, se abre. Solo mira un nivel; lo de más abajo lo mira el recorrido.
+        /// </summary>
+        private static bool HasSkippedChild(Func<string, bool> skip, string dir)
+        {
+            if (skip == null) return false;
+            try
+            {
+                foreach (string sub in Directory.GetDirectories(dir))
+                    if (Skips(skip, sub)) return true;
+                foreach (string file in Directory.GetFiles(dir))
+                    if (Skips(skip, file)) return true;
+            }
+            catch
+            {
+            }
+            return false;
         }
 
         /// <summary>Carpeta excluida sin ninguna excepción dentro.</summary>
@@ -1072,6 +1136,89 @@ namespace ClamGuard
             if (log != null)
                 log(LogLevel.Info, "El archivo ya no existe; probablemente lo eliminó Windows Defender: " + path);
             ThreatHistory.Add(path, signature, "eliminada por otro programa", string.Empty);
+        }
+    }
+
+    /// <summary>
+    /// Análisis completos pendientes por carpeta: como mucho uno por carpeta cada
+    /// <c>cooldown</c>. Las peticiones de una carpeta que ya tiene uno pendiente se
+    /// juntan con él. No es seguro entre hilos: quien lo usa pone su candado.
+    /// </summary>
+    public sealed class RescanThrottle
+    {
+        private readonly TimeSpan _cooldown;
+        private readonly Func<DateTime> _clock;
+        private readonly List<string> _pending = new List<string>();
+        private readonly Dictionary<string, DateTime> _lastRun =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        public RescanThrottle(TimeSpan cooldown, Func<DateTime> clock)
+        {
+            _cooldown = cooldown;
+            _clock = clock ?? delegate { return DateTime.UtcNow; };
+        }
+
+        public int PendingCount { get { return _pending.Count; } }
+
+        /// <summary>Pide un análisis completo. Devuelve false si ya había uno pendiente.</summary>
+        public bool Request(string root)
+        {
+            if (string.IsNullOrEmpty(root) || Contains(root)) return false;
+            _pending.Add(root);
+            return true;
+        }
+
+        /// <summary>Hora (UTC) a partir de la que la carpeta puede volver a analizarse entera.</summary>
+        public DateTime NextAllowedUtc(string root)
+        {
+            DateTime last;
+            if (root == null || !_lastRun.TryGetValue(root, out last)) return DateTime.MinValue;
+            return last + _cooldown;
+        }
+
+        /// <summary>
+        /// Una carpeta pendiente cuyo periodo ya pasó (se quita de pendientes y se anota
+        /// la hora), o null si ninguna puede analizarse todavía.
+        /// </summary>
+        public string TakeDue()
+        {
+            DateTime now = _clock();
+            for (int i = 0; i < _pending.Count; i++)
+            {
+                string root = _pending[i];
+                if (now < NextAllowedUtc(root)) continue;
+                _pending.RemoveAt(i);
+                _lastRun[root] = now;
+                return root;
+            }
+            return null;
+        }
+
+        /// <summary>La carpeta ya no se vigila: se olvida lo pendiente (no la hora del último análisis).</summary>
+        public void Forget(string root)
+        {
+            for (int i = _pending.Count - 1; i >= 0; i--)
+                if (string.Equals(_pending[i], root, StringComparison.OrdinalIgnoreCase)) _pending.RemoveAt(i);
+        }
+
+        /// <summary>Solo quedan pendientes las carpetas de la lista.</summary>
+        public void Keep(IList<string> roots)
+        {
+            for (int i = _pending.Count - 1; i >= 0; i--)
+            {
+                bool keep = false;
+                if (roots != null)
+                    for (int j = 0; j < roots.Count && !keep; j++)
+                        keep = string.Equals(_pending[i], roots[j], StringComparison.OrdinalIgnoreCase);
+                if (!keep) _pending.RemoveAt(i);
+            }
+        }
+
+        private bool Contains(string root)
+        {
+            for (int i = 0; i < _pending.Count; i++)
+                if (string.Equals(_pending[i], root, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
         }
     }
 }

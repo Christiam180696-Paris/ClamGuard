@@ -92,6 +92,33 @@ namespace ClamGuard
             return result;
         }
 
+        /// <summary>
+        /// La entrada más reciente de la cuarentena cuyo archivo original estaba en esa ruta
+        /// (y cuya copia sigue guardada), o null.
+        /// </summary>
+        public static QuarantineEntry FindByOriginalPath(string originalPath)
+        {
+            if (string.IsNullOrEmpty(originalPath)) return null;
+            try
+            {
+                string full = Path.GetFullPath(originalPath);
+                if (!Directory.Exists(AppPaths.QuarantineDir)) return null;
+                QuarantineEntry best = null;
+                foreach (string file in Directory.GetFiles(AppPaths.QuarantineDir, "*.json"))
+                {
+                    QuarantineEntry e = ReadEntry(file);
+                    if (e == null || !string.Equals(e.OriginalPath, full, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!File.Exists(PayloadPath(e.Id))) continue;
+                    if (best == null || e.QuarantinedLocal > best.QuarantinedLocal) best = e;
+                }
+                return best;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private static QuarantineEntry ReadEntry(string file)
         {
             try

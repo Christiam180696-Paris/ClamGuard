@@ -4573,12 +4573,23 @@ public class FakeUsb
     }
     public static Func<ClamGuard.AppSettings> Fixed(ClamGuard.AppSettings s) { return delegate { return s; }; }
 }
+public class UsbOkNotifier : ClamGuard.IDeviceRemovalNotifier
+{
+    public event Action<string> QueryRemove;
+    public event Action<string> QueryRemoveFailed;
+    public event Action<string> RemoveComplete;
+    public bool Track(string root) { return true; }
+    public void Untrack(string root) { }
+    public void Unused() { if (QueryRemove != null || QueryRemoveFailed != null || RemoveComplete != null) { } }
+}
 "@
     $us = New-Object ClamGuard.AppSettings
     $us.ScanRemovableDrives = $true
     $fu = New-Object FakeUsb
     $rw = New-Object ClamGuard.RemovableDriveWatcher ([FakeUsb]::Fixed($us)), ([Threading.CancellationToken]::None)
     $fu.Attach($rw)
+    # Solo se vigila una unidad con avisos de expulsion registrados.
+    $rw.RemovalNotifier = New-Object UsbOkNotifier
 
     # Disco fijo por USB conectado: se analiza y se vigila.
     $fu.Volumes.Add([FakeUsb]::Volume('X:\', '1234ABCD', $true))
@@ -4766,7 +4777,7 @@ public class RootsProbe
     $fr.Throw = $true
     $threw = $null
     try { $ej.Poll() } catch { $threw = $_.Exception.Message }
-    Check 'USB expulsar: un fallo del notificador no rompe la revision' ($threw -eq $null -and $ej.ConnectedRoots.Count -eq 1) $threw
+    Check 'USB expulsar: un fallo del notificador no rompe la revision ni deja la unidad vigilada' ($threw -eq $null -and $ej.ConnectedRoots.Count -eq 0) $threw
 
     # Notificador real: arranca y se detiene sin abrir ninguna unidad.
     $real = New-Object ClamGuard.DeviceRemovalNotifier
@@ -5773,6 +5784,334 @@ try {
     if ($dbMf -ne $null) { $dbMf.Dispose() }
     if (Test-Path $siFile) { Remove-Item $siFile -Force }
     if (Test-Path $siSaved) { Move-Item $siSaved $siFile -Force }
+}
+
+# --- Correcciones de la revision final ---------------------------------------------------
+Section 'Proteccion: correcciones de la revision final'
+Add-Type -ReferencedAssemblies $refDll, 'System.Runtime.Serialization' -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public class RfClock
+{
+    public DateTime Now = new DateTime(2026, 12, 10, 8, 0, 0, DateTimeKind.Utc);
+    public DateTime Get() { return Now; }
+    public Func<DateTime> AsFunc() { return Get; }
+}
+public class RfRemoval : ClamGuard.IDeviceRemovalNotifier
+{
+    public List<string> Tracked = new List<string>();
+    public bool Fail;
+    public bool Throw;
+    public event Action<string> QueryRemove;
+    public event Action<string> QueryRemoveFailed;
+    public event Action<string> RemoveComplete;
+    public bool Track(string root) { if (Throw) throw new InvalidOperationException("falla"); if (Fail) return false; Tracked.Add(root); return true; }
+    public void Untrack(string root) { }
+    public void FireQueryRemove(string root) { if (QueryRemove != null) QueryRemove(root); }
+    public void FireQueryRemoveFailed(string root) { if (QueryRemoveFailed != null) QueryRemoveFailed(root); }
+    public void FireRemoveComplete(string root) { if (RemoveComplete != null) RemoveComplete(root); }
+}
+public class RfUsb
+{
+    public List<ClamGuard.UsbVolume> Volumes = new List<ClamGuard.UsbVolume>();
+    public List<string> Scanned = new List<string>();
+    public IList<ClamGuard.UsbVolume> Source() { return new List<ClamGuard.UsbVolume>(Volumes); }
+    public void Scan(ClamGuard.UsbVolume v) { Scanned.Add(v.Root); }
+    public void Attach(ClamGuard.RemovableDriveWatcher w) { w.VolumeSource = Source; w.ScanAction = Scan; }
+    public void Add(string root, string serial)
+    {
+        ClamGuard.UsbVolume v = new ClamGuard.UsbVolume();
+        v.Root = root; v.Serial = serial;
+        Volumes.Add(v);
+    }
+    public static Func<ClamGuard.AppSettings> Fixed(ClamGuard.AppSettings s) { return delegate { return s; }; }
+}
+public class RfSource : ClamGuard.IStartupSource
+{
+    public List<ClamGuard.StartupEntry> Entries = new List<ClamGuard.StartupEntry>();
+    public IList<ClamGuard.StartupEntry> Read() { return new List<ClamGuard.StartupEntry>(Entries); }
+}
+"@
+try {
+Add-Type -ReferencedAssemblies $refDll, 'System.Runtime.Serialization' -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public class RfActions
+{
+    public List<string> Scanned = new List<string>();
+    public List<string> Quarantined = new List<string>();
+    public List<string> Removed = new List<string>();
+    public HashSet<string> Infected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> Existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> TooBig = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> Limits = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> InQuarantine = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public ClamGuard.ClamdScanResult Scan(string path)
+    {
+        Scanned.Add(path);
+        if (!Existing.Contains(path)) return ClamGuard.ClamdScanResult.ErrorResult("El archivo no existe.");
+        if (TooBig.Contains(path)) return ClamGuard.ClamdScanResult.ErrorResult(ClamGuard.StartupMonitor.ErrorTooBig);
+        ClamGuard.ClamdScanResult r = new ClamGuard.ClamdScanResult();
+        if (Limits.Contains(path)) { r.Infected = true; r.Signature = "Heuristics.Limits.Exceeded.MaxScanSize"; }
+        else if (Infected.Contains(path)) { r.Infected = true; r.Signature = "Win.Test.RF-1"; }
+        else r.Clean = true;
+        return r;
+    }
+    public bool IsTrusted(string path) { return false; }
+    public void Quarantine(string path, string signature) { Quarantined.Add(path); }
+    public bool Remove(ClamGuard.StartupEntry e) { Removed.Add(e.Name); return true; }
+    public bool Exists(string path) { return Existing.Contains(path); }
+    public string QuarantinedThreat(string path) { string s; return InQuarantine.TryGetValue(path, out s) ? s : null; }
+    public ClamGuard.StartupMonitor Create(ClamGuard.IStartupSource source, string baseline)
+    {
+        ClamGuard.StartupMonitor m = new ClamGuard.StartupMonitor(source, Scan, IsTrusted, Quarantine, baseline);
+        m.FileExists = Exists;
+        m.RemoveEntry = Remove;
+        m.SignerOf = delegate (string p) { return null; };
+        m.IsProtectedMicrosoft = delegate (string p) { return false; };
+        m.QuarantinedThreat = QuarantinedThreat;
+        return m;
+    }
+}
+"@
+} catch {
+    Check 'Correcciones: los tipos de prueba compilan' $false $_.Exception.Message
+}
+
+# 1. Analisis completo de una carpeta: como mucho uno por carpeta y periodo; las peticiones se juntan.
+try {
+    $rfClock = New-Object RfClock
+    $thr = New-Object ClamGuard.RescanThrottle ([TimeSpan]::FromMinutes(60)), $rfClock.AsFunc()
+    $rA = 'C:\Users\ana\AppData\Local'
+    $rB = 'E:\'
+    Check 'Reanalisis: la primera peticion es nueva' ($thr.Request($rA))
+    Check 'Reanalisis: una segunda peticion pendiente se junta con la primera' (-not $thr.Request($rA))
+    $due = $thr.TakeDue()
+    Check 'Reanalisis: la primera vez se analiza en el acto' ($due -eq $rA) "due=$due"
+    Check 'Reanalisis: no queda nada pendiente' ($thr.TakeDue() -eq $null -and $thr.PendingCount -eq 0)
+    Check 'Reanalisis: otro desbordamiento en el periodo queda pendiente' ($thr.Request($rA))
+    $merged = $thr.Request($rA) -or $thr.Request($rA)
+    Check 'Reanalisis: los siguientes se juntan con el pendiente' (-not $merged -and $thr.PendingCount -eq 1)
+    Check 'Reanalisis: dentro del periodo no se repite' ($thr.TakeDue() -eq $null)
+    $rfClock.Now = $rfClock.Now.AddMinutes(59)
+    Check 'Reanalisis: a los 59 min sigue esperando' ($thr.TakeDue() -eq $null)
+    [void]$thr.Request($rB)
+    Check 'Reanalisis: otra carpeta tiene su propio periodo' ($thr.TakeDue() -eq $rB)
+    $rfClock.Now = $rfClock.Now.AddMinutes(2)
+    $due = $thr.TakeDue()
+    Check 'Reanalisis: pasado el periodo se hace un unico analisis' ($due -eq $rA -and $thr.TakeDue() -eq $null) "due=$due"
+    [void]$thr.Request($rA)
+    $thr.Forget($rA)
+    Check 'Reanalisis: una carpeta que deja de vigilarse no queda pendiente' ($thr.PendingCount -eq 0)
+
+    # Exclusiones durante el recorrido.
+    $rx = Join-Path $work 'rf-rescan'
+    New-Item -ItemType Directory -Force -Path (Join-Path $rx 'System Volume Information'), (Join-Path $rx 'Excluida'), (Join-Path $rx 'Normal') | Out-Null
+    Set-Content (Join-Path $rx 'System Volume Information\x.dat') 'x'
+    Set-Content (Join-Path $rx 'Excluida\e.exe') 'x'
+    Set-Content (Join-Path $rx 'Normal\n.exe') 'x'
+    Set-Content (Join-Path $rx 'suelto.exe') 'x'
+    $noPats = New-Object 'System.Collections.Generic.List[string]'
+    $skip = [Func[string,bool]]{ param($p) [ClamGuard.FileMonitor]::IsIgnoredPath($p) -or $p -like '*\Excluida' -or $p -like '*\Excluida\*' }
+    $tg = [ClamGuard.FileMonitor]::RescanTargets($rx, $false, $noPats, $skip)
+    Check 'Reanalisis: el recorrido aplica las exclusiones' ($tg.Contains((Join-Path $rx 'Normal')) -and $tg.Contains((Join-Path $rx 'suelto.exe')) -and @($tg | Where-Object { $_ -like '*Excluida*' -or $_ -like '*System Volume Information*' -or $_ -ieq $rx }).Count -eq 0) ($tg -join ' | ')
+} catch {
+    Check 'Reanalisis: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+}
+
+# 2. Variables de las entradas de usuario: con el perfil del usuario, no con el de SYSTEM.
+try {
+    $vars = [ClamGuard.UserEnvironment]::Build('C:\Users\Ana', $null, $null)
+    Check 'Variables de usuario: valores por defecto del perfil' ($vars['USERPROFILE'] -eq 'C:\Users\Ana' -and $vars['APPDATA'] -eq 'C:\Users\Ana\AppData\Roaming' -and $vars['LOCALAPPDATA'] -eq 'C:\Users\Ana\AppData\Local' -and $vars['TEMP'] -eq 'C:\Users\Ana\AppData\Local\Temp' -and $vars['TMP'] -eq 'C:\Users\Ana\AppData\Local\Temp' -and $vars['HOMEDRIVE'] -eq 'C:' -and $vars['HOMEPATH'] -eq '\Users\Ana' -and $vars['USERNAME'] -eq 'Ana') (($vars.GetEnumerator() | ForEach-Object { $_.Key + '=' + $_.Value }) -join ' ')
+    $envVals = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+    $envVals['TEMP'] = '%USERPROFILE%\Temporal'
+    $envVals['OneDrive'] = '%USERPROFILE%\OneDrive'
+    $vol = New-Object 'System.Collections.Generic.Dictionary[string,string]'
+    $vol['APPDATA'] = 'D:\Perfiles\Ana\Roaming'
+    $vars2 = [ClamGuard.UserEnvironment]::Build('C:\Users\Ana', $envVals, $vol)
+    Check 'Variables de usuario: Environment y Volatile Environment del usuario' ($vars2['TEMP'] -eq 'C:\Users\Ana\Temporal' -and $vars2['OneDrive'] -eq 'C:\Users\Ana\OneDrive' -and $vars2['APPDATA'] -eq 'D:\Perfiles\Ana\Roaming') (($vars2.GetEnumerator() | ForEach-Object { $_.Key + '=' + $_.Value }) -join ' ')
+
+    $ue = New-Object ClamGuard.StartupEntry
+    $ue.Location = [ClamGuard.StartupLocation]::RunKey
+    $ue.Scope = 'S-1-5-21-1-2-3-1001'; $ue.Name = 'Usuario'; $ue.Source = 'test'
+    $ue.Command = '"%APPDATA%\x\evil.exe" /min'
+    $ue.Variables = $vars
+    $noFile = [Func[string,bool]]{ param($p) $false }
+    $lt = [ClamGuard.StartupCommand]::ResolveEntry($ue, $noFile)
+    Check 'Variables de usuario: %APPDATA% de una entrada de usuario va a su perfil' ($lt.Executable -eq 'C:\Users\Ana\AppData\Roaming\x\evil.exe') "exe=$($lt.Executable)"
+    $ue.Command = '%SystemRoot%\System32\rundll32.exe "%LOCALAPPDATA%\y\carga.dll",Inicio'
+    $lt = [ClamGuard.StartupCommand]::ResolveEntry($ue, $noFile)
+    Check 'Variables de usuario: tambien en la carga util de un lanzador y con variables del sistema' ($lt.Payload -eq 'C:\Users\Ana\AppData\Local\y\carga.dll' -and $lt.Executable -eq (Join-Path $env:SystemRoot 'System32\rundll32.exe')) "exe=$($lt.Executable) payload=$($lt.Payload)"
+
+    $taskXml = '<?xml version="1.0" encoding="UTF-16"?><Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Principals><Principal id="Author"><UserId>S-1-5-21-1-2-3-1001</UserId></Principal></Principals><Actions Context="Author"><Exec><Command>%LOCALAPPDATA%\u\u.exe</Command></Exec></Actions></Task>'
+    Check 'Variables de usuario: usuario de una tarea programada' ([ClamGuard.SystemStartupSource]::TaskUserId($taskXml) -eq 'S-1-5-21-1-2-3-1001') ([ClamGuard.SystemStartupSource]::TaskUserId($taskXml))
+
+    # Con una fuente falsa: la entrada de usuario se analiza en su perfil y su amenaza se detecta.
+    $rfa = New-Object RfActions
+    $rfs = New-Object RfSource
+    $rfDir = Join-Path $work 'rf-startup'
+    New-Item -ItemType Directory -Force -Path $rfDir | Out-Null
+    $rfm = $rfa.Create($rfs, (Join-Path $rfDir 'baseline-vars.json'))
+    # El usuario ya se conoce (su primera aparicion se incorpora sin avisar).
+    $ue0 = New-Object ClamGuard.StartupEntry
+    $ue0.Location = [ClamGuard.StartupLocation]::RunKey
+    $ue0.Scope = 'S-1-5-21-1-2-3-1001'; $ue0.Name = 'Previa'; $ue0.Source = 'test'; $ue0.Command = 'C:\Program Files\P\p.exe'
+    $rfs.Entries.Add($ue0)
+    $rfm.Poll()
+    $evil = 'C:\Users\Ana\AppData\Roaming\x\evil.exe'
+    [void]$rfa.Existing.Add($evil); [void]$rfa.Infected.Add($evil)
+    $ue.Command = '"%APPDATA%\x\evil.exe" /min'
+    $rfs.Entries.Add($ue)
+    $rfm.Poll()
+    $ev = $rfm.LastEvents
+    Check 'Variables de usuario: la entrada de usuario se analiza en su perfil y es amenaza' ($rfa.Scanned -contains $evil -and $ev.Count -eq 1 -and $ev[0].Verdict -eq [ClamGuard.StartupVerdict]::Threat -and $ev[0].Target -eq $evil -and $rfa.Removed -contains 'Usuario') ("scans=" + ($rfa.Scanned -join ',') + " n=" + $ev.Count)
+} catch {
+    Check 'Variables de usuario: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+}
+
+# 3. Entradas sin analizar: "No analizado" con el motivo; si el archivo esta en cuarentena, amenaza y se retira.
+try {
+    $rfa = New-Object RfActions
+    $rfs = New-Object RfSource
+    $rfm = $rfa.Create($rfs, (Join-Path $rfDir 'baseline-noscan.json'))
+    $rfm.Poll()
+    $gone = 'C:\Users\Ana\AppData\Roaming\q\dropper.exe'
+    $rfa.InQuarantine[$gone] = 'Win.Trojan.Dropper-1'
+    $miss = 'C:\Users\Ana\AppData\Roaming\m\perdido.exe'
+    $big = 'C:\Program Files\Grande\grande.exe'
+    $lim = 'C:\Program Files\Limites\limites.exe'
+    [void]$rfa.Existing.Add($big); [void]$rfa.TooBig.Add($big)
+    [void]$rfa.Existing.Add($lim); [void]$rfa.Limits.Add($lim)
+    foreach ($pair in @(@('Cuarentena', $gone), @('Perdido', $miss), @('Grande', $big), @('Limites', $lim))) {
+        $x = New-Object ClamGuard.StartupEntry
+        $x.Location = [ClamGuard.StartupLocation]::RunKey
+        $x.Scope = 'HKLM64'; $x.Name = $pair[0]; $x.Source = 'test'; $x.Command = '"' + $pair[1] + '"'
+        $rfs.Entries.Add($x)
+    }
+    $rfm.Poll()
+    $ev = @($rfm.LastEvents)
+    $byName = @{}
+    foreach ($e in $ev) { $byName[$e.Name] = $e }
+    $eq = $byName['Cuarentena']
+    Check 'Sin analizar: el archivo ya en cuarentena cuenta como amenaza y se quita del inicio' ($eq -ne $null -and $eq.Verdict -eq [ClamGuard.StartupVerdict]::Threat -and $eq.Signature -eq 'Win.Trojan.Dropper-1' -and $eq.Removed -and $rfa.Removed -contains 'Cuarentena' -and -not ($rfa.Quarantined -contains $gone)) ("verdict=" + $eq.Verdict + " removed=" + $eq.Removed)
+    $em = $byName['Perdido']
+    Check 'Sin analizar: un archivo que no existe es No analizado y no se quita' ($em -ne $null -and $em.Verdict -eq [ClamGuard.StartupVerdict]::NotScanned -and $em.Note -eq [ClamGuard.StartupMonitor]::NoteMissing -and -not ($rfa.Removed -contains 'Perdido')) ("verdict=" + $em.Verdict + " note=" + $em.Note)
+    $eb = $byName['Grande']
+    Check 'Sin analizar: demasiado grande es No analizado en el primer sondeo' ($eb -ne $null -and $eb.Verdict -eq [ClamGuard.StartupVerdict]::NotScanned -and $eb.Note -eq [ClamGuard.StartupMonitor]::NoteTooBig) ("verdict=" + $eb.Verdict + " note=" + $eb.Note)
+    $el = $byName['Limites']
+    Check 'Sin analizar: limites del motor superados es No analizado con nota' ($el -ne $null -and $el.Verdict -eq [ClamGuard.StartupVerdict]::NotScanned -and $el.Note -eq [ClamGuard.StartupMonitor]::NoteTooBig -and -not ($rfa.Removed -contains 'Limites')) ("verdict=" + $el.Verdict + " note=" + $el.Note)
+    Check 'Sin analizar: la nota del archivo inexistente dice el motivo' ([ClamGuard.StartupMonitor]::NoteMissing.EndsWith('el archivo no existe') -and [ClamGuard.StartupMonitor]::NoteTooBig.EndsWith('demasiado grande para analizar'))
+
+    $ns = New-Object ClamGuard.StartupEvent
+    $ns.Name = 'X'; $ns.Verdict = [ClamGuard.StartupVerdict]::NotScanned; $ns.Note = [ClamGuard.StartupMonitor]::NoteMissing
+    Check 'Sin analizar: la lista muestra No analizado' ([ClamGuard.HistoryPage]::StartupStatus($ns) -eq 'No analizado') ([ClamGuard.HistoryPage]::StartupStatus($ns))
+    $old = New-Object ClamGuard.StartupEvent
+    $old.Name = 'Y'; $old.Verdict = [ClamGuard.StartupVerdict]::Clean; $old.Note = 'Sin analizar: no se encontr' + [char]0xF3 + ' el archivo'
+    Check 'Sin analizar: los eventos antiguos sin analizar tampoco dicen Limpio' ([ClamGuard.HistoryPage]::StartupStatus($old) -eq 'No analizado') ([ClamGuard.HistoryPage]::StartupStatus($old))
+    $t = $null; $x = $null; $i = [System.Windows.Forms.ToolTipIcon]::None
+    $shown = [ClamGuard.MainForm]::StartupBalloon($ns, [ref]$t, [ref]$x, [ref]$i)
+    Check 'Sin analizar: el aviso dice que no se analizo' ($shown -and $x.Contains('sin analizar')) $x
+    foreach ($k in @([ClamGuard.StartupMonitor]::NoteMissing, [ClamGuard.StartupMonitor]::NoteTooBig, [ClamGuard.StartupMonitor]::NoteNotScanned, 'No analizado', ('{0} se ha a' + [char]0xF1 + 'adido al inicio de Windows sin analizar'))) {
+        Check ('Sin analizar: texto traducido: ' + $k) ($enDict.ContainsKey($k) -and -not [string]::IsNullOrEmpty($enDict[$k]))
+    }
+    Check 'Sin analizar: sin entrada en cuarentena para una ruta desconocida' ([ClamGuard.QuarantineStore]::FindByOriginalPath('C:\no\existe\nada.exe') -eq $null)
+} catch {
+    Check 'Sin analizar: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+}
+
+# 4. Quitar del inicio a mano: nunca algo de Microsoft en Windows, de Defender ni tareas de \Microsoft\.
+$rfKey = 'Software\ClamGuardTest\Rf\Run'
+$prevTrustRf = [ClamGuard.StartupRemover]::IsTrustedMicrosoft
+$prevProtRf = $null
+try { $prevProtRf = [ClamGuard.StartupRemover]::IsProtectedMicrosoft } catch { }
+try {
+    $shell32 = Join-Path $env:WINDIR 'System32\shell32.dll'
+    $rk = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($rfKey)
+    $rk.SetValue('MsRundll', ('rundll32.exe "' + $shell32 + '",Control_RunDLL'))
+    $rk.SetValue('Defender', '"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.1-0\MSASCuiL.exe"')
+    $rk.Close()
+    [ClamGuard.StartupRemover]::IsTrustedMicrosoft = [Func[string,bool]]{ param($p) $p -ieq $shell32 -or $p -like '*\rundll32.exe' }
+    [ClamGuard.StartupRemover]::IsProtectedMicrosoft = [Func[string,bool]]{ param($p) $p -like '*\Windows Defender\Platform\*' }
+    $me = New-Object ClamGuard.StartupEntry
+    $me.Location = [ClamGuard.StartupLocation]::RunKey; $me.Scope = 'S-1-5-21-1-2-3-1001'; $me.Name = 'MsRundll'
+    $me.Command = 'rundll32.exe "' + $shell32 + '",Control_RunDLL'
+    $me.Source = 'HKEY_CURRENT_USER\' + $rfKey
+    $err = $null
+    $ok = [ClamGuard.StartupRemover]::RemoveByUser($me, $false, [ref]$err)
+    $left = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($rfKey).GetValue('MsRundll')
+    Check 'Quitar a mano: rundll32 con una DLL de Windows firmada por Microsoft se rechaza' (-not $ok -and $left -ne $null -and $err -eq [ClamGuard.StartupRemover]::ErrorMicrosoft) "ok=$ok err=$err"
+    $ok = [ClamGuard.StartupRemover]::Remove($me, [ref]$err)
+    $left = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($rfKey).GetValue('MsRundll')
+    Check 'Quitar: tampoco por la via del motor' (-not $ok -and $left -ne $null) "ok=$ok"
+
+    $de = New-Object ClamGuard.StartupEntry
+    $de.Location = [ClamGuard.StartupLocation]::RunKey; $de.Scope = 'S-1-5-21-1-2-3-1001'; $de.Name = 'Defender'
+    $de.Command = '"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.1-0\MSASCuiL.exe"'
+    $de.Source = 'HKEY_CURRENT_USER\' + $rfKey
+    $ok = [ClamGuard.StartupRemover]::RemoveByUser($de, $true, [ref]$err)
+    $left = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($rfKey).GetValue('Defender')
+    Check 'Quitar a mano: un archivo de Windows Defender se rechaza aunque sea amenaza' (-not $ok -and $left -ne $null -and $err -eq [ClamGuard.StartupRemover]::ErrorMicrosoft) "ok=$ok err=$err"
+
+    $te = New-Object ClamGuard.StartupEntry
+    $te.Location = [ClamGuard.StartupLocation]::ScheduledTask; $te.Scope = 'System'; $te.Name = 'Microsoft\Windows\Prueba\NoExiste'
+    $te.Command = 'C:\Users\Public\tarea.exe'
+    $te.Source = Join-Path $work 'no-existe-tarea'
+    $ok = [ClamGuard.StartupRemover]::RemoveByUser($te, $false, [ref]$err)
+    Check 'Quitar a mano: una tarea de \Microsoft\ se rechaza' (-not $ok -and $err -eq [ClamGuard.StartupRemover]::ErrorMicrosoftTask) "ok=$ok err=$err"
+    Check 'Quitar a mano: el rechazo de la tarea esta traducido' ($enDict.ContainsKey([ClamGuard.StartupRemover]::ErrorMicrosoftTask))
+
+    [ClamGuard.StartupRemover]::IsTrustedMicrosoft = [Func[string,bool]]{ param($p) $false }
+    $ok = [ClamGuard.StartupRemover]::RemoveByUser($me, $true, [ref]$err)
+    $left = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($rfKey).GetValue('MsRundll')
+    Check 'Quitar a mano: con una carga util que no es de Microsoft se retira' ($ok -and $left -eq $null) "err=$err"
+} catch {
+    Check 'Quitar a mano: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    try { [ClamGuard.StartupRemover]::IsTrustedMicrosoft = $prevTrustRf } catch { }
+    try { [ClamGuard.StartupRemover]::IsProtectedMicrosoft = $prevProtRf } catch { }
+    try { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree('Software\ClamGuardTest', $false) } catch { }
+}
+
+# 5. USB: solo se vigila una unidad si sus avisos de expulsion quedaron registrados.
+try {
+    $rs5 = New-Object ClamGuard.AppSettings
+    $rs5.ScanRemovableDrives = $true
+    $u5 = New-Object RfUsb
+    $w5 = New-Object ClamGuard.RemovableDriveWatcher ([RfUsb]::Fixed($rs5)), ([Threading.CancellationToken]::None)
+    $u5.Attach($w5)
+    $u5.Add('X:\', 'RF000001')
+    $w5.Poll()
+    Check 'USB sin avisos: sin notificador se analiza pero no se vigila' ($u5.Scanned.Count -eq 1 -and $w5.ConnectedRoots.Count -eq 0) ("analisis=" + $u5.Scanned.Count + " raices=" + ($w5.ConnectedRoots -join ','))
+
+    $n5 = New-Object RfRemoval
+    $n5.Fail = $true
+    $w5.RemovalNotifier = $n5
+    $w5.Poll()
+    Check 'USB sin avisos: si el registro falla no se vigila' ($w5.ConnectedRoots.Count -eq 0 -and $u5.Scanned.Count -eq 1) ($w5.ConnectedRoots -join ',')
+    $n5.Fail = $false
+    $w5.Poll()
+    Check 'USB sin avisos: se reintenta el registro y entonces se vigila' ($w5.ConnectedRoots.Count -eq 1 -and $n5.Tracked.Count -eq 1 -and $u5.Scanned.Count -eq 1) ("raices=" + ($w5.ConnectedRoots -join ',') + " registros=" + $n5.Tracked.Count)
+    $w5.Poll()
+    Check 'USB sin avisos: una vez registrado no se repite' ($n5.Tracked.Count -eq 1)
+
+    # Expulsion fallida y nuevo registro que falla: deja de vigilarse.
+    $n5.FireQueryRemove('X:\')
+    $n5.Fail = $true
+    $n5.FireQueryRemoveFailed('X:\')
+    Check 'USB sin avisos: si al volver no se puede registrar no se vigila' ($w5.ConnectedRoots.Count -eq 0) ($w5.ConnectedRoots -join ',')
+    $n5.Fail = $false
+    $w5.Poll()
+    Check 'USB sin avisos: y se reintenta en la siguiente revision' ($w5.ConnectedRoots.Count -eq 1) ($w5.ConnectedRoots -join ',')
+
+    # Un notificador que lanza excepciones: tampoco se vigila.
+    $u5.Add('Y:\', 'RF000002')
+    $n5.Throw = $true
+    $threw = $null
+    try { $w5.Poll() } catch { $threw = $_.Exception.Message }
+    Check 'USB sin avisos: un registro que lanza excepcion no vigila la unidad' ($threw -eq $null -and -not ($w5.ConnectedRoots -contains 'Y:\') -and $u5.Scanned -contains 'Y:\') ("raices=" + ($w5.ConnectedRoots -join ',') + " " + $threw)
+    $n5.Throw = $false
+} catch {
+    Check 'USB sin avisos: las pruebas se ejecutan sin errores' $false $_.Exception.Message
 }
 
 Write-Host ''

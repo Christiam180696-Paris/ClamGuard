@@ -29,6 +29,124 @@ namespace ClamGuard
         public string Source;
         /// <summary>Servicio alojado en svchost.exe: la DLL que carga (Parameters\ServiceDll), o null.</summary>
         public string ServiceDll;
+        /// <summary>
+        /// Variables del usuario dueño de la entrada (APPDATA, LOCALAPPDATA, TEMP...), o null
+        /// para las del equipo. El servicio corre como SYSTEM: sin esto, %APPDATA% apuntaría
+        /// al perfil de SYSTEM y el archivo del usuario nunca se encontraría.
+        /// </summary>
+        public Dictionary<string, string> Variables;
+    }
+
+    /// <summary>Entorno de un usuario a partir de su perfil y de sus valores del registro.</summary>
+    public static class UserEnvironment
+    {
+        /// <summary>
+        /// Variables del usuario: las de por defecto bajo su perfil, luego las de
+        /// «Volatile Environment» (las de la sesión) y por último las de «Environment»
+        /// (las que define el usuario, por ejemplo TEMP). Los valores se expanden con
+        /// las anteriores y, si no, con las del equipo.
+        /// </summary>
+        public static Dictionary<string, string> Build(string profileDir, IDictionary<string, string> environment,
+            IDictionary<string, string> volatileEnvironment)
+        {
+            Dictionary<string, string> vars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(profileDir)) return vars;
+            string profile = profileDir.Trim().TrimEnd('\\');
+            vars["USERPROFILE"] = profile;
+            vars["APPDATA"] = profile + @"\AppData\Roaming";
+            vars["LOCALAPPDATA"] = profile + @"\AppData\Local";
+            vars["TEMP"] = profile + @"\AppData\Local\Temp";
+            vars["TMP"] = profile + @"\AppData\Local\Temp";
+            if (profile.Length >= 2 && profile[1] == ':')
+            {
+                vars["HOMEDRIVE"] = profile.Substring(0, 2);
+                vars["HOMEPATH"] = profile.Length > 2 ? profile.Substring(2) : "\\";
+            }
+            string leaf = null;
+            try { leaf = Path.GetFileName(profile); }
+            catch { }
+            if (!string.IsNullOrEmpty(leaf)) vars["USERNAME"] = leaf;
+            Overlay(vars, volatileEnvironment);
+            Overlay(vars, environment);
+            return vars;
+        }
+
+        private static void Overlay(Dictionary<string, string> vars, IDictionary<string, string> values)
+        {
+            if (values == null) return;
+            foreach (KeyValuePair<string, string> kv in values)
+            {
+                if (string.IsNullOrEmpty(kv.Key) || string.IsNullOrEmpty(kv.Value)) continue;
+                // El perfil es el de ProfileList: no se deja cambiar.
+                if (string.Equals(kv.Key, "USERPROFILE", StringComparison.OrdinalIgnoreCase)) continue;
+                vars[kv.Key] = Expand(kv.Value, vars);
+            }
+        }
+
+        /// <summary>Sustituye las %VARIABLES% conocidas; las demás se expanden con las del equipo.</summary>
+        public static string Expand(string text, IDictionary<string, string> vars)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            string result = text;
+            if (vars != null && vars.Count > 0)
+            {
+                result = Regex.Replace(text, "%([^%]+)%", delegate (Match m)
+                {
+                    string v;
+                    return vars.TryGetValue(m.Groups[1].Value, out v) && v != null ? v : m.Value;
+                });
+            }
+            return Environment.ExpandEnvironmentVariables(result);
+        }
+
+        /// <summary>
+        /// Variables del usuario con ese SID: perfil de ProfileList y valores de
+        /// HKU\&lt;SID&gt;\Environment y Volatile Environment si su colmena está cargada.
+        /// Null si el SID no tiene perfil.
+        /// </summary>
+        public static Dictionary<string, string> ForSid(string sid)
+        {
+            if (string.IsNullOrEmpty(sid)) return null;
+            try
+            {
+                string profile = null;
+                using (RegistryKey p = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid))
+                {
+                    if (p != null) profile = p.GetValue("ProfileImagePath") as string;
+                }
+                if (string.IsNullOrEmpty(profile)) return null;
+                profile = Environment.ExpandEnvironmentVariables(profile);
+                return Build(profile, ReadValues(sid + @"\Environment", true), ReadValues(sid + @"\Volatile Environment", false));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static Dictionary<string, string> ReadValues(string path, bool raw)
+        {
+            Dictionary<string, string> values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using (RegistryKey key = Registry.Users.OpenSubKey(path))
+                {
+                    if (key == null) return values;
+                    foreach (string name in key.GetValueNames())
+                    {
+                        if (string.IsNullOrEmpty(name)) continue;
+                        string value = raw
+                            ? key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string
+                            : key.GetValue(name) as string;
+                        if (!string.IsNullOrEmpty(value)) values[name] = value;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return values;
+        }
     }
 
     /// <summary>Origen de las entradas del arranque (el real o uno de prueba).</summary>
@@ -80,7 +198,9 @@ namespace ClamGuard
         public static LaunchTarget ResolveEntry(StartupEntry entry, Func<string, bool> fileExists)
         {
             if (entry == null) return new LaunchTarget();
-            LaunchTarget target = Resolve(entry.Command, fileExists);
+            // Las variables del usuario primero (su %APPDATA%, no el de SYSTEM).
+            string command = entry.Variables == null ? entry.Command : UserEnvironment.Expand(entry.Command, entry.Variables);
+            LaunchTarget target = Resolve(command, fileExists);
             if (entry.Location == StartupLocation.Service && !string.IsNullOrEmpty(entry.ServiceDll) && !target.IsLauncher
                 && IsSvchost(target.Executable))
             {
@@ -776,13 +896,20 @@ namespace ClamGuard
                     string s = sid;
                     bool ok = Guard("las claves Run de " + s, delegate
                     {
+                        List<StartupEntry> part = new List<StartupEntry>();
                         using (RegistryKey hive = Registry.Users.OpenSubKey(s))
                         {
                             if (hive == null) return;
                             string prefix = @"HKEY_USERS\" + s + @"\";
-                            ReadRunKeyGuarded(list, failures, hive, RunPath, StartupLocation.RunKey, s, prefix + RunPath);
-                            ReadRunKeyGuarded(list, failures, hive, RunOncePath, StartupLocation.RunOnceKey, s, prefix + RunOncePath);
+                            ReadRunKeyGuarded(part, failures, hive, RunPath, StartupLocation.RunKey, s, prefix + RunPath);
+                            ReadRunKeyGuarded(part, failures, hive, RunOncePath, StartupLocation.RunOnceKey, s, prefix + RunOncePath);
                         }
+                        if (part.Count > 0)
+                        {
+                            Dictionary<string, string> vars = UserEnvironment.ForSid(s);
+                            foreach (StartupEntry entry in part) entry.Variables = vars;
+                        }
+                        list.AddRange(part);
                         scopes.Add(s);
                     });
                     if (!ok)
@@ -868,10 +995,16 @@ namespace ClamGuard
                         string folder = Path.Combine(profile, UserStartupRelative);
                         string scope = profile;
                         List<StartupEntry> part = new List<StartupEntry>();
+                        string userSid = sid;
                         bool ok = Guard("la carpeta de Inicio de " + profile, delegate
                         {
                             if (!Directory.Exists(profile)) return;
                             ReadStartupFolder(part, folder, scope);
+                            if (part.Count > 0)
+                            {
+                                Dictionary<string, string> vars = UserEnvironment.ForSid(userSid);
+                                foreach (StartupEntry entry in part) entry.Variables = vars;
+                            }
                             scopes.Add(scope);
                         });
                         if (ok) list.AddRange(part);
@@ -931,6 +1064,9 @@ namespace ClamGuard
 
         private static void ReadTasks(List<StartupEntry> list, List<StartupReadFailure> failures)
         {
+            // Variables de cada usuario dueño de tareas, leídas una sola vez por lectura.
+            Dictionary<string, Dictionary<string, string>> userVars =
+                new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
             string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"System32\Tasks");
             if (!Directory.Exists(root)) return;
             Stack<string> pending = new Stack<string>();
@@ -976,7 +1112,8 @@ namespace ClamGuard
                     }
                     IList<string> commands;
                     bool valid;
-                    try { commands = ParseTaskXml(File.ReadAllText(file), out valid); }
+                    string userId = null;
+                    try { commands = ParseTaskXml(File.ReadAllText(file), out valid, out userId); }
                     catch { valid = false; commands = null; }
                     if (!valid)
                     {
@@ -984,10 +1121,13 @@ namespace ClamGuard
                         failures.Add(new StartupReadFailure(StartupLocation.ScheduledTask, SystemScope, name));
                         continue;
                     }
+                    Dictionary<string, string> vars = commands.Count > 0 ? TaskVariables(userId, userVars) : null;
                     for (int i = 0; i < commands.Count; i++)
                     {
                         string entryName = i == 0 ? name : name + StartupReadFailure.ActionSeparator + (i + 1).ToString();
-                        list.Add(NewEntry(StartupLocation.ScheduledTask, SystemScope, entryName, commands[i], file));
+                        StartupEntry entry = NewEntry(StartupLocation.ScheduledTask, SystemScope, entryName, commands[i], file);
+                        entry.Variables = vars;
+                        list.Add(entry);
                     }
                 }
             }
@@ -1001,13 +1141,47 @@ namespace ClamGuard
         public static IList<string> ParseTaskXml(string xml)
         {
             bool valid;
-            return ParseTaskXml(xml, out valid);
+            string userId;
+            return ParseTaskXml(xml, out valid, out userId);
         }
 
-        private static IList<string> ParseTaskXml(string xml, out bool valid)
+        /// <summary>Usuario con el que se ejecuta la tarea (Principal\UserId: SID o nombre), o null.</summary>
+        public static string TaskUserId(string xml)
+        {
+            bool valid;
+            string userId;
+            ParseTaskXml(xml, out valid, out userId);
+            return userId;
+        }
+
+        /// <summary>
+        /// Variables del usuario de una tarea: solo para usuarios reales (S-1-5-21-*); las
+        /// tareas de SYSTEM, LOCAL SERVICE o de grupos usan las del equipo.
+        /// </summary>
+        private static Dictionary<string, string> TaskVariables(string userId, Dictionary<string, Dictionary<string, string>> cache)
+        {
+            if (string.IsNullOrEmpty(userId)) return null;
+            string sid = userId.Trim();
+            if (!sid.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase))
+            {
+                try { sid = new System.Security.Principal.NTAccount(sid).Translate(typeof(System.Security.Principal.SecurityIdentifier)).Value; }
+                catch { return null; }
+            }
+            if (!IsRealUserSid(sid)) return null;
+            Dictionary<string, string> vars;
+            if (!cache.TryGetValue(sid, out vars))
+            {
+                vars = UserEnvironment.ForSid(sid);
+                cache[sid] = vars;
+            }
+            return vars;
+        }
+
+        private static IList<string> ParseTaskXml(string xml, out bool valid, out string userId)
         {
             List<string> result = new List<string>();
             valid = false;
+            userId = null;
             if (string.IsNullOrEmpty(xml)) return result;
             try
             {
@@ -1035,6 +1209,8 @@ namespace ClamGuard
                         result.Add(command);
                     }
                 }
+                XmlNode user = doc.SelectSingleNode("//*[local-name()='Principals']/*[local-name()='Principal']/*[local-name()='UserId']");
+                if (user != null && !string.IsNullOrEmpty(user.InnerText)) userId = user.InnerText.Trim();
                 valid = true;
             }
             catch

@@ -69,14 +69,13 @@ namespace ClamGuard
 
         /// <summary>
         /// Retira una entrada del arranque: null si se ha quitado o el motivo por el que
-        /// no. Por defecto, StartupRemover (el mismo codigo que usa el servicio); las
-        /// pruebas lo sustituyen para no tocar el sistema.
+        /// no. Si es null (por defecto), StartupRemover.RemoveByUser, con el mismo juicio
+        /// que el servicio; las pruebas lo sustituyen para no tocar el sistema.
         /// </summary>
         public Func<StartupEntry, string> RemoveStartupEntry;
 
         public HistoryPage()
         {
-            RemoveStartupEntry = DefaultRemoveStartupEntry;
             Ask = DefaultAsk;
             PickExportFile = DefaultPickExportFile;
             RevealFile = delegate(string file) { SafeShell.SelectFile(file); };
@@ -712,6 +711,7 @@ namespace ClamGuard
         {
             if (e == null) return "-";
             if (e.Removed) return L10n.T("Quitado");
+            if (IsNotScanned(e)) return L10n.T("No analizado");
             switch (e.Verdict)
             {
                 case StartupVerdict.Threat: return L10n.T("Amenaza");
@@ -721,9 +721,22 @@ namespace ClamGuard
             }
         }
 
+        /// <summary>
+        /// Entrada que no se pudo analizar. Las versiones anteriores la guardaban como
+        /// «Limpio» con una nota «Sin analizar: …».
+        /// </summary>
+        public static bool IsNotScanned(StartupEvent e)
+        {
+            if (e == null) return false;
+            if (e.Verdict == StartupVerdict.NotScanned) return true;
+            return e.Verdict == StartupVerdict.Clean && e.Note != null &&
+                e.Note.StartsWith("Sin analizar", StringComparison.Ordinal);
+        }
+
         private static Color StartupStatusColor(StartupEvent e)
         {
             if (e.Removed) return Theme.TextSecondary;
+            if (IsNotScanned(e)) return Theme.Warning;
             switch (e.Verdict)
             {
                 case StartupVerdict.Threat: return Theme.Danger;
@@ -815,10 +828,14 @@ namespace ClamGuard
             _removeStartup.Enabled = e != null && !e.Removed;
         }
 
-        private static string DefaultRemoveStartupEntry(StartupEntry entry)
+        /// <summary>
+        /// Retirada a petición del usuario: nunca algo de Microsoft en Windows o en Windows
+        /// Defender, ni una tarea de \Microsoft\ salvo que el motor la haya detectado.
+        /// </summary>
+        private static string DefaultRemoveStartupEntry(StartupEntry entry, bool engineDetected)
         {
             string error;
-            if (StartupRemover.Remove(entry, out error)) return null;
+            if (StartupRemover.RemoveByUser(entry, engineDetected, out error)) return null;
             return string.IsNullOrEmpty(error) ? StartupRemover.ErrorInvalid : error;
         }
 
@@ -846,8 +863,9 @@ namespace ClamGuard
             string error;
             try
             {
-                Func<StartupEntry, string> remove = RemoveStartupEntry ?? DefaultRemoveStartupEntry;
-                error = remove(e.ToEntry());
+                Func<StartupEntry, string> remove = RemoveStartupEntry;
+                bool detected = e.Verdict == StartupVerdict.Threat;
+                error = remove != null ? remove(e.ToEntry()) : DefaultRemoveStartupEntry(e.ToEntry(), detected);
             }
             catch (Exception ex)
             {
