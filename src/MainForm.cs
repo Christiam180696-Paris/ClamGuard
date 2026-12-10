@@ -2324,8 +2324,11 @@ namespace ClamGuard
                 // de Windows»): no se muestran dos por la misma detección.
                 if (IsStartupThreat(state.LastThreatPath, AppState.ParseUtc(state.LastThreatUtc), StartupEventStore.Load()))
                     return;
-                string title = L10n.Tr(ThreatBalloonTitle(state.LastThreatPath, AppState.ParseUtc(state.LastThreatUtc),
-                    ThreatHistory.Load()));
+                IList<ThreatRecord> records = ThreatHistory.Load();
+                DateTime? threatUtc = AppState.ParseUtc(state.LastThreatUtc);
+                // Análisis al arrancar con un proceso cortado: «Programa malicioso detenido: X».
+                string title = L10n.Tr(ProcessStartBalloonTitle(state.LastThreatPath, threatUtc, records)
+                    ?? ThreatBalloonTitle(state.LastThreatPath, threatUtc, records));
                 string text = (state.LastThreatName ?? "Amenaza") + "\n" + (state.LastThreatPath ?? string.Empty);
                 Action<string, string, ToolTipIcon> hook = BalloonHook;
                 // Al pulsar el aviso se abre el Historial.
@@ -2372,6 +2375,32 @@ namespace ClamGuard
                 if (r.Action.IndexOf(stopped, StringComparison.Ordinal) >= 0) return ThreatStoppedTitle;
             }
             return ThreatTitle;
+        }
+
+        /// <summary>
+        /// Título del globo (sin traducir) de una detección del análisis al arrancar que cortó un
+        /// proceso: «Programa malicioso detenido: X» (X, el nombre del archivo). Null si la
+        /// amenaza no es de ese análisis o no se detuvo ningún proceso.
+        /// </summary>
+        public static string ProcessStartBalloonTitle(string path, DateTime? threatUtc, IList<ThreatRecord> history)
+        {
+            if (string.IsNullOrEmpty(path) || !threatUtc.HasValue || history == null) return null;
+            DateTime when = threatUtc.Value.ToUniversalTime();
+            string stopped = ProcessTerminator.NoteStopped + " (PID";
+            foreach (ThreatRecord r in history)
+            {
+                if (r == null || r.Action == null || !string.Equals(r.Path, path, StringComparison.OrdinalIgnoreCase)) continue;
+                if ((r.Utc.ToUniversalTime() - when).Duration() > StoppedNoteWindow) continue;
+                if (r.Action.IndexOf(ThreatActions.NoteProcessStart, StringComparison.Ordinal) >= 0
+                    && r.Action.IndexOf(stopped, StringComparison.Ordinal) >= 0)
+                {
+                    string name;
+                    try { name = Path.GetFileName(path); }
+                    catch { name = path; }
+                    return ProcessStartWatcher.StoppedEventPrefix + name;
+                }
+            }
+            return null;
         }
 
         /// <summary>Recomendación de reiniciar (traducida) si hay cuarentena pendiente; null si no.</summary>

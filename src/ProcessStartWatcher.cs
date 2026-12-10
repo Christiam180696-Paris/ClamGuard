@@ -40,6 +40,8 @@ namespace ClamGuard
             "Analiza cada programa (o el script que ejecuta) al abrirse. Se salta lo firmado por Microsoft y lo ya analizado sin cambios. Requiere el análisis en tiempo real.";
         /// <summary>Evento del registro cuando se detiene un programa malicioso.</summary>
         public const string StoppedEventPrefix = "Programa malicioso detenido: ";
+        /// <summary>Evento del registro cuando no se ha cortado ningún proceso.</summary>
+        public const string DetectedEventPrefix = "Programa malicioso detectado al arrancar: ";
 
         private readonly IProcessStartSource _source;
         private readonly Func<int, string> _imageOf;
@@ -54,7 +56,7 @@ namespace ClamGuard
         private readonly Dictionary<string, bool> _trust = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
         private readonly object _queueSync = new object();
-        private readonly Queue<KeyValuePair<string, string>> _queue = new Queue<KeyValuePair<string, string>>();
+        private readonly Queue<KeyValuePair<ProcessIdentity, string>> _queue = new Queue<KeyValuePair<ProcessIdentity, string>>();
         private int _busy;
         private DateTime _queueFullWarnedUtc = DateTime.MinValue;
 
@@ -73,6 +75,16 @@ namespace ClamGuard
         public Func<TimeSpan, bool> Delay;
         /// <summary>Registro (sustituible en las pruebas).</summary>
         public Action<LogLevel, string> Log = AppLog.Write;
+        /// <summary>
+        /// PID, imagen y hora de inicio del proceso (para cortar un lanzador con el PID
+        /// verificado). Null: se usa la imagen del constructor sin hora de inicio.
+        /// </summary>
+        public Func<int, ProcessIdentity> IdentityOf;
+        /// <summary>
+        /// Amenaza en la carga útil de un lanzador: ruta, firma y el proceso lanzador. Null: se
+        /// usa el onThreat del constructor (sin corte del lanzador).
+        /// </summary>
+        public Action<string, string, ProcessIdentity> OnLauncherThreat;
 
         public ProcessStartWatcher(IProcessStartSource source, Func<int, string> imageOf,
             Func<string, ClamdScanResult> scan, Func<string, bool> isTrustedMicrosoft,
@@ -93,8 +105,9 @@ namespace ClamGuard
         /// <summary>
         /// El de verdad: WMI, imagen por PID (QueryFullProcessImageName), análisis propio con
         /// clamd (respeta el tamaño máximo), confianza de Microsoft bajo %WINDIR%, exclusiones
-        /// y lista de permitidos del usuario, y ante una amenaza <see cref="ThreatActions.Apply"/>
-        /// (corta y luego cuarentena o borrado) más el evento «Programa malicioso detenido».
+        /// y lista de permitidos del usuario. Ante una amenaza, ThreatActions.Apply (corta el
+        /// lanzador si lo hay y los procesos del archivo, luego cuarentena o borrado) y el
+        /// evento «Programa malicioso detenido» solo si se cortó algo.
         /// </summary>
         public static ProcessStartWatcher CreateDefault(Func<AppSettings> settings)
         {
@@ -131,11 +144,37 @@ namespace ClamGuard
             };
             Action<string, string> onThreat = delegate (string path, string signature)
             {
-                ThreatActions.Apply(current(), path, signature, AppLog.Write);
-                AppLog.Threat(StoppedEventPrefix + path);
+                ThreatApplyResult result = ThreatActions.Apply(current(), path, signature, AppLog.Write,
+                    ThreatActions.NoteProcessStart, null);
+                LogThreatEvent(path, result);
             };
-            return new ProcessStartWatcher(new WmiProcessStartSource(), imageOf, scan, StartupTrust.IsTrustedMicrosoft,
-                isAllowed, onThreat, delegate { return DateTime.UtcNow; });
+            ProcessStartWatcher watcher = new ProcessStartWatcher(new WmiProcessStartSource(), imageOf, scan,
+                StartupTrust.IsTrustedMicrosoft, isAllowed, onThreat, delegate { return DateTime.UtcNow; });
+            watcher.IdentityOf = CulpritFinder.Identify;
+            // Lanzador con carga útil maliciosa: primero se corta ese PID (imagen y hora de
+            // inicio verificadas), luego la carga útil va a cuarentena o se borra.
+            watcher.OnLauncherThreat = delegate (string path, string signature, ProcessIdentity launcher)
+            {
+                ThreatApplyResult result = ThreatActions.Apply(current(), path, signature, AppLog.Write,
+                    ThreatActions.NoteProcessStart, delegate { return ProcessTerminator.StopLauncher(launcher, path, signature); });
+                LogThreatEvent(path, result);
+            };
+            return watcher;
+        }
+
+        /// <summary>
+        /// Evento del registro tras actuar: «detenido» solo si se cortó algún proceso.
+        /// </summary>
+        public static string ThreatEventText(string path, ThreatApplyResult result)
+        {
+            return (result != null && result.Stopped > 0 ? StoppedEventPrefix : DetectedEventPrefix) + path;
+        }
+
+        private static void LogThreatEvent(string path, ThreatApplyResult result)
+        {
+            // Excluido o permitido: Apply ya lo anotó; no es un evento de amenaza.
+            if (result == null || !result.Acted) return;
+            AppLog.Write(result.Stopped > 0 ? LogLevel.Threat : LogLevel.Warn, ThreatEventText(path, result));
         }
 
         /// <summary>Tiempo máximo de un análisis al arrancar.</summary>
@@ -186,23 +225,37 @@ namespace ClamGuard
         /// <summary>Juzga un arranque ya: imagen por PID, filtros y análisis. Nunca lanza.</summary>
         public void Handle(int pid, string commandLine)
         {
-            string image;
-            try { image = _imageOf == null ? null : _imageOf(pid); }
+            ProcessIdentity process;
+            try { process = IdentityFor(pid); }
             catch { return; }
-            HandleImage(image, commandLine);
+            HandleProcess(process, commandLine);
         }
 
-        private void HandleImage(string image, string commandLine)
+        // PID, imagen y hora de inicio; null si el proceso ya terminó.
+        private ProcessIdentity IdentityFor(int pid)
+        {
+            if (IdentityOf != null) return IdentityOf(pid);
+            string image = _imageOf == null ? null : _imageOf(pid);
+            if (string.IsNullOrEmpty(image)) return null;
+            ProcessIdentity id = new ProcessIdentity();
+            id.Pid = pid;
+            id.Image = image;
+            return id;
+        }
+
+        private void HandleProcess(ProcessIdentity process, string commandLine)
         {
             try
             {
                 // El proceso ya terminó: nada que juzgar.
-                if (string.IsNullOrEmpty(image)) return;
+                if (process == null || string.IsNullOrEmpty(process.Image)) return;
+                string image = process.Image;
                 string judged = JudgedPath(image, commandLine);
                 // Una carga útil relativa depende de la carpeta del proceso, que no se conoce:
                 // no se adivina (podría acabar actuando sobre otro archivo).
                 if (string.IsNullOrEmpty(judged) || !Path.IsPathRooted(judged)) return;
-                Judge(judged);
+                bool launcher = !string.Equals(judged, image, StringComparison.OrdinalIgnoreCase);
+                Judge(judged, launcher ? process : null);
             }
             catch (Exception ex)
             {
@@ -246,7 +299,7 @@ namespace ClamGuard
             return end >= text.Length ? string.Empty : text.Substring(end).Trim();
         }
 
-        private void Judge(string path)
+        private void Judge(string path, ProcessIdentity launcher)
         {
             string stamp = StampOf == null ? null : StampOf(path);
             // Ya no existe (o no se puede leer): no hay nada que analizar.
@@ -266,7 +319,8 @@ namespace ClamGuard
             if (scan.Infected && !FileMonitor.IsLimitsExceeded(scan.Signature))
             {
                 Write(LogLevel.Threat, "AMENAZA al arrancar: " + path + "  [" + scan.Signature + "]");
-                if (_onThreat != null) _onThreat(path, scan.Signature);
+                if (launcher != null && OnLauncherThreat != null) OnLauncherThreat(path, scan.Signature, launcher);
+                else if (_onThreat != null) _onThreat(path, scan.Signature);
                 return;
             }
             // Limpio, o demasiado grande para el motor: con las mismas firmas daría lo mismo.
@@ -384,8 +438,8 @@ namespace ClamGuard
             try
             {
                 if (!_running) return;
-                string image = _imageOf == null ? null : _imageOf(pid);
-                if (string.IsNullOrEmpty(image)) return;
+                ProcessIdentity process = IdentityFor(pid);
+                if (process == null || string.IsNullOrEmpty(process.Image)) return;
                 lock (_queueSync)
                 {
                     if (_queue.Count >= MaxQueue)
@@ -399,7 +453,7 @@ namespace ClamGuard
                         }
                         return;
                     }
-                    _queue.Enqueue(new KeyValuePair<string, string>(image, commandLine));
+                    _queue.Enqueue(new KeyValuePair<ProcessIdentity, string>(process, commandLine));
                     Monitor.PulseAll(_queueSync);
                 }
             }
@@ -413,7 +467,7 @@ namespace ClamGuard
         {
             while (_running)
             {
-                KeyValuePair<string, string> item;
+                KeyValuePair<ProcessIdentity, string> item;
                 lock (_queueSync)
                 {
                     while (_running && _queue.Count == 0) Monitor.Wait(_queueSync);
@@ -423,7 +477,7 @@ namespace ClamGuard
                 }
                 try
                 {
-                    HandleImage(item.Key, item.Value);
+                    HandleProcess(item.Key, item.Value);
                 }
                 catch
                 {

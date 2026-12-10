@@ -291,7 +291,7 @@ Check 'Las exclusiones antiguas se retiran una sola vez (estado guardado)' ([Cla
 Check 'Acerca de ya no habla de pausar Defender' (-not ([IO.File]::ReadAllText($Exe, [Text.Encoding]::Unicode) -match 'lo pausa y lo reactiva'))
 $applyLog = New-Object System.Collections.Generic.List[string]
 $logger = [Action[ClamGuard.LogLevel, string]]{ param($l, $m) $applyLog.Add("$l|$m") }
-[ClamGuard.ThreatActions]::Apply((New-Object ClamGuard.AppSettings), (Join-Path $work 'no-existe.exe'), 'Win.Test.X', $logger)
+$null = [ClamGuard.ThreatActions]::Apply((New-Object ClamGuard.AppSettings), (Join-Path $work 'no-existe.exe'), 'Win.Test.X', $logger)
 Check 'Si otro antivirus ya borro el archivo no es un error' ((@($applyLog | Where-Object { $_ -like 'Error|*' }).Count -eq 0) -and (@($applyLog | Where-Object { $_ -like '*Windows Defender*' }).Count -eq 1)) ($applyLog -join ' / ')
 
 Section 'Actualizacion diaria'
@@ -6385,7 +6385,7 @@ public class TaRec
     $TA::Wait = $rec.WaitFunc()
     $f1 = Join-Path $taDir 'orden.exe'
     [IO.File]::WriteAllText($f1, 'malo')
-    $TA::Apply((New-Object ClamGuard.AppSettings), $f1, 'Win.Trojan.TaOrden', $taLogger)
+    $null = $TA::Apply((New-Object ClamGuard.AppSettings), $f1, 'Win.Trojan.TaOrden', $taLogger)
     Check 'Corte: Apply corta antes de la cuarentena' (($rec.Calls -join ',') -eq 'stop,quarantine') ($rec.Calls -join ',')
     Check 'Corte: el archivo queda en cuarentena' (-not (Test-Path $f1))
     $h1 = Get-TaHistory $f1
@@ -6400,7 +6400,7 @@ public class TaRec
     $f2 = Join-Path $taDir 'enuso.dll'
     [IO.File]::WriteAllText($f2, 'malo')
     $taLog.Clear()
-    $TA::Apply((New-Object ClamGuard.AppSettings), $f2, 'Win.Trojan.TaUso', $taLogger)
+    $null = $TA::Apply((New-Object ClamGuard.AppSettings), $f2, 'Win.Trojan.TaUso', $taLogger)
     Check 'Pendiente: se reintenta una vez tras 2 s' (($rec.Calls -join ',') -eq 'stop,quarantine,wait:2,quarantine') ($rec.Calls -join ',')
     $p2 = @($PQ::Load() | Where-Object { [string]::Equals($_.Path, [IO.Path]::GetFullPath($f2), [StringComparison]::OrdinalIgnoreCase) })
     Check 'Pendiente: la ruta queda en pending-quarantine.json' ($p2.Count -eq 1 -and $p2[0].Signature -eq 'Win.Trojan.TaUso' -and (Test-Path (Join-Path $env:CLAMGUARD_DATA 'pending-quarantine.json'))) ("pendientes: " + @($PQ::Load()).Count)
@@ -6420,7 +6420,7 @@ public class TaRec
     $taHold = New-Object IO.FileStream($f3, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     $delSettings = New-Object ClamGuard.AppSettings
     $delSettings.QuarantineAction = 'delete'
-    $TA::Apply($delSettings, $f3, 'Win.Trojan.TaBorrar', $taLogger)
+    $null = $TA::Apply($delSettings, $f3, 'Win.Trojan.TaBorrar', $taLogger)
     Check 'Borrar en uso: corta, espera 2 s y reintenta' (($rec.Calls -join ',') -eq 'stop,wait:2') ($rec.Calls -join ',')
     $p3 = @($PQ::Load() | Where-Object { [string]::Equals($_.Path, [IO.Path]::GetFullPath($f3), [StringComparison]::OrdinalIgnoreCase) })
     Check 'Borrar en uso: queda pendiente' ($p3.Count -eq 1)
@@ -6456,7 +6456,7 @@ public class TaRec
     $TA::StopProcesses = $rec.StopFunc()
     $TA::Quarantine = $rec.QuarantineFunc()
     $defFile = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Microsoft\Windows Defender\Scans\ta-prueba.bin'
-    $TA::Apply((New-Object ClamGuard.AppSettings), $defFile, 'Win.Trojan.TaDefender', $taLogger)
+    $null = $TA::Apply((New-Object ClamGuard.AppSettings), $defFile, 'Win.Trojan.TaDefender', $taLogger)
     Check 'Corte: un archivo de Windows Defender no se corta' ($rec.Calls.Count -eq 0) ($rec.Calls -join ',')
 
     # 7. Bandeja: con pendientes se recomienda reiniciar.
@@ -6547,7 +6547,7 @@ try {
     $q = [ClamGuard.QuarantineStore]::QuarantineFile($fx1, 'Win.Trojan.FxExcl', '')
     Check 'Exclusivo: la cuarentena lo da por en uso' ((-not $q.Success) -and $q.InUse) ("ok={0} uso={1} err={2}" -f $q.Success, $q.InUse, $q.Error)
     $rec.Calls.Clear()
-    $fxTA::Apply((New-Object ClamGuard.AppSettings), $fx1, 'Win.Trojan.FxExcl', $null)
+    $null = $fxTA::Apply((New-Object ClamGuard.AppSettings), $fx1, 'Win.Trojan.FxExcl', $null)
     Check 'Exclusivo: corta, cuarentena, espera 2 s y reintenta' (($rec.Calls -join ',') -eq 'stop,quarantine,wait:2,quarantine') ($rec.Calls -join ',')
     Check 'Exclusivo: queda pendiente' ((Get-FxPending $fx1).Count -eq 1)
     $fh1 = Get-FxHistory $fx1
@@ -6565,7 +6565,7 @@ try {
         $inUse = $false; $derr = $null
         $dOk = [ClamGuard.QuarantineStore]::DeleteFilePermanently($fx1b, 'Win.Trojan.FxExcl', '', [ref]$inUse, [ref]$derr)
         Check 'Exclusivo: el borrado lo da por en uso' ((-not $dOk) -and $inUse) ("ok={0} uso={1} err={2}" -f $dOk, $inUse, $derr)
-        $fxTA::Apply($fxDel, $fx1b, 'Win.Trojan.FxExcl', $null)
+        $null = $fxTA::Apply($fxDel, $fx1b, 'Win.Trojan.FxExcl', $null)
         Check 'Exclusivo y borrar: corta, espera 2 s y queda pendiente' ((($rec.Calls -join ',') -eq 'stop,wait:2') -and (Get-FxPending $fx1b).Count -eq 1) ($rec.Calls -join ',')
         $fh1b = Get-FxHistory $fx1b
         Check 'Exclusivo y borrar: el historial dice que se eliminara al reiniciar' ($fh1b.Count -eq 1 -and $fh1b[0].Action.StartsWith($fxDelete)) (($fh1b | ForEach-Object { $_.Action }) -join ' / ')
@@ -6641,7 +6641,7 @@ try {
             $st = New-Object ClamGuard.AppSettings
             if ($c.Delete) { $st.QuarantineAction = 'delete' }
             $fxBalloons.Clear()
-            $fxTA::Apply($st, $fp, 'Win.Trojan.FxGlobo', $null)
+            $null = $fxTA::Apply($st, $fp, 'Win.Trojan.FxGlobo', $null)
             $fxMf.CheckThreatNotification()
             $fxMf.CheckThreatNotification()
             $last = [ClamGuard.StateStore]::Load()
@@ -7351,6 +7351,206 @@ public class PsFake
     if ($psForm -ne $null) { try { $psForm.Dispose() } catch { } }
     try { [ClamGuard.L10n]::Load('es-ES') } catch { }
     if (Test-Path $psDb) { Remove-Item $psDb -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Section 'Proteccion: al arrancar, corte del lanzador y resultado de la accion'
+$lfDir = Join-Path ([IO.Path]::GetTempPath()) ('ClamGuardTest-lf-' + [Guid]::NewGuid().ToString('N'))
+$lfMf = $null
+$LTA = [ClamGuard.ThreatActions]
+try {
+Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public class LfKill
+{
+    public List<int> Killed = new List<int>();
+    public ClamGuard.KillOutcome Kill(ClamGuard.ProcessIdentity p) { Killed.Add(p.Pid); return ClamGuard.KillOutcome.Exited; }
+    public Func<ClamGuard.ProcessIdentity, ClamGuard.KillOutcome> AsFunc() { return Kill; }
+}
+public class LfWatch
+{
+    public List<string> Launcher = new List<string>();
+    public List<string> Plain = new List<string>();
+    public LfKill Kills = new LfKill();
+    public Dictionary<int, string> Images = new Dictionary<int, string>();
+    public Dictionary<string, string> Infected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public ClamGuard.ProcessIdentity Identity(int pid)
+    {
+        string image;
+        if (!Images.TryGetValue(pid, out image)) return null;
+        ClamGuard.ProcessIdentity p = new ClamGuard.ProcessIdentity();
+        p.Pid = pid; p.StartTime = 700 + pid; p.Image = image;
+        return p;
+    }
+    public string ImageOf(int pid) { ClamGuard.ProcessIdentity p = Identity(pid); return p == null ? null : p.Image; }
+    public ClamGuard.ClamdScanResult Scan(string path)
+    {
+        string sig;
+        if (Infected.TryGetValue(path, out sig))
+        {
+            ClamGuard.ClamdScanResult r = new ClamGuard.ClamdScanResult();
+            r.Infected = true; r.Signature = sig;
+            return r;
+        }
+        return ClamGuard.ClamdScanResult.CleanResult();
+    }
+    public bool Trusted(string path) { return path != null && path.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase); }
+    public bool Never(string path) { return false; }
+    public void OnThreat(string path, string signature) { Plain.Add(path + "|" + signature); }
+    public void OnLauncher(string path, string signature, ClamGuard.ProcessIdentity launcher)
+    {
+        Launcher.Add(path + "|" + signature + "|" + launcher.Pid + "|" + launcher.StartTime);
+        ClamGuard.ProcessTerminator.StopLauncher(launcher, path, signature, Kills.AsFunc(), Never, Never);
+    }
+    public string StampOf(string path) { return "1|1"; }
+    public ClamGuard.ProcessStartWatcher New()
+    {
+        ClamGuard.ProcessStartWatcher w = new ClamGuard.ProcessStartWatcher(null, ImageOf, Scan, Trusted, Never, OnThreat,
+            delegate { return DateTime.UtcNow; });
+        w.StampOf = StampOf;
+        w.IdentityOf = Identity;
+        w.OnLauncherThreat = OnLauncher;
+        w.Log = delegate (ClamGuard.LogLevel l, string m) { };
+        return w;
+    }
+}
+"@
+    $PKP = [ClamGuard.ProcessKillPolicy]
+    $KD = [ClamGuard.KillDecision]
+    $never = [Func[string, bool]]{ param($s) $false }
+    $always = [Func[string, bool]]{ param($s) $true }
+    $psExe = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+    $sys32 = Join-Path $env:WINDIR 'System32'
+
+    # Politica del lanzador.
+    Check 'Lanzador: powershell con carga util maliciosa se corta' ($PKP::DecideLauncher($psExe, 'C:\t\a.ps1', 'Win.Trojan.X', $never, $never) -eq $KD::Kill)
+    $notKill = @()
+    foreach ($img in @((Join-Path $sys32 'lsass.exe'), (Join-Path $sys32 'svchost.exe'), (Join-Path $env:WINDIR 'explorer.exe'), (Join-Path $sys32 'csrss.exe'), 'C:\Windows\System32\notepad.exe', $null)) {
+        if ($PKP::DecideLauncher($img, 'C:\t\a.ps1', 'Win.Trojan.X', $never, $never) -eq $KD::Kill) { $notKill += [string]$img }
+    }
+    Check 'Lanzador: lsass, svchost, explorer, csrss y lo que no es lanzador nunca' ($notKill.Count -eq 0) ($notKill -join ',')
+    $known = @('cmd.exe','pwsh.exe','wscript.exe','cscript.exe','mshta.exe','rundll32.exe','regsvr32.exe','msiexec.exe')
+    $missed = @($known | Where-Object { $PKP::DecideLauncher((Join-Path $sys32 $_), 'C:\t\x.bin', 'Win.Trojan.X', $never, $never) -ne $KD::Kill })
+    Check 'Lanzador: los lanzadores conocidos se cortan con carga util maliciosa' ($missed.Count -eq 0) ($missed -join ',')
+    Check 'Lanzador: heuristica con la carga util firmada no se corta' ($PKP::DecideLauncher($psExe, 'C:\t\a.dll', 'Heuristics.Encrypted.Zip', $always, $never) -eq $KD::SignedHeuristic)
+    Check 'Lanzador: heuristica con la carga util sin firma se corta' ($PKP::DecideLauncher($psExe, 'C:\t\a.ps1', 'PUA.Win.Tool', $never, $never) -eq $KD::Kill)
+    Check 'Lanzador: carga util permitida no se corta' ($PKP::DecideLauncher($psExe, 'C:\t\a.ps1', 'Win.Trojan.X', $never, $always) -eq $KD::Allowed)
+
+    # Corte del PID exacto con un kill falso.
+    $mk = { param($procId, $img) $p = New-Object ClamGuard.ProcessIdentity; $p.Pid = $procId; $p.StartTime = 5000 + $procId; $p.Image = $img; $p }
+    $k = New-Object LfKill
+    $rep = [ClamGuard.ProcessTerminator]::StopLauncher((& $mk 13 $psExe), 'C:\t\a.ps1', 'Win.Trojan.X', $k.AsFunc(), $never, $never)
+    Check 'Lanzador: se corta solo ese PID' ((($k.Killed) -join ',') -eq '13' -and $rep.Stopped -eq 1 -and $rep.Note -eq 'Proceso detenido (PID 13)') ((($k.Killed) -join ',') + ' / ' + $rep.Note)
+    $k = New-Object LfKill
+    $rep = [ClamGuard.ProcessTerminator]::StopLauncher((& $mk 14 (Join-Path $sys32 'lsass.exe')), 'C:\t\a.ps1', 'Win.Trojan.X', $k.AsFunc(), $never, $never)
+    $rep2 = [ClamGuard.ProcessTerminator]::StopLauncher((& $mk 15 (Join-Path $sys32 'svchost.exe')), 'C:\t\a.dll', 'Win.Trojan.X', $k.AsFunc(), $never, $never)
+    $rep3 = [ClamGuard.ProcessTerminator]::StopLauncher((& $mk 4 $psExe), 'C:\t\a.ps1', 'Win.Trojan.X', $k.AsFunc(), $never, $never)
+    Check 'Lanzador: lsass, svchost y PID 4 nunca se cortan' ($k.Killed.Count -eq 0 -and $rep.Stopped -eq 0 -and $rep2.Stopped -eq 0 -and $rep3.Stopped -eq 0 -and $rep.Note -eq 'No se ha detenido: protegido') ((($k.Killed) -join ',') + ' / ' + $rep.Note)
+    $rep = [ClamGuard.ProcessTerminator]::StopLauncher((& $mk 16 $psExe), 'C:\t\a.dll', 'Heuristics.Encrypted.Zip', $k.AsFunc(), $always, $never)
+    Check 'Lanzador: heuristica firmada, no se corta y la nota lo dice' ($k.Killed.Count -eq 0 -and $rep.Note -eq [ClamGuard.ProcessTerminator]::NoteSignedHeuristic) $rep.Note
+
+    # El vigilante lleva el PID y la hora de inicio hasta el corte.
+    $lw = New-Object LfWatch
+    $lw.Images[13] = $psExe
+    $lw.Images[20] = $psExe
+    $lw.Images[21] = 'C:\Users\a\Downloads\malo.exe'
+    $lw.Infected['C:\t\evil.ps1'] = 'Win.Trojan.Ps'
+    $lw.Infected['C:\Users\a\Downloads\malo.exe'] = 'Win.Trojan.Exe'
+    $lwW = $lw.New()
+    $lwW.Handle(13, 'powershell.exe -File C:\t\evil.ps1')
+    $lwW.Handle(20, 'powershell.exe -enc AAA')
+    Check 'Al arrancar: el lanzador con carga util maliciosa llega con su PID y hora de inicio' ((($lw.Launcher) -join ',') -eq 'C:\t\evil.ps1|Win.Trojan.Ps|13|713' -and $lw.Plain.Count -eq 0) ((($lw.Launcher) -join ',') + ' / ' + (($lw.Plain) -join ','))
+    Check 'Al arrancar: se corta el PID 13 y no otro powershell (PID 20)' ((($lw.Kills.Killed) -join ',') -eq '13') (($lw.Kills.Killed) -join ',')
+    $lwW.Handle(21, 'malo.exe')
+    Check 'Al arrancar: un programa (no lanzador) va por onThreat' ((($lw.Plain) -join ',') -eq 'C:\Users\a\Downloads\malo.exe|Win.Trojan.Exe' -and $lw.Launcher.Count -eq 1) (($lw.Plain) -join ',')
+
+    # Apply devuelve el resultado; el corte del lanzador va primero y tras las exclusiones.
+    New-Item -ItemType Directory -Path $lfDir -Force | Out-Null
+    $rec = New-Object TaRec
+    $LTA::StopProcesses = $rec.StopFunc()
+    $LTA::Quarantine = $rec.QuarantineFunc()
+    $LTA::Wait = $rec.WaitFunc()
+    $lfLog = New-Object System.Collections.Generic.List[string]
+    $lfLogger = [Action[ClamGuard.LogLevel, string]]{ param($l, $m) $lfLog.Add("$l|$m") }
+    $f1 = Join-Path $lfDir 'evil.ps1'
+    [IO.File]::WriteAllText($f1, 'malo')
+    $first = [Func[ClamGuard.KillReport]]{ $rec.Calls.Add('launcher'); $r = New-Object ClamGuard.KillReport; $r.Stopped = 1; $r.Note = 'Proceso detenido (PID 13)'; $r }
+    $res = $LTA::Apply((New-Object ClamGuard.AppSettings), $f1, 'Win.Trojan.Lf', $lfLogger, [ClamGuard.ThreatActions]::NoteProcessStart, $first)
+    $h1 = @([ClamGuard.ThreatHistory]::Load() | Where-Object { [string]::Equals($_.Path, [IO.Path]::GetFullPath($f1), [StringComparison]::OrdinalIgnoreCase) })
+    Check 'Apply: corta el lanzador primero, luego el resto y la cuarentena' ((($rec.Calls) -join ',') -eq 'launcher,stop,quarantine') (($rec.Calls) -join ',')
+    Check 'Apply: devuelve lo cortado y el resultado' ($res.Acted -and $res.Stopped -eq 2 -and $res.Outcome -eq [ClamGuard.ThreatActionOutcome]::Done) ("acted=" + $res.Acted + " stopped=" + $res.Stopped + " outcome=" + $res.Outcome)
+    Check 'Apply: el historial dice que se detecto al arrancar y que se detuvo' ($h1.Count -ge 1 -and $h1[0].Action.Contains('Detectado al arrancar') -and $h1[0].Action.Contains('Proceso detenido (PID 13)')) (($h1 | ForEach-Object { $_.Action }) -join ' / ')
+    Check 'Al arrancar: el evento dice detenido solo si se corto' ([ClamGuard.ProcessStartWatcher]::ThreatEventText($f1, $res) -eq ('Programa malicioso detenido: ' + $f1))
+
+    $LTA::StopProcesses = [TaSafe]::Stop()
+    $f2 = Join-Path $lfDir 'nada.exe'
+    [IO.File]::WriteAllText($f2, 'malo')
+    $res2 = $LTA::Apply((New-Object ClamGuard.AppSettings), $f2, 'Win.Trojan.Lf2', $lfLogger)
+    Check 'Apply: sin corte devuelve Stopped 0' ($res2.Acted -and $res2.Stopped -eq 0 -and $res2.Outcome -eq [ClamGuard.ThreatActionOutcome]::Done) ("stopped=" + $res2.Stopped + " outcome=" + $res2.Outcome)
+    Check 'Al arrancar: sin corte el evento no dice detenido' ([ClamGuard.ProcessStartWatcher]::ThreatEventText($f2, $res2) -eq ('Programa malicioso detectado al arrancar: ' + $f2)) ([ClamGuard.ProcessStartWatcher]::ThreatEventText($f2, $res2))
+    Check 'Al arrancar: sin resultado el evento no dice detenido' ([ClamGuard.ProcessStartWatcher]::ThreatEventText($f2, $null) -eq ('Programa malicioso detectado al arrancar: ' + $f2))
+
+    $rec.Calls.Clear()
+    $exSettings = New-Object ClamGuard.AppSettings
+    $exSettings.ExcludedPaths.Add($lfDir)
+    $f3 = Join-Path $lfDir 'excluido.ps1'
+    [IO.File]::WriteAllText($f3, 'malo')
+    $res3 = $LTA::Apply($exSettings, $f3, 'Win.Trojan.Lf3', $lfLogger, [ClamGuard.ThreatActions]::NoteProcessStart, $first)
+    Check 'Apply: una ruta excluida no corta el lanzador ni actua' ((-not $res3.Acted) -and $rec.Calls.Count -eq 0 -and $res3.Stopped -eq 0 -and (Test-Path $f3)) (($rec.Calls) -join ',')
+
+    # Globo: "Programa malicioso detenido: X" solo para un corte al arrancar.
+    $now = [DateTime]::UtcNow
+    $recs = New-Object 'System.Collections.Generic.List[ClamGuard.ThreatRecord]'
+    $r1 = New-Object ClamGuard.ThreatRecord; $r1.Utc = $now; $r1.Path = 'C:\x\malo.exe'; $r1.Action = 'cuarentena. Detectado al arrancar. Proceso detenido (PID 12)'
+    $recs.Add($r1)
+    $MF = [ClamGuard.MainForm]
+    Check 'Globo al arrancar: con corte, Programa malicioso detenido: X' ($MF::ProcessStartBalloonTitle('C:\x\malo.exe', $now, $recs) -eq 'Programa malicioso detenido: malo.exe') ([string]$MF::ProcessStartBalloonTitle('C:\x\malo.exe', $now, $recs))
+    $r1.Action = 'cuarentena. Detectado al arrancar. No se ha detenido: protegido'
+    Check 'Globo al arrancar: sin corte, globo normal' ($null -eq $MF::ProcessStartBalloonTitle('C:\x\malo.exe', $now, $recs))
+    $r1.Action = 'cuarentena. Proceso detenido (PID 12)'
+    Check 'Globo al arrancar: un corte que no es del arranque, globo normal' ($null -eq $MF::ProcessStartBalloonTitle('C:\x\malo.exe', $now, $recs))
+
+    $lfBalloons = New-Object System.Collections.ArrayList
+    $lfHook = [Action[string, string, System.Windows.Forms.ToolTipIcon]]{ param($t, $x, $i) [void]$lfBalloons.Add([string]$t + '|' + [string]$x) }
+    $lfMf = [ClamGuard.MainForm]::new($false, $null, $true)
+    $lfMf.BalloonHook = $lfHook
+    $lfMf.CheckThreatNotification()
+    $lfBalloons.Clear()
+    $gp = Join-Path $lfDir 'globo.exe'
+    [ClamGuard.ThreatHistory]::Add($gp, 'Win.Trojan.Globo', 'cuarentena. Detectado al arrancar. Proceso detenido (PID 31)', '')
+    [ClamGuard.StateStore]::RecordThreat($gp, 'Win.Trojan.Globo')
+    $lfMf.CheckThreatNotification()
+    Check 'Globo al arrancar: la bandeja muestra Programa malicioso detenido' ($lfBalloons.Count -eq 1 -and $lfBalloons[0].StartsWith('Programa malicioso detenido: globo.exe|')) ($lfBalloons -join ' / ')
+    $gp2 = Join-Path $lfDir 'normal.exe'
+    [ClamGuard.ThreatHistory]::Add($gp2, 'Win.Trojan.Normal', 'cuarentena. Proceso detenido (PID 32)', '')
+    Start-Sleep -Milliseconds 20
+    [ClamGuard.StateStore]::RecordThreat($gp2, 'Win.Trojan.Normal')
+    $lfMf.CheckThreatNotification()
+    Check 'Globo: las demas detecciones no cambian' ($lfBalloons.Count -eq 2 -and $lfBalloons[1].StartsWith('ClamGuard: amenaza detectada y se ha detenido el proceso|')) ($lfBalloons -join ' / ')
+    [ClamGuard.L10n]::Load('en')
+    $gp3 = Join-Path $lfDir 'ingles.exe'
+    [ClamGuard.ThreatHistory]::Add($gp3, 'Win.Trojan.En', 'cuarentena. Detectado al arrancar. Proceso detenido (PID 33)', '')
+    Start-Sleep -Milliseconds 20
+    [ClamGuard.StateStore]::RecordThreat($gp3, 'Win.Trojan.En')
+    $lfMf.CheckThreatNotification()
+    $enAction = [ClamGuard.ThreatHistory]::TranslateAction('cuarentena. Detectado al arrancar. Proceso detenido (PID 12)')
+    $enNeutral = [ClamGuard.L10n]::Tr('Programa malicioso detectado al arrancar: C:\x\a.exe')
+    [ClamGuard.L10n]::Load('es-ES')
+    Check 'Ingles: globo Malicious program stopped' ($lfBalloons.Count -eq 3 -and $lfBalloons[2].StartsWith('Malicious program stopped: ingles.exe|')) ($lfBalloons -join ' / ')
+    Check 'Ingles: historial detectado al arrancar' ($enAction -eq 'quarantined. Detected at program start. Process stopped (PID 12)') $enAction
+    Check 'Ingles: evento sin corte' ($enNeutral -eq 'Malicious program detected at program start: C:\x\a.exe') $enNeutral
+} catch {
+    Check 'Lanzador y resultado: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($lfMf -ne $null) { try { $lfMf.Dispose() } catch { } }
+    try { [ClamGuard.L10n]::Load('es-ES') } catch { }
+    try {
+        $LTA::StopProcesses = [TaSafe]::Stop()
+        $LTA::StopConfirmedProcesses = [TaSafe]::Stop()
+        $LTA::Wait = [TaSafe]::Wait()
+        $LTA::Quarantine = $null
+    } catch { }
+    if (Test-Path $lfDir) { Remove-Item $lfDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host ''

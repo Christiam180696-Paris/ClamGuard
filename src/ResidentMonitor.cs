@@ -1063,11 +1063,27 @@ namespace ClamGuard
         Failed
     }
 
+    /// <summary>Lo que hizo <see cref="ThreatActions.Apply(AppSettings, string, string, Action{LogLevel, string})"/>.</summary>
+    public sealed class ThreatApplyResult
+    {
+        /// <summary>False si no se actuó: límites, Windows Defender, excluido o permitido.</summary>
+        public bool Acted;
+        /// <summary>Procesos cortados de verdad (el lanzador y los del archivo).</summary>
+        public int Stopped;
+        /// <summary>Notas del historial (origen y corte), o vacío.</summary>
+        public string Note = string.Empty;
+        /// <summary>Cuarentena o borrado (solo si <see cref="Acted"/>).</summary>
+        public ThreatActionOutcome Outcome = ThreatActionOutcome.Failed;
+    }
+
     /// <summary>
     /// Aplica la política configurada ante una amenaza detectada.
     /// </summary>
     public static class ThreatActions
     {
+        /// <summary>Nota del historial: la detección es del análisis al arrancar.</summary>
+        public const string NoteProcessStart = "Detectado al arrancar";
+
         /// <summary>
         /// Las detecciones heurísticas o de programas no deseados pueden ser
         /// falsos positivos: nunca se borran automáticamente, solo se aíslan.
@@ -1113,22 +1129,36 @@ namespace ClamGuard
         /// al terminar, la amenaza se anota una sola vez en el estado (RecordThreat), así el
         /// globo de la bandeja ya ve el resultado.
         /// </summary>
-        public static void Apply(AppSettings settings, string path, string signature,
+        public static ThreatApplyResult Apply(AppSettings settings, string path, string signature,
             Action<LogLevel, string> log)
         {
-            if (FileMonitor.IsLimitsExceeded(signature)) return;
+            return Apply(settings, path, signature, log, null, null);
+        }
+
+        /// <summary>
+        /// Igual que la anterior, con una nota de origen para el historial
+        /// (<see cref="NoteProcessStart"/>) y un corte previo (<paramref name="stopFirst"/>, el
+        /// lanzador que ejecuta el archivo), que se hace tras las exclusiones y antes del corte
+        /// de los procesos del archivo. Devuelve lo que se hizo.
+        /// </summary>
+        public static ThreatApplyResult Apply(AppSettings settings, string path, string signature,
+            Action<LogLevel, string> log, string sourceNote, Func<KillReport> stopFirst)
+        {
+            ThreatApplyResult result = new ThreatApplyResult();
+            if (FileMonitor.IsLimitsExceeded(signature)) return result;
             try
             {
-                ApplyCore(settings, path, signature, log);
+                ApplyCore(settings, path, signature, log, sourceNote, stopFirst, result);
             }
             finally
             {
                 StateStore.RecordThreat(path, signature);
             }
+            return result;
         }
 
         private static void ApplyCore(AppSettings settings, string path, string signature,
-            Action<LogLevel, string> log)
+            Action<LogLevel, string> log, string sourceNote, Func<KillReport> stopFirst, ThreatApplyResult result)
         {
             if (settings == null) settings = AppSettings.Load();
             if (DefenderPaths.IsDefenderPath(path))
@@ -1151,13 +1181,33 @@ namespace ClamGuard
                 return;
             }
 
-            // Primero se corta: así el archivo deja de estar en uso.
-            string note = StopFor(path, signature, log);
+            result.Acted = true;
+            // Primero se corta (el lanzador, luego los procesos del archivo): así deja de estar en uso.
+            KillReport first = null;
+            if (stopFirst != null)
+            {
+                try { first = stopFirst(); }
+                catch (Exception ex) { AppLog.Warn("Corte del lanzador: " + ex.Message); }
+                if (first != null && !string.IsNullOrEmpty(first.Note) && log != null)
+                    log(LogLevel.Info, "Corte del lanzador (" + path + "): " + first.Note);
+            }
+            KillReport own = StopReport(path, signature, log, false);
+
+            List<string> notes = new List<string>();
+            if (!string.IsNullOrEmpty(sourceNote)) notes.Add(sourceNote);
+            if (first != null && !string.IsNullOrEmpty(first.Note)) notes.Add(first.Note);
+            // Si el lanzador ya se cortó, «protegido» del resto (el propio lanzador de Windows) sobra.
+            bool firstStopped = first != null && first.Stopped > 0;
+            if (own != null && !string.IsNullOrEmpty(own.Note) && !(firstStopped && own.Stopped == 0 && own.Failed == 0))
+                notes.Add(own.Note);
+            string note = string.Join(ThreatHistory.NoteSeparator, notes.ToArray());
+            result.Stopped = (first == null ? 0 : first.Stopped) + (own == null ? 0 : own.Stopped);
+            result.Note = note;
 
             if (settings.IsDeletePolicy && !IsHeuristic(signature))
-                DeleteOrPend(path, signature, note, log);
+                result.Outcome = DeleteOrPend(path, signature, note, log);
             else
-                QuarantineOrPend(path, signature, note, log);
+                result.Outcome = QuarantineOrPend(path, signature, note, log);
         }
 
         /// <summary>
@@ -1318,19 +1368,27 @@ namespace ClamGuard
 
         private static string StopFor(string path, string signature, Action<LogLevel, string> log, bool userConfirmed)
         {
+            KillReport report = StopReport(path, signature, log, userConfirmed);
+            return report == null || report.Note == null ? string.Empty : report.Note;
+        }
+
+        // Corte de los procesos del archivo; null si no hay corte o falla.
+        private static KillReport StopReport(string path, string signature, Action<LogLevel, string> log, bool userConfirmed)
+        {
             Func<string, string, KillReport> stop = userConfirmed ? StopConfirmedProcesses : StopProcesses;
-            if (stop == null) return string.Empty;
+            if (stop == null) return null;
             try
             {
                 KillReport report = stop(path, signature);
-                if (report == null || string.IsNullOrEmpty(report.Note)) return string.Empty;
-                if (log != null) log(LogLevel.Info, "Corte de procesos (" + path + "): " + report.Note);
-                return report.Note;
+                if (report == null) return null;
+                if (!string.IsNullOrEmpty(report.Note) && log != null)
+                    log(LogLevel.Info, "Corte de procesos (" + path + "): " + report.Note);
+                return report;
             }
             catch (Exception ex)
             {
                 AppLog.Warn("Corte de procesos: " + ex.Message);
-                return string.Empty;
+                return null;
             }
         }
 

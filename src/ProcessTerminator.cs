@@ -74,6 +74,40 @@ namespace ClamGuard
             }
         }
 
+        // Nunca se cortan como lanzador, aunque alguien los use para ejecutar algo.
+        private static readonly HashSet<string> NeverLauncherNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "svchost", "explorer"
+        };
+
+        /// <summary>
+        /// Decide si se corta un lanzador conocido (powershell, cmd, wscript, rundll32...) que
+        /// ejecuta una carga útil detectada. Es la excepción a «Microsoft bajo %WINDIR% nunca»:
+        /// solo para ese proceso, nunca para los nombres críticos, svchost ni explorer, ni para
+        /// lo que no es un lanzador. Heurísticas y PUA: solo si la carga útil no tiene firma
+        /// válida. Lo permitido por el usuario (lanzador o carga útil) no se corta.
+        /// </summary>
+        public static KillDecision DecideLauncher(string launcherImage, string payload, string signature,
+            Func<string, bool> hasValidSignature, Func<string, bool> isAllowed)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(launcherImage) || string.IsNullOrEmpty(payload)) return KillDecision.Protected;
+                if (IsCriticalName(launcherImage)) return KillDecision.Protected;
+                string bare = Path.GetFileNameWithoutExtension(launcherImage);
+                if (NeverLauncherNames.Contains(bare)) return KillDecision.Protected;
+                if (StartupCommand.LauncherName(launcherImage) == null) return KillDecision.Protected;
+                if (isAllowed != null && (isAllowed(launcherImage) || isAllowed(payload))) return KillDecision.Allowed;
+                if (ThreatActions.IsHeuristic(signature) && hasValidSignature != null && hasValidSignature(payload))
+                    return KillDecision.SignedHeuristic;
+                return KillDecision.Kill;
+            }
+            catch
+            {
+                return KillDecision.Protected;
+            }
+        }
+
         private static readonly string[] ClamAvExes = { "clamd.exe", "freshclam.exe", "clamscan.exe" };
 
         /// <summary>
@@ -420,6 +454,63 @@ namespace ClamGuard
             if (anyAllowed) parts.Add(NoteAllowed);
             if (failures.Count > 0) parts.Add(NoteFailed + string.Join("; ", failures.ToArray()));
             report.Note = string.Join(". ", parts.ToArray());
+            return report;
+        }
+
+        /// <summary>
+        /// Corta el lanzador que ejecuta una carga útil detectada: solo ese PID, con su imagen y
+        /// hora de inicio verificadas (un PID reutilizado no se corta). Nunca lanza.
+        /// </summary>
+        public static KillReport StopLauncher(ProcessIdentity launcher, string payload, string signature)
+        {
+            AppSettings settings = null;
+            try { settings = AppSettings.Load(); }
+            catch { }
+            Func<string, bool> isAllowed = delegate (string path)
+            {
+                string sha;
+                if (AllowList.IsAllowed(path, out sha)) return true;
+                return settings != null && settings.IsUserExcluded(path);
+            };
+            return StopLauncher(launcher, payload, signature, KillReal, HasValidSignature, isAllowed);
+        }
+
+        public static KillReport StopLauncher(ProcessIdentity launcher, string payload, string signature,
+            Func<ProcessIdentity, KillOutcome> kill, Func<string, bool> hasValidSignature, Func<string, bool> isAllowed)
+        {
+            KillReport report = new KillReport();
+            report.Note = string.Empty;
+            if (launcher == null || kill == null) return report;
+            try
+            {
+                KillDecision decision = launcher.Pid <= 4 || launcher.Pid == CurrentPid()
+                    ? KillDecision.Protected
+                    : ProcessKillPolicy.DecideLauncher(launcher.Image, payload, signature, hasValidSignature, isAllowed);
+                if (decision != KillDecision.Kill)
+                {
+                    report.Protected = 1;
+                    report.Note = decision == KillDecision.SignedHeuristic ? NoteSignedHeuristic
+                        : decision == KillDecision.Allowed ? NoteAllowed : NoteProtected;
+                    return report;
+                }
+                KillOutcome outcome = kill(launcher);
+                if (outcome == KillOutcome.Exited)
+                {
+                    report.Stopped = 1;
+                    report.Note = NoteStopped + " (PID " + launcher.Pid + ")";
+                }
+                else if (outcome == KillOutcome.StillRunning)
+                {
+                    report.Failed = 1;
+                    report.Note = NoteFailed + StillRunningReason + " (PID " + launcher.Pid + ")";
+                }
+                // NotVerified: ya salió o su PID es de otro proceso; no se cuenta.
+            }
+            catch (Exception ex)
+            {
+                report.Failed = 1;
+                report.Note = NoteFailed + ex.Message;
+            }
             return report;
         }
 
