@@ -32,6 +32,9 @@ namespace ClamGuard
         private AppSettings _guardSettings;
         private DateTime _guardSettingsWriteUtc = DateTime.MinValue;
         private readonly object _settingsSync = new object();
+        // Serializa la lista de rutas del residente: la aplican el supervisor y los
+        // cambios de unidades USB, cada uno desde su hilo.
+        private readonly object _monitorPathsSync = new object();
         private DateTime _settingsWriteUtc = DateTime.MinValue;
 
         public ClamGuardService()
@@ -70,6 +73,7 @@ namespace ClamGuard
             _clamd = new ClamdHost(delegate { return CurrentSettings; }, _stop.Token);
             _monitor = new FileMonitor(delegate { return CurrentSettings; }, _clamd, _stop.Token);
             _usb = new RemovableDriveWatcher(delegate { return CurrentSettings; }, _stop.Token);
+            _usb.RootsChanged += delegate { ApplyMonitorPaths(); };
             lock (_guardSettingsSync)
             {
                 _guardSettings = _settings;
@@ -159,7 +163,7 @@ namespace ClamGuard
                     if (settings.OnAccessEnabled)
                     {
                         if (!_monitor.IsRunning && running) _monitor.Start();
-                        _monitor.UpdatePaths(AppPaths.EffectiveMonitorPaths(settings));
+                        ApplyMonitorPaths();
                     }
                     else if (_monitor.IsRunning)
                     {
@@ -176,6 +180,29 @@ namespace ClamGuard
             }
 
             AppLog.Info("Supervisor detenido.");
+        }
+
+        /// <summary>
+        /// Carpetas vigiladas (<see cref="AppPaths.EffectiveMonitorPaths(AppSettings)"/>) más
+        /// las raíces de los discos USB conectados. Se lee todo dentro del candado,
+        /// así quien aplica el último ve el estado más reciente.
+        /// </summary>
+        private void ApplyMonitorPaths()
+        {
+            try
+            {
+                lock (_monitorPathsSync)
+                {
+                    AppSettings settings = CurrentSettings;
+                    if (_monitor == null || settings == null || !settings.OnAccessEnabled || !_monitor.IsRunning) return;
+                    IList<string> usbRoots = _usb == null ? null : _usb.ConnectedRoots;
+                    _monitor.UpdatePaths(RemovableDriveWatcher.MergeRoots(AppPaths.EffectiveMonitorPaths(settings), usbRoots));
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Carpetas vigiladas: " + ex.Message);
+            }
         }
 
         private AppSettings GuardSettings

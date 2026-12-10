@@ -74,6 +74,35 @@ namespace ClamGuard
 
         public bool IsRunning { get { return _running; } }
 
+        /// <summary>Carpetas con un vigilante activo.</summary>
+        public IList<string> WatchedRoots
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    List<string> list = new List<string>();
+                    for (int i = 0; i < _watchers.Count; i++) list.Add(_watchers[i].Path);
+                    return list;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Ruta completa sin barra final; la raíz de una unidad queda «E:\» (con «E:»
+        /// Windows entendería la carpeta actual de esa unidad).
+        /// </summary>
+        public static string NormalizeWatchPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return path;
+            if (path.Length == 2 && path[1] == ':') path += "\\";
+            string full = Path.GetFullPath(path);
+            string root = Path.GetPathRoot(full);
+            if (!string.IsNullOrEmpty(root) && string.Equals(full.TrimEnd('\\'), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                return root.TrimEnd('\\') + "\\";
+            return full.TrimEnd('\\');
+        }
+
         public void Start()
         {
             if (_running) return;
@@ -141,9 +170,9 @@ namespace ClamGuard
             {
                 try
                 {
-                    if (Directory.Exists(paths[i]) && !AppPaths.IsUnder(paths[i], AppPaths.DataDir))
+                    string full = NormalizeWatchPath(paths[i]);
+                    if (Directory.Exists(full) && !AppPaths.IsUnder(full, AppPaths.DataDir))
                     {
-                        string full = Path.GetFullPath(paths[i]).TrimEnd('\\');
                         if (!AppPaths.ContainsPath(valid, full)) valid.Add(full);
                     }
                 }
@@ -179,7 +208,7 @@ namespace ClamGuard
                         watcher.Created += OnCreatedOrChanged;
                         watcher.Changed += OnCreatedOrChanged;
                         watcher.Renamed += OnRenamed;
-                        watcher.Error += delegate(object sender, ErrorEventArgs e) { OnWatcherError(root, e); };
+                        watcher.Error += delegate(object sender, ErrorEventArgs e) { OnWatcherError(root, sender as FileSystemWatcher, e); };
                         watcher.EnableRaisingEvents = true;
                         _watchers.Add(watcher);
                     }
@@ -270,12 +299,42 @@ namespace ClamGuard
             Enqueue(e.FullPath, true);
         }
 
-        private void OnWatcherError(string root, ErrorEventArgs e)
+        private void OnWatcherError(string root, FileSystemWatcher watcher, ErrorEventArgs e)
         {
+            if (watcher != null && !Directory.Exists(root))
+            {
+                ReleaseVanishedRoot(root, watcher);
+                return;
+            }
             Exception ex = e.GetException();
             AppLog.Warn("El vigilante de " + root + " perdió eventos (" + (ex == null ? "desconocido" : ex.Message) +
                 "); se analizará la carpeta completa.");
             RequestRescan(root);
+        }
+
+        /// <summary>
+        /// La carpeta vigilada desapareció (disco USB desconectado, carpeta borrada):
+        /// se suelta su vigilante una sola vez, sin análisis completo. La firma de
+        /// rutas pasa a ser la de las que quedan, así que volver a pedir la misma
+        /// lista no recrea nada; si la carpeta vuelve, se vigila de nuevo.
+        /// </summary>
+        private void ReleaseVanishedRoot(string root, FileSystemWatcher watcher)
+        {
+            bool removed;
+            lock (_sync)
+            {
+                removed = _watchers.Remove(watcher);
+                if (removed)
+                {
+                    _roots.Remove(root);
+                    _rescanRoots.Remove(root);
+                    _pathsSignature = string.Join("|", _roots.ToArray()).ToLowerInvariant();
+                }
+            }
+            if (!removed) return;
+            AppLog.Info("La carpeta vigilada " + root + " ya no está disponible; se deja de vigilar.");
+            // Se libera en otro hilo: este es el del propio vigilante.
+            ThreadPool.QueueUserWorkItem(delegate { DisposeWatchers(new FileSystemWatcher[] { watcher }); });
         }
 
         private void RequestRescan(string root)

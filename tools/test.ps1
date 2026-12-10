@@ -4531,6 +4531,142 @@ try {
 $extKey = 'Vigilar tambi' + [char]0xE9 + 'n AppData, Inicio, ProgramData y adjuntos de Outlook'
 Check 'Vigilancia ampliada: texto traducido al ingles' ($enDict.ContainsKey($extKey) -and $enDict[$extKey] -eq 'Also watch AppData, Startup, ProgramData and Outlook attachments')
 
+Section 'Proteccion: discos USB externos'
+try {
+    Add-Type -ReferencedAssemblies $refDll, 'System.Runtime.Serialization' -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Threading;
+public class FakeUsb
+{
+    public List<ClamGuard.UsbVolume> Volumes = new List<ClamGuard.UsbVolume>();
+    public List<string> Scanned = new List<string>();
+    public int Changes;
+    public IList<ClamGuard.UsbVolume> Source() { return new List<ClamGuard.UsbVolume>(Volumes); }
+    public void Scan(ClamGuard.UsbVolume v) { lock (Scanned) { Scanned.Add(v.Root); } }
+    public void Attach(ClamGuard.RemovableDriveWatcher w)
+    {
+        w.VolumeSource = Source;
+        w.ScanAction = Scan;
+        w.RootsChanged += delegate { Interlocked.Increment(ref Changes); };
+    }
+    public static ClamGuard.UsbVolume Volume(string root, string serial, bool isFixed)
+    {
+        ClamGuard.UsbVolume v = new ClamGuard.UsbVolume();
+        v.Root = root; v.Serial = serial; v.IsFixed = isFixed;
+        return v;
+    }
+    public static Func<ClamGuard.AppSettings> Fixed(ClamGuard.AppSettings s) { return delegate { return s; }; }
+}
+"@
+    $us = New-Object ClamGuard.AppSettings
+    $us.ScanRemovableDrives = $true
+    $fu = New-Object FakeUsb
+    $rw = New-Object ClamGuard.RemovableDriveWatcher ([FakeUsb]::Fixed($us)), ([Threading.CancellationToken]::None)
+    $fu.Attach($rw)
+
+    # Disco fijo por USB conectado: se analiza y se vigila.
+    $fu.Volumes.Add([FakeUsb]::Volume('X:\', '1234ABCD', $true))
+    $rw.Poll()
+    Check 'USB: un disco fijo por USB nuevo se analiza' ($fu.Scanned.Count -eq 1 -and $fu.Scanned[0] -eq 'X:\') ($fu.Scanned -join ' | ')
+    Check 'USB: el disco entra en las raices conectadas' ($rw.ConnectedRoots.Count -eq 1 -and $rw.ConnectedRoots[0] -eq 'X:\') ($rw.ConnectedRoots -join ' | ')
+    Check 'USB: al conectarlo salta RootsChanged' ($fu.Changes -eq 1) "cambios=$($fu.Changes)"
+    $rw.Poll()
+    Check 'USB: sigue conectado, no se vuelve a analizar ni a avisar' ($fu.Scanned.Count -eq 1 -and $fu.Changes -eq 1) "analisis=$($fu.Scanned.Count) cambios=$($fu.Changes)"
+
+    # Al quitarlo sale de las raices y avisa.
+    $fu.Volumes.Clear()
+    $rw.Poll()
+    Check 'USB: al quitarlo sale de las raices conectadas' ($rw.ConnectedRoots.Count -eq 0) ($rw.ConnectedRoots -join ' | ')
+    Check 'USB: al quitarlo salta RootsChanged' ($fu.Changes -eq 2) "cambios=$($fu.Changes)"
+    $fu.Volumes.Add([FakeUsb]::Volume('X:\', '1234ABCD', $true))
+    $rw.Poll()
+    Check 'USB: al volver a conectarlo se analiza otra vez' ($fu.Scanned.Count -eq 2 -and $rw.ConnectedRoots.Count -eq 1) "analisis=$($fu.Scanned.Count)"
+    $fu.Volumes.Clear(); $rw.Poll()
+
+    # Unidad del sistema y de los datos de ClamGuard: nunca, aunque esten en USB.
+    $sysRoot = [IO.Path]::GetPathRoot([Environment]::SystemDirectory)
+    $dataRoot = [IO.Path]::GetPathRoot([ClamGuard.AppPaths]::DataDir)
+    $before = $fu.Scanned.Count; $chg = $fu.Changes
+    $fu.Volumes.Add([FakeUsb]::Volume($sysRoot, 'AAAA0001', $true))
+    $fu.Volumes.Add([FakeUsb]::Volume($dataRoot.ToLowerInvariant(), 'AAAA0002', $false))
+    $fu.Volumes.Add([FakeUsb]::Volume('', 'AAAA0003', $false))
+    $fu.Volumes.Add([FakeUsb]::Volume($null, 'AAAA0004', $true))
+    $rw.Poll()
+    Check 'USB: la unidad del sistema (Windows To Go), la de datos y las sin letra nunca se tratan' ($fu.Scanned.Count -eq $before -and $rw.ConnectedRoots.Count -eq 0 -and $fu.Changes -eq $chg) ($fu.Scanned -join ' | ')
+    $fu.Volumes.Clear()
+
+    # Clasificacion de las unidades de la fuente por defecto.
+    $usbSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $none = [ClamGuard.RemovableDriveWatcher]::Classify('Y:\', [IO.DriveType]::Fixed, $true, 'S1', $usbSet)
+    Check 'USB: un disco fijo que no es USB se ignora' ($none -eq $null)
+    [void]$usbSet.Add('Y:\')
+    $fx = [ClamGuard.RemovableDriveWatcher]::Classify('Y:\', [IO.DriveType]::Fixed, $true, 'S1', $usbSet)
+    Check 'USB: un disco fijo en bus USB cuenta como USB' ($fx -ne $null -and $fx.IsFixed -and $fx.Root -eq 'Y:\' -and $fx.Serial -eq 'S1')
+    $rm = [ClamGuard.RemovableDriveWatcher]::Classify('Z:\', [IO.DriveType]::Removable, $true, 'S2', $usbSet)
+    Check 'USB: una unidad extraible cuenta como USB' ($rm -ne $null -and -not $rm.IsFixed)
+    Check 'USB: una unidad no lista (BitLocker bloqueada) se salta' (([ClamGuard.RemovableDriveWatcher]::Classify('Z:\', [IO.DriveType]::Removable, $false, 'S2', $usbSet)) -eq $null -and ([ClamGuard.RemovableDriveWatcher]::Classify('Y:\', [IO.DriveType]::Fixed, $false, 'S1', $usbSet)) -eq $null)
+    Check 'USB: unidades de red y CD no cuentan' (([ClamGuard.RemovableDriveWatcher]::Classify('N:\', [IO.DriveType]::Network, $true, 'S3', $usbSet)) -eq $null -and ([ClamGuard.RemovableDriveWatcher]::Classify('D:\', [IO.DriveType]::CDRom, $true, 'S4', $usbSet)) -eq $null)
+
+    # Desactivar el analisis de unidades extraibles deja de vigilarlas.
+    $fu.Volumes.Add([FakeUsb]::Volume('W:\', 'BBBB0001', $false))
+    $rw.Poll()
+    $chg = $fu.Changes
+    $us.ScanRemovableDrives = $false
+    $rw.Poll()
+    Check 'USB: con la opcion desactivada no se vigila ninguna unidad' ($rw.ConnectedRoots.Count -eq 0 -and $fu.Changes -eq $chg + 1) "raices=$($rw.ConnectedRoots.Count) cambios=$($fu.Changes - $chg)"
+    $us.ScanRemovableDrives = $true
+    $fu.Volumes.Clear(); $rw.Poll()
+
+    # Union con las carpetas vigiladas: no se pierden ni se duplican.
+    $baseList = New-Object 'System.Collections.Generic.List[string]'
+    $baseList.Add('C:\Users\ana\Desktop'); $baseList.Add('C:\Users\ana\AppData\Local')
+    $usbRoots = New-Object 'System.Collections.Generic.List[string]'
+    $usbRoots.Add('X:\'); $usbRoots.Add('c:\users\ana\desktop\'); $usbRoots.Add('X:')
+    $merged = [ClamGuard.RemovableDriveWatcher]::MergeRoots($baseList, $usbRoots)
+    Check 'USB: las raices se unen a las carpetas vigiladas sin duplicados' ($merged.Count -eq 3 -and $merged[0] -eq 'C:\Users\ana\Desktop' -and $merged[1] -eq 'C:\Users\ana\AppData\Local' -and $merged[2] -eq 'X:\') ($merged -join ' | ')
+    Check 'USB: la union no modifica la lista de carpetas' ($baseList.Count -eq 2)
+    $mergedEmpty = [ClamGuard.RemovableDriveWatcher]::MergeRoots($baseList, $null)
+    Check 'USB: sin discos, las carpetas vigiladas quedan igual' ($mergedEmpty.Count -eq 2)
+    Check 'USB: la raiz de una unidad se vigila como E:\' ([ClamGuard.FileMonitor]::NormalizeWatchPath('E:\') -eq 'E:\' -and [ClamGuard.FileMonitor]::NormalizeWatchPath('E:') -eq 'E:\' -and [ClamGuard.FileMonitor]::NormalizeWatchPath('C:\x\y\') -eq 'C:\x\y')
+
+    # Un disco que desaparece mientras se vigila: sin excepcion y sin vigilante colgado.
+    $ms = New-Object ClamGuard.AppSettings
+    $ms.MonitorPaths = New-Object 'System.Collections.Generic.List[string]'
+    $ms.MonitorAllProfiles = $false
+    $ms.MonitorExtendedPaths = $false
+    $ms.ScanThreads = 1
+    $usbA = Join-Path $work 'usb-vigilada\A'
+    $usbB = Join-Path $work 'usb-vigilada\B'
+    New-Item -ItemType Directory -Force -Path $usbA, $usbB | Out-Null
+    $fm = New-Object ClamGuard.FileMonitor ([FakeUsb]::Fixed($ms)), $null, ([Threading.CancellationToken]::None)
+    $fm.Start()
+    try {
+        $wl2 = New-Object 'System.Collections.Generic.List[string]'
+        $wl2.Add($usbA); $wl2.Add($usbB)
+        $fm.UpdatePaths($wl2)
+        Check 'USB: el residente vigila las dos raices de prueba' ($fm.WatchedRoots.Count -eq 2) ($fm.WatchedRoots -join ' | ')
+        Remove-Item -Recurse -Force $usbA
+        $deadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $deadline -and @($fm.WatchedRoots | Where-Object { $_ -ieq $usbA }).Count -gt 0) { Start-Sleep -Milliseconds 100 }
+        Check 'USB: al desaparecer la raiz se suelta su vigilante' (@($fm.WatchedRoots | Where-Object { $_ -ieq $usbA }).Count -eq 0 -and $fm.WatchedRoots.Count -eq 1) ($fm.WatchedRoots -join ' | ')
+        $threw = $null
+        try { $fm.UpdatePaths($wl2) } catch { $threw = $_.Exception.Message }
+        Check 'USB: actualizar las rutas con la raiz borrada no lanza excepcion' ($threw -eq $null) $threw
+        Check 'USB: tras actualizar, solo queda la raiz que existe' ($fm.WatchedRoots.Count -eq 1 -and $fm.WatchedRoots[0] -ieq $usbB) ($fm.WatchedRoots -join ' | ')
+        Start-Sleep -Milliseconds 500
+        Check 'USB: el vigilante soltado no vuelve' ($fm.WatchedRoots.Count -eq 1) ($fm.WatchedRoots -join ' | ')
+        New-Item -ItemType Directory -Force -Path $usbA | Out-Null
+        $fm.UpdatePaths($wl2)
+        Check 'USB: al volver la raiz se vigila de nuevo' ($fm.WatchedRoots.Count -eq 2) ($fm.WatchedRoots -join ' | ')
+    } finally {
+        $fm.Stop()
+    }
+    Check 'USB: al parar no quedan vigilantes' ($fm.WatchedRoots.Count -eq 0)
+} catch {
+    Check 'USB: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }
