@@ -4828,6 +4828,20 @@ try {
     Check 'Arranque: regsvr32 /s analiza la DLL' ($r.IsLauncher -and $r.Payload -eq 'C:\x.dll') "payload=$($r.Payload)"
     $r = [ClamGuard.StartupCommand]::Resolve('regsvr32 /s /n /u /i:http://x/a.sct scrobj.dll', $noFile)
     Check 'Arranque: regsvr32 con /i:http es solo en linea' ($r.InlineOnly)
+    $r = [ClamGuard.StartupCommand]::Resolve('powershell -w hidden -File C:\x\a.ps1', $noFile)
+    Check 'Arranque: powershell -w hidden -File analiza el script' ($r.Payload -eq 'C:\x\a.ps1' -and -not $r.InlineOnly) "payload=$($r.Payload)"
+    $r = [ClamGuard.StartupCommand]::Resolve('pwsh -w hidden -File C:\x\a.ps1', $noFile)
+    Check 'Arranque: pwsh -w hidden -File analiza el script' ($r.Payload -eq 'C:\x\a.ps1' -and -not $r.InlineOnly) "payload=$($r.Payload)"
+    $r = [ClamGuard.StartupCommand]::Resolve('powershell -ep bypass -f C:\x\b.ps1', $noFile)
+    Check 'Arranque: powershell -ep bypass -f analiza el script' ($r.Payload -eq 'C:\x\b.ps1' -and -not $r.InlineOnly) "payload=$($r.Payload)"
+    $r = [ClamGuard.StartupCommand]::Resolve('powershell -nop -w 1 -enc SQBFAFgA', $noFile)
+    Check 'Arranque: powershell -nop -w 1 -enc es solo en linea' ($r.InlineOnly -and $r.Payload -eq $null) "payload=$($r.Payload)"
+    $r = [ClamGuard.StartupCommand]::Resolve('powershell -ex Bypass -win Hidden -v 2 -o Text -i Text -NonI -File C:\x\c.ps1', $noFile)
+    Check 'Arranque: powershell salta -ex, -win, -v, -o e -i con su valor' ($r.Payload -eq 'C:\x\c.ps1') "payload=$($r.Payload)"
+    $r = [ClamGuard.StartupCommand]::Resolve('powershell -ExecutionPolicy:Bypass -WindowSt Hidden -fi C:\x\d.ps1', $noFile)
+    Check 'Arranque: powershell con -Nombre:valor y prefijos' ($r.Payload -eq 'C:\x\d.ps1') "payload=$($r.Payload)"
+    $r = [ClamGuard.StartupCommand]::Resolve('powershell -ConfigurationName x -Comm "iex 1"', $noFile)
+    Check 'Arranque: powershell con un prefijo de -Command es solo en linea' ($r.InlineOnly) "payload=$($r.Payload)"
     $bat = @('C:\x\run.bat')
     $batExists = [Func[string,bool]]{ param($p) $bat -contains $p }.GetNewClosure()
     $r = [ClamGuard.StartupCommand]::Resolve('cmd.exe /c C:\x\run.bat', $batExists)
@@ -4952,8 +4966,77 @@ try {
     Check 'Arranque: tras rehacer la foto vuelve a avisar' ($d.Count -eq 1 -and $d[0].Name -eq 'z.lnk' -and -not $first) "n=$($d.Count)"
     Remove-Item $blPath -Force
     $bl4 = [ClamGuard.StartupBaseline]::Load($blPath)
+    $bl4.FileExists = $noFile
     $d = $bl4.Diff((New-StartupList @($e1, $e8)), [ref]$first)
     Check 'Arranque: sin archivo de linea base no devuelve nada' ($d.Count -eq 0 -and $first) "n=$($d.Count) first=$first"
+
+    # Lecturas fallidas: lo guardado se conserva y no se avisa.
+    function New-FailureList([object[]]$items) {
+        $l = New-Object 'System.Collections.Generic.List[ClamGuard.StartupReadFailure]'
+        foreach ($x in $items) { $l.Add($x) }
+        return ,$l
+    }
+    $noScopes = New-Object 'System.Collections.Generic.List[string]'
+    $svcFail = [ClamGuard.StartupReadFailure]::new([ClamGuard.StartupLocation]::Service, 'System', $null)
+    $s1 = New-StartupEntry 'Service' 'System' 'Svc1' 'C:\s\one.exe'
+    $s2 = New-StartupEntry 'Service' 'System' 'Svc2' 'C:\s\two.exe'
+    $t1 = New-StartupEntry 'ScheduledTask' 'System' 'Carpeta\T1' 'C:\t\t1.exe'
+    $t1b = New-StartupEntry 'ScheduledTask' 'System' 'Carpeta\T1#2' 'C:\t\t1b.exe'
+    $t2 = New-StartupEntry 'ScheduledTask' 'System' 'T2' 'C:\t\t2.exe'
+    $r1 = New-StartupEntry 'RunKey' 'HKLM64' 'R1' 'C:\r\r1.exe'
+    $all = @($s1, $s2, $t1, $t1b, $t2, $r1)
+    $blf = New-Object ClamGuard.StartupBaseline
+    $blf.FileExists = $noFile
+    $d = $blf.Diff((New-StartupList $all), $noScopes, (New-FailureList @()), [ref]$first)
+    $d = $blf.Diff((New-StartupList @($t1, $t1b, $t2, $r1)), $noScopes, (New-FailureList @($svcFail)), [ref]$first)
+    Check 'Arranque: servicios ilegibles no dan avisos' ($d.Count -eq 0 -and -not $first) "n=$($d.Count) first=$first"
+    Check 'Arranque: servicios ilegibles conservan lo guardado' ($blf.Entries.Count -eq 6) "n=$($blf.Entries.Count)"
+    $d = $blf.Diff((New-StartupList $all), $noScopes, (New-FailureList @()), [ref]$first)
+    Check 'Arranque: al volver a leer los servicios no hay nuevos' ($d.Count -eq 0) "n=$($d.Count)"
+
+    $runFail = [ClamGuard.StartupReadFailure]::new([ClamGuard.StartupLocation]::RunKey, 'HKLM64', $null)
+    $d = $blf.Diff((New-StartupList @($s1, $s2, $t1, $t1b, $t2)), $noScopes, (New-FailureList @($runFail)), [ref]$first)
+    $d2 = $blf.Diff((New-StartupList $all), $noScopes, (New-FailureList @()), [ref]$first)
+    Check 'Arranque: una clave Run ilegible no avisa ni al fallar ni al volver' ($d.Count -eq 0 -and $d2.Count -eq 0) "n=$($d.Count)/$($d2.Count)"
+
+    # Un archivo de tarea bloqueado: solo esa tarea (y sus acciones #n) se conserva.
+    $taskFail = [ClamGuard.StartupReadFailure]::new([ClamGuard.StartupLocation]::ScheduledTask, 'System', 'Carpeta\T1')
+    $t3 = New-StartupEntry 'ScheduledTask' 'System' 'T3' 'C:\t\t3.exe'
+    $d = $blf.Diff((New-StartupList @($s1, $s2, $t2, $t3, $r1)), $noScopes, (New-FailureList @($taskFail)), [ref]$first)
+    Check 'Arranque: con una tarea bloqueada, otra tarea nueva si avisa' ($d.Count -eq 1 -and $d[0].Name -eq 'T3') "n=$($d.Count)"
+    $d = $blf.Diff((New-StartupList @($s1, $s2, $t1, $t1b, $t2, $t3, $r1)), $noScopes, (New-FailureList @()), [ref]$first)
+    Check 'Arranque: la tarea bloqueada no avisa al volver a leerse' ($d.Count -eq 0) "n=$($d.Count)"
+    $dirFail = [ClamGuard.StartupReadFailure]::new([ClamGuard.StartupLocation]::ScheduledTask, 'System', 'Carpeta\')
+    $d = $blf.Diff((New-StartupList @($s1, $s2, $t2, $t3, $r1)), $noScopes, (New-FailureList @($dirFail)), [ref]$first)
+    $d2 = $blf.Diff((New-StartupList @($s1, $s2, $t1, $t1b, $t2, $t3, $r1)), $noScopes, (New-FailureList @()), [ref]$first)
+    Check 'Arranque: una carpeta de tareas ilegible no avisa' ($d.Count -eq 0 -and $d2.Count -eq 0) "n=$($d.Count)/$($d2.Count)"
+
+    # Fallo durante la foto inicial: al leerse por fin, se incorpora en silencio.
+    $blg = New-Object ClamGuard.StartupBaseline
+    $blg.FileExists = $noFile
+    $d = $blg.Diff((New-StartupList @($t2, $r1)), $noScopes, (New-FailureList @($svcFail)), [ref]$first)
+    $d = $blg.Diff((New-StartupList @($t2, $r1)), $noScopes, (New-FailureList @($svcFail)), [ref]$first)
+    Check 'Arranque: servicios aun ilegibles tras la foto inicial no avisan' ($d.Count -eq 0) "n=$($d.Count)"
+    $blg.Save($blPath)
+    $blg = [ClamGuard.StartupBaseline]::Load($blPath)
+    $blg.FileExists = $noFile
+    Check 'Arranque: la linea base guardada recuerda lo pendiente' ($blg.Unread.Count -eq 1) "n=$($blg.Unread.Count)"
+    $d = $blg.Diff((New-StartupList @($s1, $s2, $t2, $r1)), $noScopes, (New-FailureList @()), [ref]$first)
+    Check 'Arranque: servicios ilegibles en la foto inicial se incorporan en silencio' ($d.Count -eq 0 -and $first) "n=$($d.Count) first=$first"
+    $s3 = New-StartupEntry 'Service' 'System' 'Svc3' 'C:\s\three.exe'
+    $d = $blg.Diff((New-StartupList @($s1, $s2, $s3, $t2, $r1)), $noScopes, (New-FailureList @()), [ref]$first)
+    Check 'Arranque: despues, un servicio nuevo si avisa' ($d.Count -eq 1 -and $d[0].Name -eq 'Svc3' -and -not $first) "n=$($d.Count) first=$first"
+    $blg.Save($blPath)
+    $blg2 = [ClamGuard.StartupBaseline]::Load($blPath)
+    Check 'Arranque: lo pendiente ya leido deja de estar pendiente' ($blg2.Unread.Count -eq 0 -and $blg2.Entries.Count -eq 5) "n=$($blg2.Entries.Count) pend=$($blg2.Unread.Count)"
+
+    # Scopes nuevos de la ultima comparacion.
+    $sid3 = 'S-1-5-21-1111111111-2222222222-3333333333-1003'
+    $u1 = New-StartupEntry 'RunKey' $sid3 'U1' 'C:\u\u1.exe'
+    $d = $blg.Diff((New-StartupList @($s1, $s2, $s3, $t2, $r1, $u1)), [ref]$first)
+    Check 'Arranque: LastNewScopes dice que SID se incorporo' ($d.Count -eq 0 -and $first -and $blg.LastNewScopes.Count -eq 1 -and $blg.LastNewScopes[0] -eq $sid3) ($blg.LastNewScopes -join ',')
+    $d = $blg.Diff((New-StartupList @($s1, $s2, $s3, $t2, $r1, $u1)), [ref]$first)
+    Check 'Arranque: LastNewScopes vacio sin scopes nuevos' ($blg.LastNewScopes.Count -eq 0 -and -not $first)
 } catch {
     Check 'Arranque: las pruebas se ejecutan sin errores' $false $_.Exception.Message
 } finally {

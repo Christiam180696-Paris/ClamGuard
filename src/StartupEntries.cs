@@ -344,16 +344,86 @@ namespace ClamGuard
             return rest;
         }
 
-        private static bool IsPrefixOf(string token, string full, int minLength)
+        // Clase de parámetro de powershell.exe / pwsh.exe.
+        private const int PsSwitch = 0, PsValue = 1, PsFile = 2, PsInline = 3;
+
+        // Parámetros por su nombre completo. PowerShell acepta cualquier prefijo sin ambigüedad.
+        private static readonly string[] PsNames =
         {
-            return token.Length >= minLength && token.Length <= full.Length && full.StartsWith(token);
+            "file", "command", "encodedcommand", "commandwithargs", "encodedarguments",
+            "windowstyle", "executionpolicy", "version", "configurationname", "outputformat",
+            "inputformat", "psconsolefile", "workingdirectory", "settingsfile", "custompipename",
+            "noprofile", "nologo", "noexit", "noninteractive", "sta", "mta", "help", "interactive", "login",
+            "noprofileloadtime"
+        };
+        private static readonly int[] PsKinds =
+        {
+            PsFile, PsInline, PsInline, PsInline, PsValue,
+            PsValue, PsValue, PsValue, PsValue, PsValue,
+            PsValue, PsValue, PsValue, PsValue, PsValue,
+            PsSwitch, PsSwitch, PsSwitch, PsSwitch, PsSwitch, PsSwitch, PsSwitch, PsSwitch, PsSwitch,
+            PsSwitch
+        };
+
+        // Alias documentados y abreviaturas que PowerShell resuelve aunque sean prefijos ambiguos.
+        private static int PsAliasKind(string name)
+        {
+            switch (name)
+            {
+                case "f": return PsFile;
+                case "c":
+                case "e":
+                case "ec":
+                case "enc":
+                case "cwa": return PsInline;
+                case "ea":
+                case "w":
+                case "ep":
+                case "ex":
+                case "v":
+                case "o":
+                case "i":
+                case "of":
+                case "if":
+                case "wd":
+                case "config": return PsValue;
+                case "nop":
+                case "nol":
+                case "noe":
+                case "noni":
+                case "l": return PsSwitch;
+            }
+            return -1;
         }
 
-        private static readonly string[] PowerShellValueParameters =
+        /// <summary>
+        /// Clase de un parámetro de PowerShell (sin el guion): alias conocido, nombre exacto o
+        /// prefijo. Un prefijo ambiguo cuenta como en línea si alguno de los candidatos lo es
+        /// (prudente: se avisa), si no, como con valor si alguno lo lleva. Desconocido: interruptor.
+        /// </summary>
+        private static int PowerShellParameterKind(string name)
         {
-            "-windowstyle", "-executionpolicy", "-ep", "-version", "-psconsolefile", "-inputformat",
-            "-outputformat", "-configurationname", "-workingdirectory", "-wd", "-settingsfile", "-custompipename"
-        };
+            int alias = PsAliasKind(name);
+            if (alias >= 0) return alias;
+            bool inline = false, value = false, file = false;
+            int matches = 0;
+            for (int p = 0; p < PsNames.Length; p++)
+            {
+                if (PsNames[p] == name) return PsKinds[p];
+                if (name.Length > 0 && PsNames[p].StartsWith(name))
+                {
+                    matches++;
+                    if (PsKinds[p] == PsInline) inline = true;
+                    else if (PsKinds[p] == PsValue) value = true;
+                    else if (PsKinds[p] == PsFile) file = true;
+                }
+            }
+            if (matches == 0) return PsSwitch;
+            if (inline) return PsInline;
+            if (matches == 1 && file) return PsFile;
+            if (value) return PsValue;
+            return PsSwitch;
+        }
 
         private static void ResolvePowerShell(LaunchTarget target, string args, bool isPwsh)
         {
@@ -365,29 +435,33 @@ namespace ClamGuard
                 if (lower.StartsWith("/")) lower = "-" + lower.Substring(1);
                 if (lower.StartsWith("-"))
                 {
-                    if (lower == "-f" || IsPrefixOf(lower, "-file", 3))
-                    {
-                        if (i + 1 < tokens.Count) target.Payload = tokens[i + 1];
-                        return;
-                    }
-                    if (lower == "-e" || lower == "-ec" || IsPrefixOf(lower, "-encodedcommand", 2)
-                        || lower == "-c" || IsPrefixOf(lower, "-command", 3)
-                        || lower == "-")
+                    if (lower == "-")
                     {
                         target.InlineOnly = true;
                         return;
                     }
-                    bool takesValue = false;
-                    for (int p = 0; p < PowerShellValueParameters.Length; p++)
+                    // -Name:valor
+                    string name = lower.Substring(1);
+                    int colon = name.IndexOf(':');
+                    string inlineValue = null;
+                    if (colon >= 0)
                     {
-                        if (lower == PowerShellValueParameters[p]
-                            || (lower.Length >= 3 && IsPrefixOf(lower, PowerShellValueParameters[p], 3) && lower != "-e"))
-                        {
-                            takesValue = true;
-                            break;
-                        }
+                        inlineValue = t.Substring(colon + 2);
+                        name = name.Substring(0, colon);
                     }
-                    if (takesValue) i++;
+                    int kind = PowerShellParameterKind(name);
+                    if (kind == PsFile)
+                    {
+                        if (!string.IsNullOrEmpty(inlineValue)) target.Payload = inlineValue;
+                        else if (i + 1 < tokens.Count) target.Payload = tokens[i + 1];
+                        return;
+                    }
+                    if (kind == PsInline)
+                    {
+                        target.InlineOnly = true;
+                        return;
+                    }
+                    if (kind == PsValue && inlineValue == null) i++;
                     continue;
                 }
                 // Primer argumento suelto: en pwsh es -File; en powershell.exe, -Command.
@@ -486,10 +560,46 @@ namespace ClamGuard
     }
 
     /// <summary>
+    /// Una parte del arranque que no se pudo leer en la última lectura. Sus entradas
+    /// guardadas se conservan tal cual: ni se dan por quitadas ni se avisan.
+    /// </summary>
+    public sealed class StartupReadFailure
+    {
+        public StartupLocation Location;
+        public string Scope;
+        /// <summary>
+        /// null o vacío: toda la ubicación de ese scope. Si no, el nombre de la entrada (también
+        /// cubre «nombre#2»...) o, si acaba en «\», una carpeta de tareas entera.
+        /// </summary>
+        public string Name;
+
+        public StartupReadFailure() { }
+
+        public StartupReadFailure(StartupLocation location, string scope, string name)
+        {
+            Location = location;
+            Scope = scope;
+            Name = name;
+        }
+
+        /// <summary>Indica si la entrada (ubicación, scope, nombre) queda cubierta por este fallo.</summary>
+        public bool Covers(StartupLocation location, string scope, string name)
+        {
+            if (location != Location) return false;
+            if (!string.Equals(scope ?? "", Scope ?? "", StringComparison.OrdinalIgnoreCase)) return false;
+            if (string.IsNullOrEmpty(Name)) return true;
+            string n = name ?? "";
+            if (string.Equals(n, Name, StringComparison.OrdinalIgnoreCase)) return true;
+            if (n.StartsWith(Name + "#", StringComparison.OrdinalIgnoreCase)) return true;
+            return Name.EndsWith("\\") && n.StartsWith(Name, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>
     /// Lee las entradas reales del arranque: Run y RunOnce de HKLM (64 y 32 bits) y de
     /// cada HKU\&lt;SID&gt; cargado de usuarios reales, carpetas de Inicio, tareas
     /// programadas y servicios. Cada ubicación se lee por separado: un fallo en una no
-    /// impide leer las demás.
+    /// impide leer las demás, y queda en <see cref="LastFailures"/>.
     /// </summary>
     public sealed class SystemStartupSource : IStartupSource
     {
@@ -500,65 +610,92 @@ namespace ClamGuard
         private const int MaxTaskFiles = 20000;
 
         private List<string> _lastScopes = new List<string>();
+        private List<StartupReadFailure> _lastFailures = new List<StartupReadFailure>();
 
         /// <summary>Scopes leídos en la última lectura, también los que no tienen entradas.</summary>
         public IList<string> LastScopes { get { return _lastScopes; } }
+
+        /// <summary>Lo que no se pudo leer en la última lectura (para StartupBaseline.Diff).</summary>
+        public IList<StartupReadFailure> LastFailures { get { return _lastFailures; } }
 
         public IList<StartupEntry> Read()
         {
             List<StartupEntry> list = new List<StartupEntry>();
             List<string> scopes = new List<string>();
+            List<StartupReadFailure> failures = new List<StartupReadFailure>();
 
-            ReadMachineRun(list, scopes, RegistryView.Registry64, "HKLM64");
-            if (Environment.Is64BitOperatingSystem) ReadMachineRun(list, scopes, RegistryView.Registry32, "HKLM32");
-            ReadUserRun(list, scopes);
-            ReadStartupFolders(list, scopes);
-            Guard("tareas programadas", delegate { ReadTasks(list); });
-            Guard("servicios", delegate { ReadServices(list); });
+            ReadMachineRun(list, scopes, failures, RegistryView.Registry64, "HKLM64");
+            if (Environment.Is64BitOperatingSystem) ReadMachineRun(list, scopes, failures, RegistryView.Registry32, "HKLM32");
+            ReadUserRun(list, scopes, failures);
+            ReadStartupFolders(list, scopes, failures);
+            if (!Guard("tareas programadas", delegate { ReadTasks(list, failures); }))
+                failures.Add(new StartupReadFailure(StartupLocation.ScheduledTask, SystemScope, null));
+            if (!Guard("servicios", delegate { ReadServices(list, failures); }))
+                failures.Add(new StartupReadFailure(StartupLocation.Service, SystemScope, null));
             scopes.Add(SystemScope);
 
             _lastScopes = scopes;
+            _lastFailures = failures;
             return list;
         }
 
-        private static void Guard(string what, Action action)
+        private static bool Guard(string what, Action action)
         {
-            try { action(); }
-            catch (Exception ex) { AppLog.Warn("Arranque: no se pudieron leer " + what + ": " + ex.Message); }
+            try
+            {
+                action();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Arranque: no se pudieron leer " + what + ": " + ex.Message);
+                return false;
+            }
         }
 
-        private static void ReadMachineRun(List<StartupEntry> list, List<string> scopes, RegistryView view, string scope)
+        private static void ReadMachineRun(List<StartupEntry> list, List<string> scopes, List<StartupReadFailure> failures, RegistryView view, string scope)
         {
-            Guard("las claves Run de " + scope, delegate
+            bool ok = Guard("las claves Run de " + scope, delegate
             {
                 using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view))
                 {
-                    ReadRunKey(list, hklm, RunPath, StartupLocation.RunKey, scope, @"HKEY_LOCAL_MACHINE\" + RunPath);
-                    ReadRunKey(list, hklm, RunOncePath, StartupLocation.RunOnceKey, scope, @"HKEY_LOCAL_MACHINE\" + RunOncePath);
+                    ReadRunKeyGuarded(list, failures, hklm, RunPath, StartupLocation.RunKey, scope, @"HKEY_LOCAL_MACHINE\" + RunPath);
+                    ReadRunKeyGuarded(list, failures, hklm, RunOncePath, StartupLocation.RunOnceKey, scope, @"HKEY_LOCAL_MACHINE\" + RunOncePath);
                 }
-                scopes.Add(scope);
             });
+            if (!ok)
+            {
+                failures.Add(new StartupReadFailure(StartupLocation.RunKey, scope, null));
+                failures.Add(new StartupReadFailure(StartupLocation.RunOnceKey, scope, null));
+            }
+            scopes.Add(scope);
         }
 
-        private static void ReadUserRun(List<StartupEntry> list, List<string> scopes)
+        private static void ReadUserRun(List<StartupEntry> list, List<string> scopes, List<StartupReadFailure> failures)
         {
+            // Un SID que falla no se da como leído: sus entradas guardadas se conservan.
             Guard("las claves Run de los usuarios", delegate
             {
                 foreach (string sid in Registry.Users.GetSubKeyNames())
                 {
                     if (!IsRealUserSid(sid)) continue;
                     string s = sid;
-                    Guard("las claves Run de " + s, delegate
+                    bool ok = Guard("las claves Run de " + s, delegate
                     {
                         using (RegistryKey hive = Registry.Users.OpenSubKey(s))
                         {
                             if (hive == null) return;
                             string prefix = @"HKEY_USERS\" + s + @"\";
-                            ReadRunKey(list, hive, RunPath, StartupLocation.RunKey, s, prefix + RunPath);
-                            ReadRunKey(list, hive, RunOncePath, StartupLocation.RunOnceKey, s, prefix + RunOncePath);
+                            ReadRunKeyGuarded(list, failures, hive, RunPath, StartupLocation.RunKey, s, prefix + RunPath);
+                            ReadRunKeyGuarded(list, failures, hive, RunOncePath, StartupLocation.RunOnceKey, s, prefix + RunOncePath);
                         }
                         scopes.Add(s);
                     });
+                    if (!ok)
+                    {
+                        failures.Add(new StartupReadFailure(StartupLocation.RunKey, s, null));
+                        failures.Add(new StartupReadFailure(StartupLocation.RunOnceKey, s, null));
+                    }
                 }
             });
         }
@@ -569,6 +706,16 @@ namespace ClamGuard
             return !string.IsNullOrEmpty(sid)
                 && sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase)
                 && !sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void ReadRunKeyGuarded(List<StartupEntry> list, List<StartupReadFailure> failures, RegistryKey root, string path, StartupLocation location, string scope, string source)
+        {
+            // Se lee a una lista aparte: si falla a medias no queda nada parcial.
+            List<StartupEntry> part = new List<StartupEntry>();
+            if (Guard(source + " (" + scope + ")", delegate { ReadRunKey(part, root, path, location, scope, source); }))
+                list.AddRange(part);
+            else
+                failures.Add(new StartupReadFailure(location, scope, null));
         }
 
         private static void ReadRunKey(List<StartupEntry> list, RegistryKey root, string path, StartupLocation location, string scope, string source)
@@ -597,14 +744,18 @@ namespace ClamGuard
             return e;
         }
 
-        private static void ReadStartupFolders(List<StartupEntry> list, List<string> scopes)
+        private static void ReadStartupFolders(List<StartupEntry> list, List<string> scopes, List<StartupReadFailure> failures)
         {
-            Guard("la carpeta de Inicio común", delegate
+            List<StartupEntry> common = new List<StartupEntry>();
+            bool commonOk = Guard("la carpeta de Inicio común", delegate
             {
-                string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup);
-                ReadStartupFolder(list, common, "Common");
-                scopes.Add("Common");
+                ReadStartupFolder(common, Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup), "Common");
             });
+            if (commonOk) list.AddRange(common);
+            else failures.Add(new StartupReadFailure(StartupLocation.StartupFolder, "Common", null));
+            scopes.Add("Common");
+
+            // Un perfil que falla no se da como leído: sus entradas guardadas se conservan.
             Guard("las carpetas de Inicio de los usuarios", delegate
             {
                 using (RegistryKey profiles = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"))
@@ -622,12 +773,15 @@ namespace ClamGuard
                         profile = Environment.ExpandEnvironmentVariables(profile);
                         string folder = Path.Combine(profile, UserStartupRelative);
                         string scope = profile;
-                        Guard("la carpeta de Inicio de " + profile, delegate
+                        List<StartupEntry> part = new List<StartupEntry>();
+                        bool ok = Guard("la carpeta de Inicio de " + profile, delegate
                         {
                             if (!Directory.Exists(profile)) return;
-                            ReadStartupFolder(list, folder, scope);
+                            ReadStartupFolder(part, folder, scope);
                             scopes.Add(scope);
                         });
+                        if (ok) list.AddRange(part);
+                        else failures.Add(new StartupReadFailure(StartupLocation.StartupFolder, scope, null));
                     }
                 }
             });
@@ -681,40 +835,66 @@ namespace ClamGuard
             }
         }
 
-        private static void ReadTasks(List<StartupEntry> list)
+        private static void ReadTasks(List<StartupEntry> list, List<StartupReadFailure> failures)
         {
             string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"System32\Tasks");
             if (!Directory.Exists(root)) return;
             Stack<string> pending = new Stack<string>();
             pending.Push(root);
             int files = 0;
-            while (pending.Count > 0 && files < MaxTaskFiles)
+            while (pending.Count > 0)
             {
                 string dir = pending.Pop();
+                string relDir = dir.Length > root.Length ? dir.Substring(root.Length).TrimStart('\\') + "\\" : null;
+                string[] subs, dirFiles;
                 try
                 {
-                    foreach (string sub in Directory.GetDirectories(dir))
-                    {
-                        // Sin seguir uniones ni enlaces.
-                        if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) == 0) pending.Push(sub);
-                    }
-                    foreach (string file in Directory.GetFiles(dir))
-                    {
-                        if (++files > MaxTaskFiles) break;
-                        IList<string> commands;
-                        try { commands = ParseTaskXml(File.ReadAllText(file)); }
-                        catch { continue; }
-                        string name = file.Substring(root.Length).TrimStart('\\');
-                        for (int i = 0; i < commands.Count; i++)
-                        {
-                            string entryName = i == 0 ? name : name + "#" + (i + 1).ToString();
-                            list.Add(NewEntry(StartupLocation.ScheduledTask, SystemScope, entryName, commands[i], file));
-                        }
-                    }
+                    subs = Directory.GetDirectories(dir);
+                    dirFiles = Directory.GetFiles(dir);
                 }
                 catch (Exception ex)
                 {
                     AppLog.Warn("Arranque: no se pudo leer " + dir + ": " + ex.Message);
+                    failures.Add(new StartupReadFailure(StartupLocation.ScheduledTask, SystemScope, relDir));
+                    continue;
+                }
+                foreach (string sub in subs)
+                {
+                    // Sin seguir uniones ni enlaces.
+                    try
+                    {
+                        if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) == 0) pending.Push(sub);
+                    }
+                    catch
+                    {
+                        failures.Add(new StartupReadFailure(StartupLocation.ScheduledTask, SystemScope,
+                            sub.Substring(root.Length).TrimStart('\\') + "\\"));
+                    }
+                }
+                foreach (string file in dirFiles)
+                {
+                    string name = file.Substring(root.Length).TrimStart('\\');
+                    if (++files > MaxTaskFiles)
+                    {
+                        // Demasiadas tareas: lo que no se ha leído no se da por quitado.
+                        failures.Add(new StartupReadFailure(StartupLocation.ScheduledTask, SystemScope, null));
+                        return;
+                    }
+                    IList<string> commands;
+                    bool valid;
+                    try { commands = ParseTaskXml(File.ReadAllText(file), out valid); }
+                    catch { valid = false; commands = null; }
+                    if (!valid)
+                    {
+                        // Archivo bloqueado o a medio escribir por el Programador de tareas.
+                        failures.Add(new StartupReadFailure(StartupLocation.ScheduledTask, SystemScope, name));
+                        continue;
+                    }
+                    for (int i = 0; i < commands.Count; i++)
+                    {
+                        string entryName = i == 0 ? name : name + "#" + (i + 1).ToString();
+                        list.Add(NewEntry(StartupLocation.ScheduledTask, SystemScope, entryName, commands[i], file));
+                    }
                 }
             }
         }
@@ -726,7 +906,14 @@ namespace ClamGuard
         /// </summary>
         public static IList<string> ParseTaskXml(string xml)
         {
+            bool valid;
+            return ParseTaskXml(xml, out valid);
+        }
+
+        private static IList<string> ParseTaskXml(string xml, out bool valid)
+        {
             List<string> result = new List<string>();
+            valid = false;
             if (string.IsNullOrEmpty(xml)) return result;
             try
             {
@@ -742,16 +929,19 @@ namespace ClamGuard
                     doc.Load(reader);
                 }
                 XmlNodeList execs = doc.SelectNodes("//*[local-name()='Actions']/*[local-name()='Exec']");
-                if (execs == null) return result;
-                foreach (XmlNode exec in execs)
+                if (execs != null)
                 {
-                    string command = ChildText(exec, "Command");
-                    if (string.IsNullOrEmpty(command)) continue;
-                    string arguments = ChildText(exec, "Arguments");
-                    if (command.IndexOf(' ') >= 0 && !command.StartsWith("\"")) command = "\"" + command + "\"";
-                    if (!string.IsNullOrEmpty(arguments)) command += " " + arguments;
-                    result.Add(command);
+                    foreach (XmlNode exec in execs)
+                    {
+                        string command = ChildText(exec, "Command");
+                        if (string.IsNullOrEmpty(command)) continue;
+                        string arguments = ChildText(exec, "Arguments");
+                        if (command.IndexOf(' ') >= 0 && !command.StartsWith("\"")) command = "\"" + command + "\"";
+                        if (!string.IsNullOrEmpty(arguments)) command += " " + arguments;
+                        result.Add(command);
+                    }
                 }
+                valid = true;
             }
             catch
             {
@@ -770,12 +960,12 @@ namespace ClamGuard
             return null;
         }
 
-        private static void ReadServices(List<StartupEntry> list)
+        private static void ReadServices(List<StartupEntry> list, List<StartupReadFailure> failures)
         {
             const string servicesPath = @"SYSTEM\CurrentControlSet\Services";
             using (RegistryKey services = Registry.LocalMachine.OpenSubKey(servicesPath))
             {
-                if (services == null) return;
+                if (services == null) throw new IOException("no se puede abrir " + servicesPath);
                 foreach (string name in services.GetSubKeyNames())
                 {
                     try
@@ -791,7 +981,8 @@ namespace ClamGuard
                     }
                     catch
                     {
-                        // Clave sin permiso de lectura: se salta.
+                        // Clave sin permiso de lectura: su entrada guardada se conserva.
+                        failures.Add(new StartupReadFailure(StartupLocation.Service, SystemScope, name));
                     }
                 }
             }
@@ -818,6 +1009,16 @@ namespace ClamGuard
         [DataMember(Order = 1)] public int Version;
         [DataMember(Order = 2)] public List<string> Scopes;
         [DataMember(Order = 3)] public List<Record> Entries;
+        /// <summary>
+        /// Partes que no se pudieron leer al tomar la foto inicial: cuando por fin se leen,
+        /// sus entradas se incorporan en silencio en lugar de avisar.
+        /// </summary>
+        [DataMember(Order = 4)] public List<StartupReadFailure> Unread;
+
+        private List<string> _lastNewScopes = new List<string>();
+
+        /// <summary>Scopes incorporados en silencio en la última comparación (para saber cuáles son nuevos).</summary>
+        public IList<string> LastNewScopes { get { return _lastNewScopes ?? new List<string>(); } }
 
         // Sin archivo válido: la próxima comparación toma la foto en silencio.
         private bool _fresh;
@@ -835,6 +1036,7 @@ namespace ClamGuard
             Version = 1;
             Scopes = new List<string>();
             Entries = new List<Record>();
+            Unread = new List<StartupReadFailure>();
             _fresh = true;
         }
 
@@ -860,6 +1062,7 @@ namespace ClamGuard
                         if (b != null && b.Entries != null)
                         {
                             if (b.Scopes == null) b.Scopes = new List<string>();
+                            if (b.Unread == null) b.Unread = new List<StartupReadFailure>();
                             b.Entries.RemoveAll(delegate (Record r) { return r == null || r.Key == null; });
                             b._fresh = false;
                             return b;
@@ -886,7 +1089,7 @@ namespace ClamGuard
         /// </summary>
         public IList<StartupEntry> Diff(IList<StartupEntry> current, out bool firstRunForScope)
         {
-            return Diff(current, null, out firstRunForScope);
+            return Diff(current, null, null, out firstRunForScope);
         }
 
         /// <summary>
@@ -896,12 +1099,38 @@ namespace ClamGuard
         /// </summary>
         public IList<StartupEntry> Diff(IList<StartupEntry> current, IList<string> presentScopes, out bool firstRunForScope)
         {
+            return Diff(current, presentScopes, null, out firstRunForScope);
+        }
+
+        /// <summary>
+        /// Comparación completa. <paramref name="failures"/> (SystemStartupSource.LastFailures)
+        /// son las partes que no se pudieron leer: sus entradas guardadas se conservan sin
+        /// cambios y no se avisa nada de ellas. <paramref name="firstRunForScope"/> indica que
+        /// algo se incorporó en silencio; <see cref="LastNewScopes"/> dice qué scopes.
+        /// </summary>
+        public IList<StartupEntry> Diff(IList<StartupEntry> current, IList<string> presentScopes,
+            IList<StartupReadFailure> failures, out bool firstRunForScope)
+        {
             List<StartupEntry> changed = new List<StartupEntry>();
+            List<string> newScopes = new List<string>();
             if (Scopes == null) Scopes = new List<string>();
             if (Entries == null) Entries = new List<Record>();
+            if (Unread == null) Unread = new List<StartupReadFailure>();
             if (current == null) current = new List<StartupEntry>();
+            List<StartupReadFailure> failed = new List<StartupReadFailure>();
+            if (failures != null) foreach (StartupReadFailure f in failures) if (f != null) failed.Add(f);
             bool fresh = _fresh;
             firstRunForScope = fresh;
+
+            // Partes sin leer en la foto inicial que ahora sí se leen: se incorporan en silencio.
+            List<StartupReadFailure> nowReadable = new List<StartupReadFailure>();
+            List<StartupReadFailure> stillUnread = new List<StartupReadFailure>();
+            foreach (StartupReadFailure u in Unread)
+            {
+                if (u == null) continue;
+                if (failed.Exists(delegate (StartupReadFailure f) { return SameArea(f, u); })) stillUnread.Add(u);
+                else nowReadable.Add(u);
+            }
 
             HashSet<string> known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string s in Scopes) if (s != null) known.Add(s);
@@ -918,34 +1147,79 @@ namespace ClamGuard
             foreach (StartupEntry e in current)
             {
                 if (e == null) continue;
+                // Lo que no se pudo leer entero no cuenta: se conserva lo guardado.
+                if (!fresh && Covered(failed, e.Location, e.Scope, e.Name)) continue;
                 string scope = e.Scope ?? "";
                 Record rec = new Record();
                 rec.Key = KeyOf(e);
                 rec.Scope = scope;
                 rec.Target = TargetOf(e.Command);
                 bool scopeIsNew = !known.Contains(scope) && !IsMachineScope(scope);
-                if (scopeIsNew) firstRunForScope = true;
+                bool pendingFirstRun = Covered(nowReadable, e.Location, e.Scope, e.Name);
+                if (scopeIsNew || pendingFirstRun) firstRunForScope = true;
+                if (scopeIsNew && !newScopes.Contains(scope)) newScopes.Add(scope);
                 Record prev;
                 bool seen = old.TryGetValue(rec.Key, out prev) && prev.Target == rec.Target;
-                if (!seen && !fresh && !scopeIsNew && !now.ContainsKey(rec.Key)) changed.Add(e);
+                if (!seen && !fresh && !scopeIsNew && !pendingFirstRun && !now.ContainsKey(rec.Key)) changed.Add(e);
                 now[rec.Key] = rec;
             }
             foreach (string s in present)
             {
-                if (!known.Contains(s) && !IsMachineScope(s)) firstRunForScope = true;
+                if (!known.Contains(s) && !IsMachineScope(s))
+                {
+                    firstRunForScope = true;
+                    if (!newScopes.Contains(s)) newScopes.Add(s);
+                }
             }
 
-            // Lo de los scopes leídos se sustituye; lo de los que no están (un SID descargado) se conserva.
+            // Lo de los scopes leídos se sustituye; se conserva lo de los que no están (un SID
+            // descargado) y lo de las partes que no se pudieron leer.
             List<Record> merged = new List<Record>();
             foreach (Record r in Entries)
             {
-                if (!present.Contains(r.Scope ?? "") && !IsMachineScope(r.Scope) && !now.ContainsKey(r.Key)) merged.Add(r);
+                if (now.ContainsKey(r.Key)) continue;
+                bool keep = !present.Contains(r.Scope ?? "") && !IsMachineScope(r.Scope);
+                if (!keep && !fresh) keep = RecordCovered(failed, r);
+                if (keep) merged.Add(r);
             }
             merged.AddRange(now.Values);
             Entries = merged;
             foreach (string s in present) if (!known.Contains(s)) { Scopes.Add(s); known.Add(s); }
+
+            // En la foto inicial, lo que falló queda pendiente de incorporar en silencio.
+            if (fresh)
+            {
+                foreach (StartupReadFailure f in failed)
+                    if (!stillUnread.Exists(delegate (StartupReadFailure u) { return SameArea(f, u); })) stillUnread.Add(f);
+            }
+            Unread = stillUnread;
+            _lastNewScopes = newScopes;
             _fresh = false;
             return changed;
+        }
+
+        private static bool SameArea(StartupReadFailure a, StartupReadFailure b)
+        {
+            return a.Location == b.Location
+                && string.Equals(a.Scope ?? "", b.Scope ?? "", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(a.Name ?? "", b.Name ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool Covered(List<StartupReadFailure> areas, StartupLocation location, string scope, string name)
+        {
+            for (int i = 0; i < areas.Count; i++)
+                if (areas[i].Covers(location, scope, name)) return true;
+            return false;
+        }
+
+        /// <summary>La clave de un registro es «ubicación|scope|nombre».</summary>
+        private static bool RecordCovered(List<StartupReadFailure> areas, Record r)
+        {
+            if (areas.Count == 0 || r.Key == null) return false;
+            string[] parts = r.Key.Split(new char[] { '|' }, 3);
+            int loc;
+            if (parts.Length < 3 || !int.TryParse(parts[0], out loc)) return false;
+            return Covered(areas, (StartupLocation)loc, parts[1], parts[2]);
         }
 
         private static string KeyOf(StartupEntry e)
