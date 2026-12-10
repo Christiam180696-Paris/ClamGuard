@@ -1091,6 +1091,12 @@ namespace ClamGuard
         /// <summary>Corte de los procesos del archivo detectado (sustituible en las pruebas).</summary>
         public static Func<string, string, KillReport> StopProcesses = ProcessTerminator.StopForDetection;
 
+        /// <summary>
+        /// Corte confirmado por el usuario, para el reintento de un pendiente que eligió en el
+        /// análisis manual (sustituible en las pruebas).
+        /// </summary>
+        public static Func<string, string, KillReport> StopConfirmedProcesses = ProcessTerminator.StopConfirmed;
+
         /// <summary>Cuarentena con nota (sustituible en las pruebas; null = la real).</summary>
         public static Func<string, string, string, QuarantineResult> Quarantine = QuarantineStore.QuarantineFile;
 
@@ -1163,6 +1169,17 @@ namespace ClamGuard
         public static ThreatActionOutcome DeleteOrPend(string path, string signature, string note,
             Action<LogLevel, string> log)
         {
+            return DeleteOrPend(path, signature, note, log, false);
+        }
+
+        /// <summary>
+        /// Igual que la anterior; con <paramref name="userChose"/> (Borrar en el análisis manual)
+        /// el pendiente guarda la elección y la confirmación, y el reintento borra y corta como
+        /// eligió el usuario.
+        /// </summary>
+        public static ThreatActionOutcome DeleteOrPend(string path, string signature, string note,
+            Action<LogLevel, string> log, bool userChose)
+        {
             bool inUse;
             string error;
             bool deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, out inUse, out error);
@@ -1183,7 +1200,8 @@ namespace ClamGuard
             }
             if (inUse)
             {
-                PendingQuarantine.Add(path, signature);
+                if (userChose) PendingQuarantine.Add(path, signature, PendingItem.ActionDelete, true);
+                else PendingQuarantine.Add(path, signature);
                 ThreatHistory.Add(FullPath(path), signature ?? string.Empty, ThreatHistory.WithNote(ActionPendingDelete, note), string.Empty);
                 // Error: la vigilancia del arranque lo anota como «en uso». Lo borra el
                 // servicio al arrancar (PendingQuarantine), con la ruta verificada.
@@ -1202,6 +1220,16 @@ namespace ClamGuard
         /// </summary>
         public static ThreatActionOutcome QuarantineOrPend(string path, string signature, string note,
             Action<LogLevel, string> log)
+        {
+            return QuarantineOrPend(path, signature, note, log, false);
+        }
+
+        /// <summary>
+        /// Igual que la anterior; con <paramref name="userChose"/> (Cuarentena en el análisis
+        /// manual) el pendiente guarda la elección y la confirmación.
+        /// </summary>
+        public static ThreatActionOutcome QuarantineOrPend(string path, string signature, string note,
+            Action<LogLevel, string> log, bool userChose)
         {
             Func<string, string, string, QuarantineResult> quarantine = QuarantineAction();
             QuarantineResult result = quarantine(path, signature, note);
@@ -1222,7 +1250,8 @@ namespace ClamGuard
             }
             if (result.InUse)
             {
-                PendingQuarantine.Add(path, signature);
+                if (userChose) PendingQuarantine.Add(path, signature, PendingItem.ActionQuarantine, true);
+                else PendingQuarantine.Add(path, signature);
                 ThreatHistory.Add(FullPath(path), signature ?? string.Empty, ThreatHistory.WithNote(ActionPendingQuarantine, note),
                     result.Entry == null ? string.Empty : result.Entry.Sha256);
                 // Error: la vigilancia del arranque lo anota como «en uso».
@@ -1240,13 +1269,34 @@ namespace ClamGuard
         /// </summary>
         public static bool RetryPending(AppSettings settings, string path, string signature)
         {
+            PendingItem item = new PendingItem();
+            item.Path = path;
+            item.Signature = signature;
+            return RetryPending(settings, item);
+        }
+
+        /// <summary>
+        /// Igual que la anterior, con la elección guardada: si el usuario eligió Borrar o
+        /// Cuarentena se hace eso (aunque la política diga otra cosa o sea heurística) y, si lo
+        /// confirmó, se corta como él eligió (también una heurística firmada). Sin elección se
+        /// sigue la política de los ajustes.
+        /// </summary>
+        public static bool RetryPending(AppSettings settings, PendingItem item)
+        {
+            if (item == null) return true;
+            string path = item.Path;
+            string signature = item.Signature;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return true;
             if (settings == null) settings = AppSettings.Load();
             if (DefenderPaths.IsDefenderPath(path) || settings.IsUserExcluded(path)) return true;
             string allowedHash;
             if (AllowList.IsAllowed(path, out allowedHash)) return true;
-            string note = StopFor(path, signature, AppLog.Write);
-            if (settings.IsDeletePolicy && !IsHeuristic(signature))
+            string note = StopFor(path, signature, AppLog.Write, item.UserConfirmed);
+            bool delete;
+            if (item.Action == PendingItem.ActionDelete) delete = true;
+            else if (item.Action == PendingItem.ActionQuarantine) delete = false;
+            else delete = settings.IsDeletePolicy && !IsHeuristic(signature);
+            if (delete)
             {
                 bool inUse;
                 string error;
@@ -1263,7 +1313,12 @@ namespace ClamGuard
         // Corta los procesos del archivo; nunca lanza. Devuelve la nota para el historial.
         private static string StopFor(string path, string signature, Action<LogLevel, string> log)
         {
-            Func<string, string, KillReport> stop = StopProcesses;
+            return StopFor(path, signature, log, false);
+        }
+
+        private static string StopFor(string path, string signature, Action<LogLevel, string> log, bool userConfirmed)
+        {
+            Func<string, string, KillReport> stop = userConfirmed ? StopConfirmedProcesses : StopProcesses;
             if (stop == null) return string.Empty;
             try
             {

@@ -52,6 +52,21 @@ namespace ClamGuard
             IProgress<ScanProgress> progress,
             Action<LogLevel, string> log)
         {
+            return Scan(settings, targets, token, progress, log, null);
+        }
+
+        /// <summary>
+        /// Igual que la anterior; <paramref name="onThreat"/> recibe cada amenaza en cuanto el
+        /// motor la encuentra (en el hilo que lee su salida: debe volver enseguida).
+        /// </summary>
+        public static ScanResult Scan(
+            AppSettings settings,
+            IList<string> targets,
+            CancellationToken token,
+            IProgress<ScanProgress> progress,
+            Action<LogLevel, string> log,
+            Action<ScanThreat> onThreat)
+        {
             ScanResult result = new ScanResult();
             Stopwatch watch = Stopwatch.StartNew();
             string listPath = null;
@@ -114,7 +129,7 @@ namespace ClamGuard
                 if (useDaemon)
                 {
                     ScanResult daemonResult = RunEngine(settings, dir, true, listPath, list.Total,
-                        token, progress, log);
+                        token, progress, log, onThreat);
                     if (!daemonResult.Canceled && !daemonResult.Failed &&
                         daemonResult.FilesScanned == 0 && daemonResult.Threats.Count == 0)
                     {
@@ -138,7 +153,7 @@ namespace ClamGuard
                     return result;
                 }
 
-                result = RunEngine(settings, dir, false, listPath, list.Total, token, progress, log);
+                result = RunEngine(settings, dir, false, listPath, list.Total, token, progress, log, onThreat);
                 result.SkippedFiles = list.Skipped;
                 result.Duration = watch.Elapsed;
                 return result;
@@ -168,7 +183,8 @@ namespace ClamGuard
             long totalFiles,
             CancellationToken token,
             IProgress<ScanProgress> progress,
-            Action<LogLevel, string> log)
+            Action<LogLevel, string> log,
+            Action<ScanThreat> onThreat)
         {
             ScanResult result = new ScanResult();
             Stopwatch watch = Stopwatch.StartNew();
@@ -204,6 +220,7 @@ namespace ClamGuard
             }
 
             ScanState state = new ScanState(result, progress, log, engine, totalFiles);
+            state.OnThreat = onThreat;
             state.ReportProgress();
             Dictionary<string, string> env = new Dictionary<string, string>();
             env["TMP"] = AppPaths.TempDir;
@@ -466,8 +483,21 @@ namespace ClamGuard
             return false;
         }
 
+        /// <summary>
+        /// Intérprete de la salida del motor, línea a línea (el mismo del análisis). Sirve a las
+        /// pruebas como analizador falso: cada línea FOUND llega a <paramref name="onThreat"/>.
+        /// </summary>
+        public static Action<string, bool> CreateLineHandler(ScanResult result, Action<ScanThreat> onThreat)
+        {
+            ScanState state = new ScanState(result, null, null, "prueba", 0);
+            state.OnThreat = onThreat;
+            return state.HandleLine;
+        }
+
         private sealed class ScanState
         {
+            // Cada amenaza en cuanto aparece (fuera del candado).
+            public Action<ScanThreat> OnThreat;
             private readonly ScanResult _result;
             private readonly IProgress<ScanProgress> _progress;
             private readonly Action<LogLevel, string> _log;
@@ -498,6 +528,7 @@ namespace ClamGuard
                 if (line.Length == 0) return;
 
                 bool report = false;
+                ScanThreat found = null;
                 try
                 {
                     lock (_sync)
@@ -520,6 +551,7 @@ namespace ClamGuard
                                 threat.Signature = "Desconocido";
                             }
                             _result.Threats.Add(threat);
+                            found = threat;
                             _currentFile = threat.Path;
                             if (_log != null)
                                 _log(LogLevel.Threat, "AMENAZA: " + threat.Path + "  [" + threat.Signature + "]");
@@ -584,6 +616,12 @@ namespace ClamGuard
                 {
                 }
 
+                Action<ScanThreat> onThreat = OnThreat;
+                if (found != null && onThreat != null)
+                {
+                    try { onThreat(found); }
+                    catch (Exception ex) { AppLog.Warn("Aviso de amenaza: " + ex.Message); }
+                }
                 if (report) ReportProgress();
             }
 
@@ -642,13 +680,27 @@ namespace ClamGuard
         /// <summary>
         /// Analiza la memoria de los procesos en ejecución y los módulos que
         /// tienen cargados (opción --memory de clamscan, solo en Windows). No
-        /// termina procesos: las amenazas se muestran para que el usuario decida.
+        /// termina procesos por sí mismo: quien llama corta con el aviso de cada amenaza.
         /// </summary>
         public static ScanResult ScanMemory(
             AppSettings settings,
             CancellationToken token,
             IProgress<ScanProgress> progress,
             Action<LogLevel, string> log)
+        {
+            return ScanMemory(settings, token, progress, log, null);
+        }
+
+        /// <summary>
+        /// Igual que la anterior; clamscan --memory escribe cada amenaza al encontrarla y
+        /// <paramref name="onThreat"/> la recibe en ese momento.
+        /// </summary>
+        public static ScanResult ScanMemory(
+            AppSettings settings,
+            CancellationToken token,
+            IProgress<ScanProgress> progress,
+            Action<LogLevel, string> log,
+            Action<ScanThreat> onThreat)
         {
             ScanResult result = new ScanResult();
             Stopwatch watch = Stopwatch.StartNew();
@@ -671,6 +723,7 @@ namespace ClamGuard
 
                 result.Engine = "clamscan --memory";
                 ScanState state = new ScanState(result, progress, log, result.Engine, 0);
+                state.OnThreat = onThreat;
                 state.ReportProgress();
                 Dictionary<string, string> env = new Dictionary<string, string>();
                 env["TMP"] = AppPaths.TempDir;

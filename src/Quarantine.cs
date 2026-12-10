@@ -848,6 +848,15 @@ namespace ClamGuard
         [DataMember(Order = 1)] public string Path;
         [DataMember(Order = 2)] public string Signature;
         [DataMember(Order = 3)] public string AddedUtc;
+        // Acción elegida por el usuario (ActionDelete o ActionQuarantine). Null en lo
+        // automático y en los archivos antiguos: se sigue la política de los ajustes.
+        [DataMember(Order = 4, EmitDefaultValue = false)] public string Action;
+        // El usuario confirmó la acción (Cuarentena o Borrar en el análisis manual): el
+        // reintento corta también una heurística o PUA firmada.
+        [DataMember(Order = 5, EmitDefaultValue = false)] public bool UserConfirmed;
+
+        public const string ActionDelete = "delete";
+        public const string ActionQuarantine = "quarantine";
     }
 
     /// <summary>
@@ -867,8 +876,17 @@ namespace ClamGuard
             get { return System.IO.Path.Combine(AppPaths.DataDir, "pending-quarantine.json"); }
         }
 
-        /// <summary>Apunta el archivo (una sola vez por ruta).</summary>
+        /// <summary>Apunta el archivo (una sola vez por ruta), sin acción elegida.</summary>
         public static void Add(string path, string signature)
+        {
+            Add(path, signature, null, false);
+        }
+
+        /// <summary>
+        /// Apunta el archivo (una sola vez por ruta) con la acción que eligió el usuario. Un
+        /// aviso posterior sin acción no borra la elección ya guardada.
+        /// </summary>
+        public static void Add(string path, string signature, string action, bool userConfirmed)
         {
             if (string.IsNullOrEmpty(path)) return;
             string full;
@@ -885,6 +903,11 @@ namespace ClamGuard
                         if (string.Equals(item.Path, full, StringComparison.OrdinalIgnoreCase))
                         {
                             item.Signature = signature;
+                            if (action != null)
+                            {
+                                item.Action = action;
+                                item.UserConfirmed = userConfirmed;
+                            }
                             JsonStore.Save(FilePath, items);
                             return;
                         }
@@ -893,6 +916,8 @@ namespace ClamGuard
                     added.Path = full;
                     added.Signature = signature;
                     added.AddedUtc = AppState.ToUtc(DateTime.UtcNow);
+                    added.Action = action;
+                    added.UserConfirmed = action != null && userConfirmed;
                     items.Add(added);
                     JsonStore.Save(FilePath, items);
                 }
@@ -918,6 +943,15 @@ namespace ClamGuard
         /// </summary>
         public static int RetryAll(Func<string, string, bool> quarantine)
         {
+            if (quarantine == null) return RetryAll((Func<PendingItem, bool>)null);
+            return RetryAll(delegate (PendingItem item) { return quarantine(item.Path, item.Signature); });
+        }
+
+        /// <summary>
+        /// Igual que la anterior, con la entrada completa (acción elegida y confirmación).
+        /// </summary>
+        public static int RetryAll(Func<PendingItem, bool> retry)
+        {
             lock (Sync)
             {
                 List<PendingItem> items = Read();
@@ -928,7 +962,7 @@ namespace ClamGuard
                     bool done;
                     try
                     {
-                        done = !File.Exists(item.Path) || (quarantine != null && quarantine(item.Path, item.Signature));
+                        done = !File.Exists(item.Path) || (retry != null && retry(item));
                     }
                     catch (Exception ex)
                     {

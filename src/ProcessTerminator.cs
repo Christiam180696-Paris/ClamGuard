@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Threading.Tasks;
 
 namespace ClamGuard
 {
@@ -477,6 +478,99 @@ namespace ClamGuard
             else
                 AppLog.Info("Corte por deteccion: proceso detenido, PID " + p.Pid + " (" + p.Image + ")");
             return outcome;
+        }
+    }
+
+    /// <summary>
+    /// Corte por detección del análisis manual mientras el análisis sigue: cada amenaza que
+    /// avisa el analizador se corta en una cola propia (el lector de la salida del motor no
+    /// espera) y una sola vez por ruta. Al terminar, <see cref="Finish"/> espera la cola y corta
+    /// lo que no llegó por aviso. Nunca lanza.
+    /// </summary>
+    public sealed class DetectionStopper
+    {
+        private readonly Func<string, string, KillReport> _stop;
+        private readonly Action<LogLevel, string> _log;
+        private readonly object _sync = new object();
+        private readonly HashSet<string> _handled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _notes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private Task _tail = Task.FromResult(0);
+
+        public DetectionStopper(Func<string, string, KillReport> stop, Action<LogLevel, string> log)
+        {
+            _stop = stop;
+            _log = log;
+        }
+
+        /// <summary>El aviso para <see cref="Scanner.Scan(AppSettings, IList{string}, System.Threading.CancellationToken, IProgress{ScanProgress}, Action{LogLevel, string}, Action{ScanThreat})"/>.</summary>
+        public Action<ScanThreat> AsCallback()
+        {
+            return OnThreat;
+        }
+
+        /// <summary>Pone en cola el corte de la amenaza (vuelve enseguida).</summary>
+        public void OnThreat(ScanThreat threat)
+        {
+            if (threat == null || string.IsNullOrEmpty(threat.Path)) return;
+            // «Límite superado» no es una amenaza (FilterThreats la quita al terminar).
+            if (FileMonitor.IsLimitsExceeded(threat.Signature)) return;
+            string path = threat.Path;
+            string signature = threat.Signature;
+            lock (_sync)
+            {
+                if (!_handled.Add(path)) return;
+                _tail = _tail.ContinueWith(delegate (Task previous) { Cut(path, signature); }, TaskScheduler.Default);
+            }
+        }
+
+        /// <summary>Espera a que la cola de cortes quede vacía. False si no da tiempo.</summary>
+        public bool WaitIdle(TimeSpan timeout)
+        {
+            Task tail;
+            lock (_sync) tail = _tail;
+            try { return tail.Wait(timeout); }
+            catch { return true; }
+        }
+
+        /// <summary>
+        /// Espera los cortes en curso, corta las amenazas del resultado que no se avisaron y
+        /// devuelve la nota de cada ruta.
+        /// </summary>
+        public Dictionary<string, string> Finish(ScanResult result)
+        {
+            Task tail;
+            lock (_sync) tail = _tail;
+            try { tail.Wait(); }
+            catch { }
+            if (result != null)
+            {
+                foreach (ScanThreat threat in result.Threats.ToArray())
+                {
+                    if (threat == null || string.IsNullOrEmpty(threat.Path)) continue;
+                    if (FileMonitor.IsLimitsExceeded(threat.Signature)) continue;
+                    bool pending;
+                    lock (_sync) pending = _handled.Add(threat.Path);
+                    if (pending) Cut(threat.Path, threat.Signature);
+                }
+            }
+            lock (_sync) return new Dictionary<string, string>(_notes, StringComparer.OrdinalIgnoreCase);
+        }
+
+        private void Cut(string path, string signature)
+        {
+            Func<string, string, KillReport> stop = _stop;
+            if (stop == null) return;
+            try
+            {
+                KillReport report = stop(path, signature);
+                string note = report == null || report.Note == null ? string.Empty : report.Note;
+                lock (_sync) _notes[path] = note;
+                if (note.Length > 0 && _log != null) _log(LogLevel.Info, "Corte de procesos (" + path + "): " + note);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Corte de procesos: " + ex.Message);
+            }
         }
     }
 }

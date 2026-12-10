@@ -236,9 +236,9 @@ namespace ClamGuard
             try
             {
                 if (PendingQuarantine.Load().Count == 0) return;
-                int left = PendingQuarantine.RetryAll(delegate (string path, string signature)
+                int left = PendingQuarantine.RetryAll(delegate (PendingItem item)
                 {
-                    return ThreatActions.RetryPending(CurrentSettings, path, signature);
+                    return ThreatActions.RetryPending(CurrentSettings, item);
                 });
                 if (left > 0) AppLog.Warn("Cuarentena pendiente: " + left + " archivo(s) siguen en uso.");
                 else AppLog.Ok("Cuarentena pendiente completada.");

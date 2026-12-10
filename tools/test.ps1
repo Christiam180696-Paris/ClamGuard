@@ -85,6 +85,7 @@ public static class TaSafe
 }
 "@
     [ClamGuard.ThreatActions]::StopProcesses = [TaSafe]::Stop()
+    [ClamGuard.ThreatActions]::StopConfirmedProcesses = [TaSafe]::Stop()
     [ClamGuard.ThreatActions]::Wait = [TaSafe]::Wait()
 } catch {
     Write-Host "  [FAIL] Ganchos seguros de corte y reintento no disponibles: $($_.Exception.Message)" -ForegroundColor Red
@@ -6857,7 +6858,7 @@ public class MsRec
     Check 'En uso: se reintenta una vez tras 2 s por archivo' (($msWaits -join ',') -eq '2,2') ($msWaits -join ',')
     Check 'En uso: queda en pending-quarantine.json' ($pend.Count -eq 1) ("pendientes: " + @([ClamGuard.PendingQuarantine]::Load()).Count)
     $last = if ($c7.Rec.Asked.Count -gt 0) { $c7.Rec.Asked[$c7.Rec.Asked.Count - 1] } else { '' }
-    Check 'En uso: el aviso dice que se pondran en cuarentena al reiniciar' ($last -eq [ClamGuard.ThreatDialog]::QuarantineSummary(0, 2, 0)) $last
+    Check 'En uso: el aviso dice que se pondran en cuarentena al reiniciar' ($last.StartsWith([ClamGuard.ThreatDialog]::QuarantineSummary(0, 2, 0))) $last
 
     # 8. Ingles de los avisos nuevos.
     [ClamGuard.L10n]::Load('en')
@@ -6881,6 +6882,183 @@ public class MsRec
     $pqLeft = Join-Path $env:CLAMGUARD_DATA 'pending-quarantine.json'
     if (Test-Path $pqLeft) { Remove-Item $pqLeft -Force }
     if (Test-Path $msDir) { Remove-Item $msDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Section 'Proteccion: analisis manual, correcciones de la revision'
+$rvDir = Join-Path ([IO.Path]::GetTempPath()) ('ClamGuardTest-rv-' + [Guid]::NewGuid().ToString('N'))
+$rvMf = $null
+$rvHold = $null
+$rvDlg = @()
+$rvTA = [ClamGuard.ThreatActions]
+$rvPQ = [ClamGuard.PendingQuarantine]
+try {
+    New-Item -ItemType Directory -Path $rvDir | Out-Null
+    Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public class RvStops
+{
+    public List<string> Calls = new List<string>();
+    public ClamGuard.KillReport Plain(string path, string signature) { Calls.Add("plain"); ClamGuard.KillReport r = new ClamGuard.KillReport(); r.Note = string.Empty; return r; }
+    public ClamGuard.KillReport Confirmed(string path, string signature) { Calls.Add("confirmed"); ClamGuard.KillReport r = new ClamGuard.KillReport(); r.Note = string.Empty; return r; }
+    public Func<string, string, ClamGuard.KillReport> PlainFunc() { return Plain; }
+    public Func<string, string, ClamGuard.KillReport> ConfirmedFunc() { return Confirmed; }
+}
+"@
+    function New-RvCase([string]$tag) {
+        $dir = Join-Path $rvDir $tag
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $trojan = Join-Path $dir 'trojan.exe'
+        $heur = Join-Path $dir 'heur.exe'
+        [IO.File]::WriteAllText($trojan, 'malo')
+        [IO.File]::WriteAllText($heur, 'dudoso')
+        $rec = New-Object MsRec
+        $rec.Source.Pids[$trojan] = 5001
+        $rec.Source.Pids[$heur] = 5002
+        [void]$rec.Signed.Add($trojan)
+        [void]$rec.Signed.Add($heur)
+        $res = New-Object ClamGuard.ScanResult
+        $t1 = New-Object ClamGuard.ScanThreat; $t1.Path = $trojan; $t1.Signature = 'Win.Trojan.X'
+        $t2 = New-Object ClamGuard.ScanThreat; $t2.Path = $heur; $t2.Signature = 'Heuristics.Y'
+        $res.Threats.Add($t1); $res.Threats.Add($t2)
+        return @{ Trojan = $trojan; Heur = $heur; Rec = $rec; Result = $res }
+    }
+    function New-RvDialog($case) {
+        $d = New-Object ClamGuard.ThreatDialog($case.Result, (New-Object ClamGuard.AppSettings), $null)
+        $d.StopProcesses = $case.Rec.StopConfirmedFunc()
+        $d.Ask = $case.Rec.AskFunc()
+        $script:rvDlg += $d
+        return $d
+    }
+    function Get-RvPending([string]$path) {
+        @($rvPQ::Load() | Where-Object { [string]::Equals($_.Path, [IO.Path]::GetFullPath($path), [StringComparison]::OrdinalIgnoreCase) })
+    }
+    $pqFile = Join-Path $env:CLAMGUARD_DATA 'pending-quarantine.json'
+
+    # 1. Corte mientras el analisis sigue: un analizador falso emite las lineas una a una.
+    $c1 = New-RvCase 'stream'
+    $rvMf = [ClamGuard.MainForm]::new($false, $null, $true)
+    $rvMf.StopProcesses = $c1.Rec.StopFunc()
+    $stopper = $rvMf.CreateDetectionStopper()
+    $sr = New-Object ClamGuard.ScanResult
+    $feed = [ClamGuard.Scanner]::CreateLineHandler($sr, $stopper.AsCallback())
+    $feed.Invoke($c1.Trojan + ': Win.Trojan.X FOUND', $false)
+    $idle = $stopper.WaitIdle([TimeSpan]::FromSeconds(10))
+    Check 'Al encontrarla: la deteccion firme se corta con el analisis aun en marcha' ($idle -and $c1.Rec.Killed.Contains(5001)) ($c1.Rec.Killed -join ',')
+    $feed.Invoke('C:\limpio.txt: OK', $false)
+    $feed.Invoke($c1.Heur + ': Heuristics.Y FOUND', $false)
+    $feed.Invoke('C:\x\grande.zip: Heuristics.Limits.Exceeded.MaxScanSize FOUND', $false)
+    $null = $stopper.WaitIdle([TimeSpan]::FromSeconds(10))
+    Check 'Al encontrarla: la heuristica firmada no se corta' (-not $c1.Rec.Killed.Contains(5002)) ($c1.Rec.Killed -join ',')
+    Check 'Al encontrarla: los limites superados no se consultan' (($c1.Rec.Calls -join ',') -eq 'stop:trojan.exe,stop:heur.exe') ($c1.Rec.Calls -join ',')
+    $extra = Join-Path $rvDir 'extra.exe'
+    [IO.File]::WriteAllText($extra, 'malo')
+    $te = New-Object ClamGuard.ScanThreat; $te.Path = $extra; $te.Signature = 'Win.Trojan.Z'
+    $sr.Threats.Add($te)
+    $fin = $stopper.Finish($sr)
+    Check 'Al terminar: no se corta dos veces lo ya cortado' (($c1.Rec.Calls -join ',') -eq 'stop:trojan.exe,stop:heur.exe,stop:extra.exe') ($c1.Rec.Calls -join ',')
+    Check 'Al terminar: notas de todas las detecciones' ($fin[$c1.Trojan] -eq 'Proceso detenido (PID 5001)' -and $fin[$c1.Heur] -eq [ClamGuard.ProcessTerminator]::NoteSignedHeuristic -and $fin.ContainsKey($extra)) (($fin.Keys | ForEach-Object { $_ + '=' + $fin[$_] }) -join ' / ')
+
+    # 2. La nota del corte se ve en el propio dialogo.
+    $c2 = New-RvCase 'notas'
+    $d2 = New-RvDialog $c2
+    $n2 = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    $n2[$c2.Trojan] = 'Proceso detenido (PID 5001)'
+    $n2[$c2.Heur] = [ClamGuard.ProcessTerminator]::NoteSignedHeuristic
+    $d2.DetectionNotes = $n2
+    Check 'Dialogo: la fila de la deteccion firme muestra el corte' ($d2.StatusOf(0) -eq 'Proceso detenido (PID 5001)') $d2.StatusOf(0)
+    Check 'Dialogo: la fila de la heuristica dice que no se detuvo' ($d2.StatusOf(1) -eq [ClamGuard.ProcessTerminator]::NoteSignedHeuristic) $d2.StatusOf(1)
+    $msTA::Quarantine = $c2.Rec.QuarantineFunc()
+    $d2.QuarantineAll()
+    $msTA::Quarantine = $null
+    $last2 = if ($c2.Rec.Asked.Count -gt 0) { $c2.Rec.Asked[$c2.Rec.Asked.Count - 1] } else { '' }
+    Check 'Dialogo: el aviso final dice que se detuvo el proceso de la heuristica' ($last2.Contains('heur.exe: Proceso detenido (PID 5002)')) $last2
+    Check 'Dialogo: el aviso final empieza con el resumen' ($last2.StartsWith([ClamGuard.ThreatDialog]::QuarantineSummary(2, 0, 0))) $last2
+
+    # 3. Borrar con el archivo en uso: el pendiente guarda la eleccion y la confirmacion.
+    if (Test-Path $pqFile) { Remove-Item $pqFile -Force }
+    $c3 = New-RvCase 'borrarenuso'
+    $d3 = New-RvDialog $c3
+    $c3.Rec.Answer = [System.Windows.Forms.DialogResult]::Yes
+    $rvHold = New-Object IO.FileStream($c3.Heur, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $d3.DeleteAll()
+    $rvHold.Dispose(); $rvHold = $null
+    $p3 = Get-RvPending $c3.Heur
+    Check 'Pendiente: Borrar guarda la accion elegida y la confirmacion' ($p3.Count -eq 1 -and $p3[0].Action -eq 'delete' -and $p3[0].UserConfirmed) ("n=" + $p3.Count + " action=" + ($p3 | ForEach-Object { $_.Action }) + " conf=" + ($p3 | ForEach-Object { $_.UserConfirmed }))
+    Check 'Pendiente: el archivo sigue (estaba en uso)' (Test-Path $c3.Heur)
+
+    # 4. Cuarentena en uso desde el dialogo: accion quarantine y confirmada.
+    $c4 = New-RvCase 'cuarentenaenuso'
+    $c4.Rec.QuarantineInUse = $true
+    $msTA::Quarantine = $c4.Rec.QuarantineFunc()
+    $d4 = New-RvDialog $c4
+    $d4.QuarantineAll()
+    $msTA::Quarantine = $null
+    $p4 = Get-RvPending $c4.Heur
+    Check 'Pendiente: Cuarentena guarda la accion y la confirmacion' ($p4.Count -eq 1 -and $p4[0].Action -eq 'quarantine' -and $p4[0].UserConfirmed)
+
+    # 5. Un pendiente automatico no borra la eleccion del usuario; uno antiguo se lee sin accion.
+    $rvPQ::Add($c3.Heur, 'Heuristics.Y')
+    $p5 = Get-RvPending $c3.Heur
+    Check 'Pendiente: un aviso automatico no pisa la eleccion del usuario' ($p5.Count -eq 1 -and $p5[0].Action -eq 'delete' -and $p5[0].UserConfirmed)
+    $auto = Join-Path $rvDir 'auto.exe'
+    [IO.File]::WriteAllText($auto, 'malo')
+    $rvPQ::Add($auto, 'Win.Trojan.Auto')
+    $p5b = Get-RvPending $auto
+    Check 'Pendiente: el automatico no lleva accion ni confirmacion' ($p5b.Count -eq 1 -and $null -eq $p5b[0].Action -and -not $p5b[0].UserConfirmed)
+    $oldJson = '[{"Path":"' + ([IO.Path]::GetFullPath($auto)).Replace('\', '\\') + '","Signature":"Win.Trojan.Old","AddedUtc":"2026-12-01T00:00:00Z"}]'
+    [IO.File]::WriteAllText($pqFile, $oldJson)
+    $p5c = Get-RvPending $auto
+    Check 'Pendiente: un archivo antiguo se lee (sin accion, sin confirmacion)' ($p5c.Count -eq 1 -and $p5c[0].Signature -eq 'Win.Trojan.Old' -and $null -eq $p5c[0].Action -and -not $p5c[0].UserConfirmed)
+    Remove-Item $pqFile -Force
+
+    # 6. El reintento al reiniciar respeta la eleccion y la confirmacion.
+    $stops = New-Object RvStops
+    $rvTA::StopProcesses = $stops.PlainFunc()
+    $rvTA::StopConfirmedProcesses = $stops.ConfirmedFunc()
+    $qSettings = New-Object ClamGuard.AppSettings
+    Check 'Reintento: los ajustes de la prueba ponen en cuarentena' (-not $qSettings.IsDeletePolicy)
+    $f6 = Join-Path $rvDir 'elegido-borrar.exe'
+    [IO.File]::WriteAllText($f6, 'dudoso')
+    $item6 = New-Object ClamGuard.PendingItem
+    $item6.Path = [IO.Path]::GetFullPath($f6); $item6.Signature = 'Heuristics.Y'; $item6.Action = 'delete'; $item6.UserConfirmed = $true
+    $done6 = $rvTA::RetryPending($qSettings, $item6)
+    $h6 = @([ClamGuard.ThreatHistory]::Load() | Where-Object { [string]::Equals($_.Path, $item6.Path, [StringComparison]::OrdinalIgnoreCase) })
+    $q6 = @([ClamGuard.QuarantineStore]::List() | Where-Object { [string]::Equals($_.OriginalPath, $item6.Path, [StringComparison]::OrdinalIgnoreCase) })
+    Check 'Reintento: Borrar elegido se elimina aunque la politica sea cuarentena (y sea heuristica)' ($done6 -and -not (Test-Path $f6) -and $q6.Count -eq 0 -and $h6.Count -ge 1 -and $h6[0].Action.StartsWith('eliminado')) (($h6 | ForEach-Object { $_.Action }) -join ' / ')
+    Check 'Reintento: con confirmacion corta como el usuario eligio' (($stops.Calls -join ',') -eq 'confirmed') ($stops.Calls -join ',')
+    $stops.Calls.Clear()
+    $f6b = Join-Path $rvDir 'antiguo.exe'
+    [IO.File]::WriteAllText($f6b, 'malo')
+    $item6b = New-Object ClamGuard.PendingItem
+    $item6b.Path = [IO.Path]::GetFullPath($f6b); $item6b.Signature = 'Win.Trojan.Old'
+    $done6b = $rvTA::RetryPending($qSettings, $item6b)
+    $q6b = @([ClamGuard.QuarantineStore]::List() | Where-Object { [string]::Equals($_.OriginalPath, $item6b.Path, [StringComparison]::OrdinalIgnoreCase) })
+    Check 'Reintento: sin accion guardada sigue la politica (cuarentena)' ($done6b -and -not (Test-Path $f6b) -and $q6b.Count -eq 1)
+    Check 'Reintento: sin confirmacion corta sin confirmar' (($stops.Calls -join ',') -eq 'plain') ($stops.Calls -join ',')
+
+    # 7. RetryAll entrega la entrada completa al reintento.
+    $f7 = Join-Path $rvDir 'retryall.exe'
+    [IO.File]::WriteAllText($f7, 'malo')
+    $rvPQ::Add($f7, 'Win.Trojan.R', 'delete', $true)
+    $seen = New-Object System.Collections.Generic.List[string]
+    $left = $rvPQ::RetryAll([Func[ClamGuard.PendingItem, bool]]{ param($it) $seen.Add($it.Action + '|' + $it.UserConfirmed); $true })
+    Check 'RetryAll: entrega la accion y la confirmacion' (($seen -join ',') -eq 'delete|True' -and $left -eq 0) ($seen -join ',')
+} catch {
+    Check 'Correcciones de la revision: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($rvHold -ne $null) { $rvHold.Dispose() }
+    foreach ($d in $rvDlg) { try { $d.Dispose() } catch { } }
+    if ($rvMf -ne $null) { $rvMf.Dispose() }
+    try {
+        $rvTA::StopProcesses = [TaSafe]::Stop()
+        $rvTA::StopConfirmedProcesses = [TaSafe]::Stop()
+        $rvTA::Wait = [TaSafe]::Wait()
+        $rvTA::Quarantine = $null
+    } catch { }
+    $pqLeft = Join-Path $env:CLAMGUARD_DATA 'pending-quarantine.json'
+    if (Test-Path $pqLeft) { Remove-Item $pqLeft -Force }
+    if (Test-Path $rvDir) { Remove-Item $rvDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host ''

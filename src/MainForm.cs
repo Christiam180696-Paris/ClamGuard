@@ -2216,13 +2216,23 @@ namespace ClamGuard
             Progress<ScanProgress> progress = new Progress<ScanProgress>(UpdateScanProgress);
             ScanResult result = null;
             Dictionary<string, string> stopNotes = null;
+            DetectionStopper stopper = CreateDetectionStopper();
             try
             {
                 result = await Task.Run(delegate
                 {
-                    ScanResult found = Scanner.ScanMemory(_settings, cts.Token, progress, new Action<LogLevel, string>(LogFromAnyThread));
-                    // Las detecciones se cortan en cuanto se conocen, antes de mostrar nada.
-                    stopNotes = StopDetectedProcesses(found);
+                    // Cada detección se corta en cuanto clamscan la escribe; al terminar (también
+                    // si el análisis falla) se espera la cola y se corta lo que faltase.
+                    ScanResult found = null;
+                    try
+                    {
+                        found = Scanner.ScanMemory(_settings, cts.Token, progress, new Action<LogLevel, string>(LogFromAnyThread),
+                            stopper.AsCallback());
+                    }
+                    finally
+                    {
+                        stopNotes = stopper.Finish(found);
+                    }
                     return found;
                 });
             }
@@ -2569,14 +2579,23 @@ namespace ClamGuard
             Progress<ScanProgress> progress = new Progress<ScanProgress>(UpdateScanProgress);
             ScanResult result = null;
             Dictionary<string, string> stopNotes = null;
+            DetectionStopper stopper = CreateDetectionStopper();
             try
             {
                 result = await Task.Run(delegate
                 {
-                    ScanResult found = Scanner.Scan(_settings, targets, cts.Token, progress,
-                        new Action<LogLevel, string>(LogFromAnyThread));
-                    // Las detecciones se cortan en cuanto se conocen, antes de mostrar nada.
-                    stopNotes = StopDetectedProcesses(found);
+                    // Cada detección se corta en cuanto el motor la escribe; al terminar (también
+                    // si el análisis falla) se espera la cola y se corta lo que faltase.
+                    ScanResult found = null;
+                    try
+                    {
+                        found = Scanner.Scan(_settings, targets, cts.Token, progress,
+                            new Action<LogLevel, string>(LogFromAnyThread), stopper.AsCallback());
+                    }
+                    finally
+                    {
+                        stopNotes = stopper.Finish(found);
+                    }
                     return found;
                 });
             }
@@ -2637,31 +2656,21 @@ namespace ClamGuard
         }
 
         /// <summary>
-        /// Corta los procesos de cada detección de un análisis manual en cuanto se conoce el
-        /// resultado (también si se canceló), con <see cref="StopProcesses"/>. Devuelve la nota
-        /// de cada ruta para el historial y la anota en el registro. Nunca lanza.
+        /// Corte de las detecciones de un análisis manual mientras el análisis sigue, con
+        /// <see cref="StopProcesses"/>; las notas van al registro.
+        /// </summary>
+        public DetectionStopper CreateDetectionStopper()
+        {
+            return new DetectionStopper(StopProcesses, new Action<LogLevel, string>(LogFromAnyThread));
+        }
+
+        /// <summary>
+        /// Corta los procesos de cada detección de un resultado ya terminado (una vez por ruta) y
+        /// devuelve la nota de cada ruta. Nunca lanza.
         /// </summary>
         public Dictionary<string, string> StopDetectedProcesses(ScanResult result)
         {
-            Dictionary<string, string> notes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            Func<string, string, KillReport> stop = StopProcesses;
-            if (result == null || stop == null) return notes;
-            foreach (ScanThreat threat in result.Threats)
-            {
-                if (threat == null || string.IsNullOrEmpty(threat.Path) || notes.ContainsKey(threat.Path)) continue;
-                try
-                {
-                    KillReport report = stop(threat.Path, threat.Signature);
-                    string note = report == null || report.Note == null ? string.Empty : report.Note;
-                    notes[threat.Path] = note;
-                    if (note.Length > 0) LogFromAnyThread(LogLevel.Info, "Corte de procesos (" + threat.Path + "): " + note);
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Warn("Corte de procesos: " + ex.Message);
-                }
-            }
-            return notes;
+            return CreateDetectionStopper().Finish(result);
         }
 
         private void UpdateScanProgress(ScanProgress value)

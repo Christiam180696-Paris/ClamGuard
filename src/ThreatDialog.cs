@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -26,11 +27,24 @@ namespace ClamGuard
         /// </summary>
         public Func<string, string, KillReport> StopProcesses = ProcessTerminator.StopConfirmed;
 
+        private Dictionary<string, string> _detectionNotes;
+        private readonly List<string> _actionNotes = new List<string>();
+        private const int MaxNotesInSummary = 8;
+
         /// <summary>
-        /// Notas del corte hecho al conocerse el resultado (ruta -> nota). Si al actuar ya no
-        /// queda nada que cortar, el historial lleva la nota de entonces.
+        /// Notas del corte hecho al detectar (ruta -> nota): se muestran en la columna
+        /// «Procesos». Si al actuar ya no queda nada que cortar, el historial lleva la nota de
+        /// entonces.
         /// </summary>
-        public Dictionary<string, string> DetectionNotes;
+        public Dictionary<string, string> DetectionNotes
+        {
+            get { return _detectionNotes; }
+            set
+            {
+                _detectionNotes = value;
+                RefreshStatus();
+            }
+        }
 
         /// <summary>Avisos y confirmaciones (sustituible en las pruebas).</summary>
         public Func<string, string, MessageBoxButtons, MessageBoxIcon, DialogResult> Ask;
@@ -104,6 +118,8 @@ namespace ClamGuard
             _list.FullRowSelect = true;
             _list.GridLines = false;
             _list.HideSelection = false;
+            // La nota del corte puede no caber en la columna: se ve entera al pasar el ratón.
+            _list.ShowItemToolTips = true;
             _list.BorderStyle = BorderStyle.FixedSingle;
             _list.Font = Theme.Ui(8.75f, FontStyle.Regular);
             _list.BackColor = Color.White;
@@ -111,13 +127,15 @@ namespace ClamGuard
             _list.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             _list.Location = new Point(24, 84);
             _list.Size = new Size(792, 320);
-            _list.Columns.Add("Archivo", 560);
-            _list.Columns.Add("Firma detectada", 210);
+            _list.Columns.Add("Archivo", 400);
+            _list.Columns.Add("Firma detectada", 170);
+            _list.Columns.Add("Procesos", 200);
             for (int i = 0; i < _result.Threats.Count; i++)
             {
                 ScanThreat threat = _result.Threats[i];
                 ListViewItem item = new ListViewItem(threat.Path);
                 item.SubItems.Add(threat.Signature);
+                item.SubItems.Add(string.Empty);
                 _list.Items.Add(item);
             }
             Controls.Add(_list);
@@ -196,6 +214,7 @@ namespace ClamGuard
             int ok = 0;
             int pending = 0;
             int failed = 0;
+            _actionNotes.Clear();
             Cursor = Cursors.WaitCursor;
             try
             {
@@ -203,7 +222,7 @@ namespace ClamGuard
                 {
                     ScanThreat threat = _result.Threats[i];
                     string note = StopBeforeAction(threat);
-                    ThreatActionOutcome outcome = ThreatActions.QuarantineOrPend(threat.Path, threat.Signature, note, _log);
+                    ThreatActionOutcome outcome = ThreatActions.QuarantineOrPend(threat.Path, threat.Signature, note, _log, true);
                     if (outcome == ThreatActionOutcome.Done) ok++;
                     else if (outcome == ThreatActionOutcome.Pending) pending++;
                     else if (outcome == ThreatActionOutcome.Failed) failed++;
@@ -216,7 +235,7 @@ namespace ClamGuard
                 Cursor = Cursors.Default;
             }
 
-            AskUser(QuarantineSummary(ok, pending, failed), "Cuarentena", MessageBoxButtons.OK,
+            AskUser(WithStopNotes(QuarantineSummary(ok, pending, failed), _actionNotes), "Cuarentena", MessageBoxButtons.OK,
                 failed > 0 || pending > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
             if (failed == 0) DialogResult = DialogResult.OK;
             Close();
@@ -236,6 +255,7 @@ namespace ClamGuard
             int ok = 0;
             int pending = 0;
             int failed = 0;
+            _actionNotes.Clear();
             Cursor = Cursors.WaitCursor;
             try
             {
@@ -243,7 +263,7 @@ namespace ClamGuard
                 {
                     ScanThreat threat = _result.Threats[i];
                     string note = StopBeforeAction(threat);
-                    ThreatActionOutcome outcome = ThreatActions.DeleteOrPend(threat.Path, threat.Signature, note, _log);
+                    ThreatActionOutcome outcome = ThreatActions.DeleteOrPend(threat.Path, threat.Signature, note, _log, true);
                     if (outcome == ThreatActionOutcome.Done) ok++;
                     else if (outcome == ThreatActionOutcome.Pending) pending++;
                     else if (outcome == ThreatActionOutcome.Failed) failed++;
@@ -254,7 +274,7 @@ namespace ClamGuard
                 Cursor = Cursors.Default;
             }
 
-            AskUser(DeleteSummary(ok, pending, failed), "Eliminar amenazas", MessageBoxButtons.OK,
+            AskUser(WithStopNotes(DeleteSummary(ok, pending, failed), _actionNotes), "Eliminar amenazas", MessageBoxButtons.OK,
                 failed > 0 || pending > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
             if (failed == 0) DialogResult = DialogResult.OK;
             Close();
@@ -292,6 +312,7 @@ namespace ClamGuard
                     if (report != null && !string.IsNullOrEmpty(report.Note))
                     {
                         note = report.Note;
+                        _actionNotes.Add(FileName(threat.Path) + ": " + note);
                         if (_log != null) _log(LogLevel.Info, "Corte de procesos (" + threat.Path + "): " + note);
                     }
                 }
@@ -300,12 +321,53 @@ namespace ClamGuard
                     AppLog.Warn("Corte de procesos: " + ex.Message);
                 }
             }
-            if (note.Length == 0 && DetectionNotes != null)
+            if (note.Length == 0 && _detectionNotes != null)
             {
                 string earlier;
-                if (DetectionNotes.TryGetValue(threat.Path, out earlier) && !string.IsNullOrEmpty(earlier)) note = earlier;
+                if (_detectionNotes.TryGetValue(threat.Path, out earlier) && !string.IsNullOrEmpty(earlier)) note = earlier;
             }
             return note;
+        }
+
+        /// <summary>
+        /// Añade al aviso final las notas del corte hecho al actuar («archivo: nota»), como
+        /// mucho <see cref="MaxNotesInSummary"/>.
+        /// </summary>
+        public static string WithStopNotes(string summary, IList<string> notes)
+        {
+            if (notes == null || notes.Count == 0) return summary;
+            StringBuilder text = new StringBuilder(summary);
+            text.Append("\n");
+            for (int i = 0; i < notes.Count && i < MaxNotesInSummary; i++) text.Append("\n").Append(notes[i]);
+            if (notes.Count > MaxNotesInSummary) text.Append("\n…");
+            return text.ToString();
+        }
+
+        /// <summary>Texto de la columna «Procesos» de la fila (para las pruebas).</summary>
+        public string StatusOf(int index)
+        {
+            if (index < 0 || index >= _list.Items.Count) return null;
+            return _list.Items[index].SubItems[2].Text;
+        }
+
+        // Columna «Procesos»: la nota del corte al detectar, traducida.
+        private void RefreshStatus()
+        {
+            if (_list == null) return;
+            for (int i = 0; i < _list.Items.Count && i < _result.Threats.Count; i++)
+            {
+                string note = null;
+                if (_detectionNotes != null) _detectionNotes.TryGetValue(_result.Threats[i].Path ?? string.Empty, out note);
+                string text = string.IsNullOrEmpty(note) ? string.Empty : L10n.Tr(note);
+                _list.Items[i].SubItems[2].Text = text;
+                _list.Items[i].ToolTipText = text;
+            }
+        }
+
+        private static string FileName(string path)
+        {
+            try { return Path.GetFileName(path); }
+            catch { return path; }
         }
 
         private static string FullPath(string path)
