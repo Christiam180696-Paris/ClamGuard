@@ -64,7 +64,7 @@ function New-Junction([string]$link, [string]$target) {
 
 function Section([string]$title) { Write-Host ''; Write-Host "== $title" }
 
-# Ninguna prueba corta procesos reales, programa borrados al reiniciar ni espera los 2 s
+# Ninguna prueba corta procesos reales ni espera los 2 s
 # del reintento: ganchos seguros (compilados, validos en cualquier hilo) para todo el archivo.
 try {
     $safeRefDll = Join-Path $work 'ClamGuard.Ref0.dll'
@@ -80,15 +80,12 @@ public static class TaSafe
         return r;
     }
     public static void NoWait(TimeSpan t) { }
-    public static bool NoSchedule(string path) { return false; }
     public static Func<string, string, ClamGuard.KillReport> Stop() { return NoStop; }
     public static Action<TimeSpan> Wait() { return NoWait; }
-    public static Func<string, bool> Schedule() { return NoSchedule; }
 }
 "@
     [ClamGuard.ThreatActions]::StopProcesses = [TaSafe]::Stop()
     [ClamGuard.ThreatActions]::Wait = [TaSafe]::Wait()
-    [ClamGuard.QuarantineStore]::RebootDelete = [TaSafe]::Schedule()
 } catch {
     Write-Host "  [FAIL] Ganchos seguros de corte y reintento no disponibles: $($_.Exception.Message)" -ForegroundColor Red
     $script:failures++
@@ -6344,7 +6341,6 @@ public class TaRec
     public List<string> Calls = new List<string>();
     public string Note = "Proceso detenido (PID 4242)";
     public bool QuarantineInUse;
-    public List<string> Scheduled = new List<string>();
     public bool RetryOk = true;
     public List<string> Retried = new List<string>();
     public ClamGuard.KillReport Stop(string path, string signature)
@@ -6368,12 +6364,10 @@ public class TaRec
         return ClamGuard.QuarantineStore.QuarantineFile(path, signature, note);
     }
     public void Wait(TimeSpan t) { Calls.Add("wait:" + (int)t.TotalSeconds); }
-    public bool Schedule(string path) { Scheduled.Add(path); return true; }
     public bool Retry(string path, string signature) { Retried.Add(path); return RetryOk; }
     public Func<string, string, ClamGuard.KillReport> StopFunc() { return Stop; }
     public Func<string, string, string, ClamGuard.QuarantineResult> QuarantineFunc() { return Quarantine; }
     public Action<TimeSpan> WaitFunc() { return Wait; }
-    public Func<string, bool> ScheduleFunc() { return Schedule; }
     public Func<string, string, bool> RetryFunc() { return Retry; }
 }
 "@
@@ -6416,33 +6410,25 @@ public class TaRec
         $PQ::Add($f2, 'Win.Trojan.TaUso')
         @($PQ::Load() | Where-Object { [string]::Equals($_.Path, [IO.Path]::GetFullPath($f2), [StringComparison]::OrdinalIgnoreCase) }).Count -eq 1))
 
-    # 3. Politica de borrar con el archivo en uso: pendiente y borrado programado al reiniciar.
+    # 3. Politica de borrar con el archivo en uso: pendiente (lo borra el servicio al arrancar).
     $rec = New-Object TaRec
     $TA::StopProcesses = $rec.StopFunc()
     $TA::Wait = $rec.WaitFunc()
-    [ClamGuard.QuarantineStore]::RebootDelete = $rec.ScheduleFunc()
     $f3 = Join-Path $taDir 'borrar.exe'
     [IO.File]::WriteAllText($f3, 'malo')
     $taHold = New-Object IO.FileStream($f3, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     $delSettings = New-Object ClamGuard.AppSettings
     $delSettings.QuarantineAction = 'delete'
     $TA::Apply($delSettings, $f3, 'Win.Trojan.TaBorrar', $taLogger)
-    Check 'Borrar en uso: se programa el borrado al reiniciar' ($rec.Scheduled.Count -eq 1 -and [string]::Equals($rec.Scheduled[0], [IO.Path]::GetFullPath($f3), [StringComparison]::OrdinalIgnoreCase)) ($rec.Scheduled -join ' / ')
     Check 'Borrar en uso: corta, espera 2 s y reintenta' (($rec.Calls -join ',') -eq 'stop,wait:2') ($rec.Calls -join ',')
     $p3 = @($PQ::Load() | Where-Object { [string]::Equals($_.Path, [IO.Path]::GetFullPath($f3), [StringComparison]::OrdinalIgnoreCase) })
-    Check 'Borrar en uso: tambien queda pendiente' ($p3.Count -eq 1)
+    Check 'Borrar en uso: queda pendiente' ($p3.Count -eq 1)
     $h3 = Get-TaHistory $f3
     Check 'Borrar en uso: el historial dice que se eliminara al reiniciar' ($h3.Count -eq 1 -and $h3[0].Action.StartsWith($taDeleteText) -and $h3[0].Action.Contains('Proceso detenido (PID 4242)')) (($h3 | ForEach-Object { $_.Action }) -join ' / ')
-    # DeleteFilePermanently con borrado programado (archivo en uso).
-    $rec.Scheduled.Clear()
-    $sch = $false; $inUse = $false; $derr = $null
-    $dOk = [ClamGuard.QuarantineStore]::DeleteFilePermanently($f3, 'Win.Trojan.TaBorrar', '', $true, [ref]$sch, [ref]$inUse, [ref]$derr)
-    Check 'Borrar en uso: DeleteFilePermanently programa el borrado (scheduled)' ($dOk -and $sch -and $inUse -and $rec.Scheduled.Count -eq 1) ("ok={0} sch={1} uso={2} err={3}" -f $dOk, $sch, $inUse, $derr)
-    $rec.Scheduled.Clear()
+    $sch = $true; $derr = $null
     $dOk2 = [ClamGuard.QuarantineStore]::DeleteFilePermanently($f3, 'Win.Trojan.TaBorrar', [ref]$sch, [ref]$derr)
-    Check 'Borrar en uso: sin pedirlo no se programa nada' ((-not $dOk2) -and (-not $sch) -and $rec.Scheduled.Count -eq 0)
+    Check 'Borrar en uso: DeleteFilePermanently no programa nada (scheduled siempre false)' ((-not $dOk2) -and (-not $sch) -and (Test-Path $f3))
     $taHold.Dispose(); $taHold = $null
-    [ClamGuard.QuarantineStore]::RebootDelete = [TaSafe]::Schedule()
 
     # 4. Reintento: lo que ya se puede poner en cuarentena sale de la lista.
     $rec = New-Object TaRec
@@ -6521,12 +6507,162 @@ public class TaRec
     try {
         $TA::StopProcesses = [TaSafe]::Stop()
         $TA::Wait = [TaSafe]::Wait()
-        [ClamGuard.QuarantineStore]::RebootDelete = [TaSafe]::Schedule()
         $TA::Quarantine = $null
     } catch { }
     $pqLeft = Join-Path $env:CLAMGUARD_DATA 'pending-quarantine.json'
     if (Test-Path $pqLeft) { Remove-Item $pqLeft -Force }
     if (Test-Path $taDir) { Remove-Item $taDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# --- Proteccion: correcciones de la revision de la Task 2 --------------------------------
+Section 'Proteccion: sin borrado al reiniciar, bloqueo exclusivo y un solo globo'
+$fxDir = Join-Path ([IO.Path]::GetTempPath()) ('ClamGuardTest-fx-' + [Guid]::NewGuid().ToString('N'))
+$fxHold = $null
+$fxMf = $null
+$fxTA = [ClamGuard.ThreatActions]
+$fxPending = 'se pondr' + [char]0x00E1 + ' en cuarentena al reiniciar'
+$fxDelete = 'se eliminar' + [char]0x00E1 + ' al reiniciar'
+New-Item -ItemType Directory -Path $fxDir | Out-Null
+function Get-FxHistory([string]$path) {
+    @([ClamGuard.ThreatHistory]::Load() | Where-Object { [string]::Equals($_.Path, $path, [StringComparison]::OrdinalIgnoreCase) })
+}
+function Get-FxPending([string]$path) {
+    @([ClamGuard.PendingQuarantine]::Load() | Where-Object { [string]::Equals($_.Path, [IO.Path]::GetFullPath($path), [StringComparison]::OrdinalIgnoreCase) })
+}
+
+# 1. Nunca se programa un borrado al reiniciar por ruta (MoveFileEx DELAY_UNTIL_REBOOT).
+$fxSrc = (Get-ChildItem (Join-Path $root 'src') -Filter *.cs | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
+Check 'Sin borrado al reiniciar: ningun MoveFileEx ni DELAY_UNTIL_REBOOT en el codigo' (($fxSrc -notmatch 'MoveFileEx') -and ($fxSrc -notmatch 'DELAY_UNTIL_REBOOT'))
+
+# 2. Archivo abierto en exclusiva (FileShare.None): en uso, reintento tras 2 s y pendiente.
+try {
+    $rec = New-Object TaRec
+    $fxTA::StopProcesses = $rec.StopFunc()
+    $fxTA::Quarantine = $rec.QuarantineFunc()
+    $fxTA::Wait = $rec.WaitFunc()
+    $fx1 = Join-Path $fxDir 'exclusivo.dll'
+    [IO.File]::WriteAllText($fx1, 'malo')
+    $fxHold = New-Object IO.FileStream($fx1, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    $q = [ClamGuard.QuarantineStore]::QuarantineFile($fx1, 'Win.Trojan.FxExcl', '')
+    Check 'Exclusivo: la cuarentena lo da por en uso' ((-not $q.Success) -and $q.InUse) ("ok={0} uso={1} err={2}" -f $q.Success, $q.InUse, $q.Error)
+    $rec.Calls.Clear()
+    $fxTA::Apply((New-Object ClamGuard.AppSettings), $fx1, 'Win.Trojan.FxExcl', $null)
+    Check 'Exclusivo: corta, cuarentena, espera 2 s y reintenta' (($rec.Calls -join ',') -eq 'stop,quarantine,wait:2,quarantine') ($rec.Calls -join ',')
+    Check 'Exclusivo: queda pendiente' ((Get-FxPending $fx1).Count -eq 1)
+    $fh1 = Get-FxHistory $fx1
+    Check 'Exclusivo: el historial dice que se pondra en cuarentena al reiniciar' ($fh1.Count -eq 1 -and $fh1[0].Action.StartsWith($fxPending)) (($fh1 | ForEach-Object { $_.Action }) -join ' / ')
+    Check 'Exclusivo: la bandeja recomienda reiniciar' ($null -ne [ClamGuard.MainForm]::PendingQuarantineHint(@([ClamGuard.PendingQuarantine]::Load()).Count))
+
+    # Lo mismo con la politica de borrar.
+    $rec.Calls.Clear()
+    $fxDel = New-Object ClamGuard.AppSettings
+    $fxDel.QuarantineAction = 'delete'
+    $fx1b = Join-Path $fxDir 'exclusivo-borrar.exe'
+    [IO.File]::WriteAllText($fx1b, 'malo')
+    $fxHold2 = New-Object IO.FileStream($fx1b, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try {
+        $inUse = $false; $derr = $null
+        $dOk = [ClamGuard.QuarantineStore]::DeleteFilePermanently($fx1b, 'Win.Trojan.FxExcl', '', [ref]$inUse, [ref]$derr)
+        Check 'Exclusivo: el borrado lo da por en uso' ((-not $dOk) -and $inUse) ("ok={0} uso={1} err={2}" -f $dOk, $inUse, $derr)
+        $fxTA::Apply($fxDel, $fx1b, 'Win.Trojan.FxExcl', $null)
+        Check 'Exclusivo y borrar: corta, espera 2 s y queda pendiente' ((($rec.Calls -join ',') -eq 'stop,wait:2') -and (Get-FxPending $fx1b).Count -eq 1) ($rec.Calls -join ',')
+        $fh1b = Get-FxHistory $fx1b
+        Check 'Exclusivo y borrar: el historial dice que se eliminara al reiniciar' ($fh1b.Count -eq 1 -and $fh1b[0].Action.StartsWith($fxDelete)) (($fh1b | ForEach-Object { $_.Action }) -join ' / ')
+    } finally {
+        $fxHold2.Dispose()
+    }
+    $fxHold.Dispose(); $fxHold = $null
+} catch {
+    Check 'Exclusivo: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+}
+
+# 3. El reintento del servicio rechaza uniones en la ruta (cualquier carpeta de la ruta).
+try {
+    $fxReal = Join-Path $fxDir 'real'
+    $fxDeep = Join-Path $fxReal 'sub'
+    New-Item -ItemType Directory -Path $fxDeep -Force | Out-Null
+    $fxVictim = Join-Path $fxDeep 'victima.exe'
+    [IO.File]::WriteAllText($fxVictim, 'no tocar')
+    $fxJunction = Join-Path $fxDir 'union'
+    New-Junction $fxJunction $fxReal
+    $fxVia = Join-Path $fxJunction 'sub\victima.exe'
+    $rec = New-Object TaRec
+    $fxTA::StopProcesses = $rec.StopFunc()
+    $fxTA::Quarantine = $rec.QuarantineFunc()
+    $fxDelJ = New-Object ClamGuard.AppSettings
+    $fxDelJ.QuarantineAction = 'delete'
+    Check 'Union: el reintento con la politica de borrar no borra a traves de una union' ((-not $fxTA::RetryPending($fxDelJ, $fxVia, 'Win.Trojan.FxUnion')) -and (Test-Path $fxVictim))
+    Check 'Union: el reintento con cuarentena no actua a traves de una union' ((-not $fxTA::RetryPending((New-Object ClamGuard.AppSettings), $fxVia, 'Win.Trojan.FxUnion')) -and (Test-Path $fxVictim))
+    # Union en la ultima carpeta de la ruta.
+    $fxJunction2 = Join-Path $fxDir 'union2'
+    New-Junction $fxJunction2 $fxDeep
+    $fxVia2 = Join-Path $fxJunction2 'victima.exe'
+    Check 'Union: tampoco con la union en la carpeta del archivo' ((-not $fxTA::RetryPending($fxDelJ, $fxVia2, 'Win.Trojan.FxUnion')) -and (Test-Path $fxVictim))
+    [ClamGuard.PendingQuarantine]::Add($fxVia, 'Win.Trojan.FxUnion')
+    $fxLeft = [ClamGuard.PendingQuarantine]::RetryAll([Func[string, string, bool]]{ param($p, $s) $fxTA::RetryPending($fxDelJ, $p, $s) })
+    Check 'Union: RetryAll lo conserva y la victima sigue ahi' ((@([ClamGuard.PendingQuarantine]::Load() | Where-Object { $_.Path -like '*union*' }).Count -eq 1) -and (Test-Path $fxVictim)) ("quedan " + $fxLeft)
+} catch {
+    Check 'Union: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+}
+
+# 4. Un solo globo por amenaza, tras la accion, con el resultado del corte.
+try {
+    $fxBalloons = New-Object System.Collections.ArrayList
+    $fxHook = [Action[string, string, System.Windows.Forms.ToolTipIcon]]{ param($t, $x, $i) [void]$fxBalloons.Add([string]$t + '|' + [string]$x) }
+    $fxMf = [ClamGuard.MainForm]::new($false, $null, $true)
+    $fxMf.BalloonHook = $fxHook
+    $fxMf.CheckThreatNotification()
+    $fxBalloons.Clear()
+    $rec = New-Object TaRec
+    $fxTA::StopProcesses = $rec.StopFunc()
+    $fxTA::Quarantine = $rec.QuarantineFunc()
+    $fxTA::Wait = $rec.WaitFunc()
+    $stoppedTitle = 'ClamGuard: amenaza detectada y se ha detenido el proceso'
+
+    # La cuarentena con nota no anota la amenaza por su cuenta (lo hace Apply al final).
+    $fxQ = Join-Path $fxDir 'sin-estado.exe'
+    [IO.File]::WriteAllText($fxQ, 'malo')
+    $before = [ClamGuard.StateStore]::Load().LastThreatUtc
+    $null = [ClamGuard.QuarantineStore]::QuarantineFile($fxQ, 'Win.Trojan.FxQ', 'Proceso detenido (PID 1)')
+    Check 'Globo: la cuarentena con nota no llama a RecordThreat' ([ClamGuard.StateStore]::Load().LastThreatUtc -eq $before)
+
+    $cases = @(
+        @{ Name = 'cuarentena'; File = 'globo-q.exe'; Delete = $false; Hold = $false },
+        @{ Name = 'borrar'; File = 'globo-b.exe'; Delete = $true; Hold = $false },
+        @{ Name = 'pendiente'; File = 'globo-p.exe'; Delete = $false; Hold = $true }
+    )
+    foreach ($c in $cases) {
+        $fp = Join-Path $fxDir $c.File
+        [IO.File]::WriteAllText($fp, 'malo')
+        $h = $null
+        if ($c.Hold) { $h = New-Object IO.FileStream($fp, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }
+        try {
+            $st = New-Object ClamGuard.AppSettings
+            if ($c.Delete) { $st.QuarantineAction = 'delete' }
+            $fxBalloons.Clear()
+            $fxTA::Apply($st, $fp, 'Win.Trojan.FxGlobo', $null)
+            $fxMf.CheckThreatNotification()
+            $fxMf.CheckThreatNotification()
+            $last = [ClamGuard.StateStore]::Load()
+            Check ('Globo (' + $c.Name + '): un solo globo y dice que se detuvo el proceso') ($fxBalloons.Count -eq 1 -and $fxBalloons[0].StartsWith($stoppedTitle + '|') -and [string]::Equals($last.LastThreatPath, $fp, [StringComparison]::OrdinalIgnoreCase)) ($fxBalloons -join ' / ')
+        } finally {
+            if ($h -ne $null) { $h.Dispose() }
+        }
+    }
+} catch {
+    Check 'Globo: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($fxHold -ne $null) { $fxHold.Dispose() }
+    if ($fxMf -ne $null) { $fxMf.Dispose() }
+    try {
+        $fxTA::StopProcesses = [TaSafe]::Stop()
+        $fxTA::Wait = [TaSafe]::Wait()
+        $fxTA::Quarantine = $null
+    } catch { }
+    $pqLeft = Join-Path $env:CLAMGUARD_DATA 'pending-quarantine.json'
+    if (Test-Path $pqLeft) { Remove-Item $pqLeft -Force }
+    foreach ($j in @((Join-Path $fxDir 'union'), (Join-Path $fxDir 'union2'))) { if (Test-Path $j) { cmd /c rmdir "$j" | Out-Null } }
+    if (Test-Path $fxDir) { Remove-Item $fxDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host ''

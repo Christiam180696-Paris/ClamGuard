@@ -784,7 +784,7 @@ namespace ClamGuard
                     return true;
                 }
                 AppLog.Threat("AMENAZA: " + path + "  [" + scan.Signature + "]");
-                StateStore.RecordThreat(path, scan.Signature);
+                // Apply anota la amenaza (RecordThreat) al terminar, con el resultado.
                 ThreatActions.Apply(settings, path, scan.Signature, AppLog.Write);
                 return true;
             }
@@ -890,7 +890,7 @@ namespace ClamGuard
                         ScanThreat threat = result.Threats[i];
                         if (IsLimitsExceeded(threat.Signature)) continue;
                         AppLog.Threat("AMENAZA: " + threat.Path + "  [" + threat.Signature + "]");
-                        StateStore.RecordThreat(threat.Path, threat.Signature);
+                        // Apply anota la amenaza (RecordThreat) al terminar, con el resultado.
                         ThreatActions.Apply(settings, threat.Path, threat.Signature, AppLog.Write);
                     }
                     AppLog.Ok("Análisis completo de " + root + " terminado: " + result.FilesScanned + " archivo(s), " +
@@ -1087,15 +1087,31 @@ namespace ClamGuard
         /// <summary>
         /// Actúa sobre una detección del motor: primero corta sus procesos (según
         /// <see cref="ProcessKillPolicy"/>), luego la cuarentena o el borrado. Si el archivo
-        /// sigue en uso se reintenta una vez tras <see cref="RetryDelay"/> y, si aún falla,
-        /// queda en <see cref="PendingQuarantine"/> (con la política de borrar, además se
-        /// programa su borrado al reiniciar). La nota del corte va al historial.
+        /// sigue en uso (también si otro proceso lo tiene abierto en exclusiva) se reintenta
+        /// una vez tras <see cref="RetryDelay"/> y, si aún falla, queda en
+        /// <see cref="PendingQuarantine"/>, que el servicio reintenta al arrancar (nunca se
+        /// programa un borrado al reiniciar por ruta). La nota del corte va al historial y,
+        /// al terminar, la amenaza se anota una sola vez en el estado (RecordThreat), así el
+        /// globo de la bandeja ya ve el resultado.
         /// </summary>
         public static void Apply(AppSettings settings, string path, string signature,
             Action<LogLevel, string> log)
         {
-            if (settings == null) settings = AppSettings.Load();
             if (FileMonitor.IsLimitsExceeded(signature)) return;
+            try
+            {
+                ApplyCore(settings, path, signature, log);
+            }
+            finally
+            {
+                StateStore.RecordThreat(path, signature);
+            }
+        }
+
+        private static void ApplyCore(AppSettings settings, string path, string signature,
+            Action<LogLevel, string> log)
+        {
+            if (settings == null) settings = AppSettings.Load();
             if (DefenderPaths.IsDefenderPath(path))
             {
                 if (log != null) log(LogLevel.Info, "Archivo de Windows Defender; no se actúa sobre él: " + path);
@@ -1121,16 +1137,15 @@ namespace ClamGuard
 
             if (settings.IsDeletePolicy && !IsHeuristic(signature))
             {
-                bool scheduled;
                 bool inUse;
                 string error;
-                bool deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, false, out scheduled, out inUse, out error);
+                bool deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, out inUse, out error);
                 if (!deleted && inUse && File.Exists(path))
                 {
                     Pause();
-                    deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, true, out scheduled, out inUse, out error);
+                    deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, out inUse, out error);
                 }
-                if (deleted && !scheduled)
+                if (deleted)
                 {
                     if (log != null) log(LogLevel.Ok, "Archivo eliminado: " + path);
                 }
@@ -1142,9 +1157,9 @@ namespace ClamGuard
                 {
                     PendingQuarantine.Add(path, signature);
                     ThreatHistory.Add(FullPath(path), signature ?? string.Empty, ThreatHistory.WithNote(ActionPendingDelete, note), string.Empty);
-                    // Error: la vigilancia del arranque lo anota como «en uso».
-                    if (log != null) log(LogLevel.Error, "El archivo está en uso; se eliminará al reiniciar: " + path +
-                        (scheduled ? string.Empty : " (" + error + ")"));
+                    // Error: la vigilancia del arranque lo anota como «en uso». Lo borra el
+                    // servicio al arrancar (PendingQuarantine), con la ruta verificada.
+                    if (log != null) log(LogLevel.Error, "El archivo está en uso; se eliminará al reiniciar: " + path);
                 }
                 else if (log != null)
                 {
@@ -1197,14 +1212,15 @@ namespace ClamGuard
             string note = StopFor(path, signature, AppLog.Write);
             if (settings.IsDeletePolicy && !IsHeuristic(signature))
             {
-                bool scheduled;
                 bool inUse;
                 string error;
-                bool deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, false, out scheduled, out inUse, out error);
+                bool deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, out inUse, out error);
+                if (!deleted && File.Exists(path)) AppLog.Warn("Cuarentena pendiente: no se pudo eliminar " + path + ": " + error);
                 return deleted || !File.Exists(path);
             }
             QuarantineResult result = QuarantineAction()(path, signature, note);
             if (result.Success) AppLog.Ok("Cuarentena pendiente completada: " + path);
+            else if (File.Exists(path)) AppLog.Warn("Cuarentena pendiente: " + path + ": " + result.Error);
             return result.Success || !File.Exists(path);
         }
 

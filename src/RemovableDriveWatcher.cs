@@ -634,7 +634,7 @@ namespace ClamGuard
                     {
                         ScanThreat threat = result.Threats[i];
                         AppLog.Threat("AMENAZA: " + threat.Path + "  [" + threat.Signature + "]");
-                        StateStore.RecordThreat(threat.Path, threat.Signature);
+                        // Apply anota la amenaza (RecordThreat) al terminar, con el resultado.
                         ThreatActions.Apply(settings, threat.Path, threat.Signature, AppLog.Write);
                     }
                 }

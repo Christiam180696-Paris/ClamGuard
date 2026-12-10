@@ -509,8 +509,25 @@ namespace ClamGuard
         /// </summary>
         public static SafeFileHandle OpenVerified(string path, bool wantDelete, out bool hasDelete, out string error)
         {
+            int win32Error;
+            return OpenVerified(path, wantDelete, out hasDelete, out error, out win32Error);
+        }
+
+        /// <summary>Uso compartido o bloqueo (ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33).</summary>
+        public static bool IsInUseError(int win32Error)
+        {
+            return win32Error == 32 || win32Error == 33;
+        }
+
+        /// <summary>
+        /// Como <see cref="OpenVerified(string, bool, out bool, out string)"/>, y además el
+        /// código de Win32 si no se pudo abrir (0 si el fallo es otro).
+        /// </summary>
+        public static SafeFileHandle OpenVerified(string path, bool wantDelete, out bool hasDelete, out string error, out int win32Error)
+        {
             hasDelete = false;
             error = string.Empty;
+            win32Error = 0;
             string expected = ExpectedPath(path);
             if (expected == null) { error = "Ruta no válida."; return null; }
 
@@ -530,6 +547,7 @@ namespace ClamGuard
                 {
                     int code = Marshal.GetLastWin32Error();
                     handle.Dispose();
+                    win32Error = code;
                     error = new Win32Exception(code).Message;
                     return null;
                 }

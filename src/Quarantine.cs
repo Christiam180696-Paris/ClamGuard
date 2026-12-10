@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
@@ -151,14 +150,15 @@ namespace ClamGuard
         /// <summary>
         /// Cuarentena de las vías automáticas: la nota (el corte de procesos) se añade a la
         /// acción del historial. Si el original sigue en uso no se anota nada (InUse): quien
-        /// llama reintenta y lo apunta como pendiente.
+        /// llama reintenta y lo apunta como pendiente. No anota la amenaza en el estado
+        /// (RecordThreat): lo hace <see cref="ThreatActions.Apply"/> una vez, al terminar.
         /// </summary>
         public static QuarantineResult QuarantineFile(string filePath, string signature, string note)
         {
             return QuarantineFileCore(filePath, signature, note, false);
         }
 
-        private static QuarantineResult QuarantineFileCore(string filePath, string signature, string note, bool recordInUse)
+        private static QuarantineResult QuarantineFileCore(string filePath, string signature, string note, bool interactive)
         {
             QuarantineResult result = new QuarantineResult();
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
@@ -191,9 +191,12 @@ namespace ClamGuard
                 // pase por enlaces y se cifra y borra a través del mismo handle.
                 bool canDelete;
                 string openError;
-                handle = SecureFs.OpenVerified(filePath, true, out canDelete, out openError);
+                int openCode;
+                handle = SecureFs.OpenVerified(filePath, true, out canDelete, out openError, out openCode);
                 if (handle == null)
                 {
+                    // Abierto en exclusiva por otro proceso: en uso.
+                    result.InUse = SecureFs.IsInUseError(openCode);
                     result.Error = openError;
                     AppLog.Warn("Cuarentena rechazada para " + filePath + ": " + openError);
                     return result;
@@ -259,13 +262,13 @@ namespace ClamGuard
                     result.Error = "Se guardó una copia cifrada, pero no se pudo eliminar el original (" + deleteError +
                         "). Cierra el programa que lo usa y vuelve a intentarlo.";
 
-                if (deleted || recordInUse)
+                if (deleted || interactive)
                 {
                     AppLog.Threat("En cuarentena: " + entry.OriginalPath + " [" + entry.ThreatName + "]");
                     // Primero el historial: el globo de la bandeja lo lee al ver la amenaza.
                     ThreatHistory.Add(entry.OriginalPath, entry.ThreatName,
                         ThreatHistory.WithNote(deleted ? "cuarentena" : "copia en cuarentena (original en uso)", note), entry.Sha256);
-                    StateStore.RecordThreat(entry.OriginalPath, entry.ThreatName);
+                    if (interactive) StateStore.RecordThreat(entry.OriginalPath, entry.ThreatName);
                 }
 
                 EnforceLimitsLocked(AppSettings.Load(), entry.Id);
@@ -463,20 +466,20 @@ namespace ClamGuard
 
         public static bool DeleteFilePermanently(string path, string signature, out bool scheduled, out string error)
         {
+            // Nunca se programa un borrado al reiniciar: se haría por ruta, y una unión de
+            // carpetas puesta antes del arranque lo desviaría a otro archivo (como SYSTEM).
+            scheduled = false;
             bool inUse;
-            return DeleteFilePermanently(path, signature, null, false, out scheduled, out inUse, out error);
+            return DeleteFilePermanently(path, signature, null, out inUse, out error);
         }
 
         /// <summary>
         /// Borrado de las vías automáticas: la nota se añade a la acción del historial. Si el
-        /// archivo está en uso (inUse) y <paramref name="scheduleIfInUse"/>, se programa su
-        /// borrado al reiniciar con <see cref="RebootDelete"/>: devuelve true con
-        /// <paramref name="scheduled"/> y no anota nada (lo anota quien llama).
+        /// archivo está en uso (también abierto en exclusiva) devuelve false con
+        /// <paramref name="inUse"/>; quien llama lo apunta como pendiente.
         /// </summary>
-        public static bool DeleteFilePermanently(string path, string signature, string note, bool scheduleIfInUse,
-            out bool scheduled, out bool inUse, out string error)
+        public static bool DeleteFilePermanently(string path, string signature, string note, out bool inUse, out string error)
         {
-            scheduled = false;
             inUse = false;
             error = string.Empty;
             try
@@ -497,14 +500,19 @@ namespace ClamGuard
                     return false;
                 }
                 bool canDelete;
-                using (SafeFileHandle handle = SecureFs.OpenVerified(path, true, out canDelete, out error))
+                int openCode;
+                using (SafeFileHandle handle = SecureFs.OpenVerified(path, true, out canDelete, out error, out openCode))
                 {
-                    if (handle == null) return false;
+                    if (handle == null)
+                    {
+                        inUse = SecureFs.IsInUseError(openCode);
+                        return false;
+                    }
                     if (!canDelete)
                     {
                         error = "No se pudo eliminar el archivo (está en uso o es un vínculo físico).";
                         inUse = true;
-                        return scheduleIfInUse && ScheduleAtReboot(path, out scheduled, ref error);
+                        return false;
                     }
                     string hash = HashHandle(handle);
                     string deleteError;
@@ -512,7 +520,7 @@ namespace ClamGuard
                     {
                         error = "No se pudo eliminar el archivo: " + deleteError;
                         inUse = true;
-                        return scheduleIfInUse && ScheduleAtReboot(path, out scheduled, ref error);
+                        return false;
                     }
                     AppLog.Ok("Archivo eliminado: " + path);
                     ThreatHistory.Add(path, signature ?? string.Empty, ThreatHistory.WithNote("eliminado", note), hash);
@@ -524,41 +532,6 @@ namespace ClamGuard
                 error = "No se pudo eliminar: " + ex.Message;
                 return false;
             }
-        }
-
-        /// <summary>
-        /// Programa el borrado de un archivo al reiniciar (sustituible en las pruebas). Por
-        /// defecto, MoveFileEx con MOVEFILE_DELAY_UNTIL_REBOOT.
-        /// </summary>
-        public static Func<string, bool> RebootDelete = DeleteAtReboot;
-
-        private const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool MoveFileEx(string existingFileName, string newFileName, int flags);
-
-        private static bool DeleteAtReboot(string path)
-        {
-            if (MoveFileEx(path, null, MOVEFILE_DELAY_UNTIL_REBOOT)) return true;
-            AppLog.Warn("No se pudo programar el borrado al reiniciar de " + path + ": " +
-                new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message);
-            return false;
-        }
-
-        private static bool ScheduleAtReboot(string path, out bool scheduled, ref string error)
-        {
-            scheduled = false;
-            Func<string, bool> schedule = RebootDelete;
-            string full = Path.GetFullPath(path);
-            if (schedule != null && schedule(full))
-            {
-                scheduled = true;
-                error = string.Empty;
-                AppLog.Info("Se eliminará al reiniciar: " + full);
-                return true;
-            }
-            error += " No se pudo programar el borrado al reiniciar.";
-            return false;
         }
 
         private static string HashHandle(SafeFileHandle handle)
