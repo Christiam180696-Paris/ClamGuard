@@ -6114,6 +6114,145 @@ try {
     Check 'USB sin avisos: las pruebas se ejecutan sin errores' $false $_.Exception.Message
 }
 
+Section 'Procesos: corte por deteccion'
+try {
+Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public class PkSource : ClamGuard.IProcessSource
+{
+    public List<ClamGuard.ProcessIdentity> Images = new List<ClamGuard.ProcessIdentity>();
+    public List<ClamGuard.ProcessIdentity> Modules = new List<ClamGuard.ProcessIdentity>();
+    public IList<ClamGuard.ProcessIdentity> ProcessesWithImage(string path)
+    {
+        List<ClamGuard.ProcessIdentity> r = new List<ClamGuard.ProcessIdentity>();
+        foreach (ClamGuard.ProcessIdentity p in Images) if (string.Equals(p.Image, path, StringComparison.OrdinalIgnoreCase)) r.Add(p);
+        return r;
+    }
+    public IList<ClamGuard.ProcessIdentity> ProcessesWithModule(string dllPath) { return new List<ClamGuard.ProcessIdentity>(Modules); }
+    public static ClamGuard.ProcessIdentity P(int pid, string image)
+    {
+        ClamGuard.ProcessIdentity p = new ClamGuard.ProcessIdentity();
+        p.Pid = pid; p.StartTime = 1000 + pid; p.Image = image;
+        return p;
+    }
+}
+public class PkKill
+{
+    public List<int> Killed = new List<int>();
+    public ClamGuard.KillOutcome Result = ClamGuard.KillOutcome.Exited;
+    public ClamGuard.KillOutcome Kill(ClamGuard.ProcessIdentity p) { Killed.Add(p.Pid); return Result; }
+    public Func<ClamGuard.ProcessIdentity, ClamGuard.KillOutcome> AsFunc() { return Kill; }
+}
+public static class PkPred
+{
+    public static Func<string, bool> Never() { return delegate (string s) { return false; }; }
+    public static Func<string, bool> Always() { return delegate (string s) { return true; }; }
+    public static Func<string, bool> Is(string name)
+    {
+        return delegate (string s) { return s != null && s.EndsWith(name, StringComparison.OrdinalIgnoreCase); };
+    }
+}
+"@
+    $PKP = [ClamGuard.ProcessKillPolicy]
+    $KD = [ClamGuard.KillDecision]
+    $no = [PkPred]::Never(); $yes = [PkPred]::Always()
+    $evil = 'C:\Users\u\AppData\Local\Temp\evil.exe'
+    $signedApp = 'C:\Program Files\App\app.exe'
+
+    Check 'Politica: sin firma y deteccion firme se corta' ($PKP::Decide($evil, 'Win.Trojan.X', $no, $no, $no) -eq $KD::Kill)
+    Check 'Politica: firmado en Program Files con deteccion firme se corta' ($PKP::Decide($signedApp, 'Win.Trojan.X', $no, $yes, $no) -eq $KD::Kill)
+    Check 'Politica: firmado con deteccion heuristica no se corta' ($PKP::Decide($signedApp, 'Heuristics.Encrypted.Zip', $no, $yes, $no) -eq $KD::SignedHeuristic)
+    Check 'Politica: PUA sin firma se corta' ($PKP::Decide($evil, 'PUA.Win.Tool', $no, $no, $no) -eq $KD::Kill)
+    Check 'Politica: PUA firmado no se corta' ($PKP::Decide($signedApp, 'PUA.Win.Tool', $no, $yes, $no) -eq $KD::SignedHeuristic)
+    Check 'Politica: Microsoft protegido no se corta' ($PKP::Decide('C:\Windows\System32\svchost.exe', 'Win.Trojan.X', $yes, $yes, $no) -eq $KD::Protected)
+    Check 'Politica: lsass.exe no se corta' ($PKP::Decide('lsass.exe', 'Win.Trojan.X', $no, $no, $no) -eq $KD::Protected)
+    Check 'Politica: imagen permitida no se corta' ($PKP::Decide($evil, 'Win.Trojan.X', $no, $no, $yes) -eq $KD::Allowed)
+    Check 'Politica: sin imagen no se corta' ($PKP::Decide($null, 'Win.Trojan.X', $no, $no, $no) -eq $KD::Protected)
+    $crit = @('csrss.exe','wininit.exe','winlogon.exe','smss.exe','lsass.exe','services.exe','System','Registry','clamd.exe','freshclam.exe','clamscan.exe','ClamGuard.exe','C:\Program Files\ClamAV\clamd.exe')
+    $notCrit = @($crit | Where-Object { -not $PKP::IsCriticalName($_) })
+    Check 'Politica: nombres criticos, ClamGuard y ClamAV' ($notCrit.Count -eq 0) ($notCrit -join ',')
+    Check 'Politica: un nombre cualquiera no es critico' (-not $PKP::IsCriticalName($evil) -and -not $PKP::IsCriticalName('notepad.exe'))
+    $thrower = [Func[string,bool]]{ param($s) throw 'falla' }
+    Check 'Politica: si una comprobacion falla no se corta' ($PKP::Decide($evil, 'Win.Trojan.X', $thrower, $no, $no) -ne $KD::Kill)
+
+    $PT = [ClamGuard.ProcessTerminator]
+    # Dos procesos de la imagen detectada.
+    $src = New-Object PkSource
+    $src.Images.Add([PkSource]::P(5100, $evil)); $src.Images.Add([PkSource]::P(5200, $evil))
+    $src.Images.Add([PkSource]::P(5300, 'C:\otro\bueno.exe'))
+    $k = New-Object PkKill
+    $r = $PT::StopForDetection($evil, 'Win.Trojan.X', $src, $k.AsFunc(), $no, $no, $no)
+    Check 'Corte: se llama a kill por cada proceso de la imagen' ($k.Killed.Count -eq 2 -and $k.Killed -contains 5100 -and $k.Killed -contains 5200) ($k.Killed -join ',')
+    Check 'Corte: dos procesos detenidos' ($r.Stopped -eq 2 -and $r.Protected -eq 0 -and $r.Failed -eq 0) ("{0}/{1}/{2}" -f $r.Stopped, $r.Protected, $r.Failed)
+    Check 'Corte: la nota dice Proceso detenido' ($r.Note -like '*Proceso detenido*' -and $r.Note -like '*5100*' -and $r.Note -like '*5200*') $r.Note
+
+    # DLL detectada cargada en explorer (protegido) y en evil.exe.
+    $dll = 'C:\Users\u\AppData\Local\Temp\x.dll'
+    $src2 = New-Object PkSource
+    $src2.Modules.Add([PkSource]::P(6100, 'C:\Windows\explorer.exe')); $src2.Modules.Add([PkSource]::P(6200, $evil))
+    $k2 = New-Object PkKill
+    $r2 = $PT::StopForDetection($dll, 'Win.Trojan.X', $src2, $k2.AsFunc(), [PkPred]::Is('explorer.exe'), $no, $no)
+    Check 'Corte DLL: solo se corta evil.exe' ($k2.Killed.Count -eq 1 -and $k2.Killed[0] -eq 6200) ($k2.Killed -join ',')
+    Check 'Corte DLL: uno protegido y uno detenido' ($r2.Protected -eq 1 -and $r2.Stopped -eq 1) ("{0}/{1}/{2}" -f $r2.Stopped, $r2.Protected, $r2.Failed)
+    Check 'Corte DLL: la nota dice protegido' ($r2.Note -like '*protegido*') $r2.Note
+
+    # Un exe no busca modulos.
+    $src2b = New-Object PkSource
+    $src2b.Modules.Add([PkSource]::P(6300, $evil))
+    $k2b = New-Object PkKill
+    $r2b = $PT::StopForDetection('C:\x\otro.exe', 'Win.Trojan.X', $src2b, $k2b.AsFunc(), $no, $no, $no)
+    Check 'Corte: un exe no corta procesos que lo tengan abierto como modulo' ($k2b.Killed.Count -eq 0 -and $r2b.Stopped -eq 0)
+
+    # Heuristica en un programa firmado: no se cierra.
+    $src3 = New-Object PkSource
+    $src3.Images.Add([PkSource]::P(7100, $signedApp))
+    $k3 = New-Object PkKill
+    $r3 = $PT::StopForDetection($signedApp, 'Heuristics.Encrypted.Zip', $src3, $k3.AsFunc(), $no, $yes, $no)
+    Check 'Corte: programa firmado con heuristica no se cierra' ($k3.Killed.Count -eq 0 -and $r3.Stopped -eq 0 -and $r3.Protected -eq 1) ("{0}/{1}" -f $k3.Killed.Count, $r3.Protected)
+
+    # PID reutilizado: kill devuelve NotVerified.
+    $src4 = New-Object PkSource
+    $src4.Images.Add([PkSource]::P(8100, $evil))
+    $k4 = New-Object PkKill; $k4.Result = [ClamGuard.KillOutcome]::NotVerified
+    $r4 = $PT::StopForDetection($evil, 'Win.Trojan.X', $src4, $k4.AsFunc(), $no, $no, $no)
+    Check 'Corte: PID reutilizado no cuenta como detenido ni como fallo' ($k4.Killed.Count -eq 1 -and $r4.Stopped -eq 0 -and $r4.Failed -eq 0) ("{0}/{1}" -f $r4.Stopped, $r4.Failed)
+
+    # Sigue en marcha: fallo con motivo.
+    $k5 = New-Object PkKill; $k5.Result = [ClamGuard.KillOutcome]::StillRunning
+    $r5 = $PT::StopForDetection($evil, 'Win.Trojan.X', $src4, $k5.AsFunc(), $no, $no, $no)
+    Check 'Corte: si sigue en marcha cuenta como fallo' ($r5.Failed -eq 1 -and $r5.Stopped -eq 0 -and $r5.Note -like '*No se pudo detener: *') $r5.Note
+
+    # PID de sistema: nunca.
+    $src6 = New-Object PkSource
+    $src6.Images.Add([PkSource]::P(4, $evil))
+    $k6 = New-Object PkKill
+    $r6 = $PT::StopForDetection($evil, 'Win.Trojan.X', $src6, $k6.AsFunc(), $no, $no, $no)
+    Check 'Corte: PID 4 o menor nunca se corta' ($k6.Killed.Count -eq 0 -and $r6.Protected -eq 1)
+
+    # Sin procesos.
+    $k7 = New-Object PkKill
+    $r7 = $PT::StopForDetection($evil, 'Win.Trojan.X', (New-Object PkSource), $k7.AsFunc(), $no, $no, $no)
+    Check 'Corte: sin procesos no hay nada que anotar' ($r7.Stopped -eq 0 -and [string]::IsNullOrEmpty($r7.Note) -and $k7.Killed.Count -eq 0) $r7.Note
+
+    # Sin ruta: informe vacio, sin excepcion.
+    $r8 = $PT::StopForDetection($null, 'Win.Trojan.X', $src, $k7.AsFunc(), $no, $no, $no)
+    Check 'Corte: sin ruta no se corta nada' ($r8 -ne $null -and $r8.Stopped -eq 0 -and $k7.Killed.Count -eq 0)
+
+    # La sobrecarga de CulpritFinder comprueba imagen y hora antes que la confianza.
+    # Se pasa siempre 'de confianza' para que, aunque fallase, nunca corte este proceso.
+    $me2 = $CF::Identify($PID)
+    $kd2 = $null
+    $t1 = $me2.StartTime
+    $id2 = New-Object ClamGuard.ProcessIdentity; $id2.Pid = $me2.Pid; $id2.Image = $me2.Image; $id2.StartTime = $t1 + 1
+    Check 'Corte verificado: hora de inicio distinta no se corta' (($CF::TerminateVerified($id2, $yes, [ref]$kd2) -eq [ClamGuard.KillOutcome]::NotVerified) -and $kd2 -like '*hora de inicio*') $kd2
+    $id3 = New-Object ClamGuard.ProcessIdentity; $id3.Pid = $me2.Pid; $id3.Image = 'C:\otro\malo.exe'; $id3.StartTime = $t1
+    Check 'Corte verificado: ejecutable distinto no se corta' (($CF::TerminateVerified($id3, $yes, [ref]$kd2) -eq [ClamGuard.KillOutcome]::NotVerified) -and $kd2 -like '*ejecutable*') $kd2
+    Check 'Corte verificado: sin datos no se corta' ($CF::TerminateVerified($null, $no, [ref]$kd2) -eq [ClamGuard.KillOutcome]::NotVerified)
+} catch {
+    Check 'Procesos: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

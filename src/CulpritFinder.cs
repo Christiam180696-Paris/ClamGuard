@@ -398,6 +398,34 @@ namespace ClamGuard
         /// </summary>
         public static KillOutcome TerminateVerified(int pid, string expectedImage, long expectedStartTime, string clamAvDir, out string detail)
         {
+            return TerminateVerified(pid, expectedImage, expectedStartTime,
+                delegate (string image) { return IsTrustedImage(image, clamAvDir); }, "el ejecutable es de confianza", out detail);
+        }
+
+        /// <summary>
+        /// Corte por detección del motor: como el anterior (mismo handle, imagen y hora de
+        /// inicio verificadas), pero la confianza la decide <paramref name="isProtected"/>
+        /// (la lista de «nunca se corta» de <see cref="ProcessKillPolicy"/>) en lugar de
+        /// <see cref="IsTrustedImage"/>. Sin criterio (null) no se corta. Nunca lanza.
+        /// </summary>
+        public static KillOutcome TerminateVerified(ProcessIdentity target, Func<string, bool> isProtected, out string detail)
+        {
+            if (target == null)
+            {
+                detail = "faltan datos del proceso detectado";
+                return KillOutcome.NotVerified;
+            }
+            if (isProtected == null)
+            {
+                detail = "sin criterio de protección";
+                return KillOutcome.NotVerified;
+            }
+            return TerminateVerified(target.Pid, target.Image, target.StartTime, isProtected, "el proceso está protegido", out detail);
+        }
+
+        private static KillOutcome TerminateVerified(int pid, string expectedImage, long expectedStartTime,
+            Func<string, bool> isTrusted, string trustedDetail, out string detail)
+        {
             detail = null;
             if (pid <= 4 || string.IsNullOrEmpty(expectedImage) || expectedStartTime == 0)
             {
@@ -425,9 +453,9 @@ namespace ClamGuard
                     detail = "el PID corresponde ya a otro proceso (hora de inicio distinta)";
                     return KillOutcome.NotVerified;
                 }
-                if (IsTrustedImage(image, clamAvDir))
+                if (isTrusted(image))
                 {
-                    detail = "el ejecutable es de confianza";
+                    detail = trustedDetail;
                     return KillOutcome.NotVerified;
                 }
                 if (!TerminateProcess(h, 1))
