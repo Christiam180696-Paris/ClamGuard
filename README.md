@@ -22,8 +22,14 @@ sustituirlo.
 
 - Análisis rápido, de una carpeta, del equipo, de la memoria y desde el menú
   contextual del Explorador.
-- Protección residente (servicio de Windows) siempre activa, con análisis de
-  unidades USB al conectarlas.
+- Protección residente (servicio de Windows) siempre activa: vigila también
+  AppData, las carpetas de Inicio, la raíz de ProgramData y los adjuntos de
+  Outlook, y analiza y vigila las unidades USB (pendrives y discos externos)
+  mientras están conectadas.
+- Vigilancia del arranque de Windows: analiza cada programa nuevo que se añade
+  al inicio (claves Run, carpetas de Inicio, tareas programadas y servicios).
+- Aviso de firmas viejas: el estado pasa a amarillo o rojo si las firmas llevan
+  días sin actualizarse.
 - Protección anti-ransomware con archivos trampa.
 - Cuarentena cifrada, lista de archivos seguros e historial de amenazas
   exportable.
@@ -115,7 +121,9 @@ Historial siguen funcionando).
   registran, y los eventos leídos, que se actualizan cada minuto mientras la
   página está a la vista (ver [Auditoría de archivos](#auditoría-de-archivos)).
 - **Historial**: todas las detecciones con exportación a CSV o HTML (ver
-  [Amenazas y cuarentena](#amenazas-y-cuarentena)).
+  [Amenazas y cuarentena](#amenazas-y-cuarentena)) y, debajo, la tarjeta
+  **Inicio de Windows** con las novedades del arranque (ver
+  [Vigilancia del arranque de Windows](#vigilancia-del-arranque-de-windows)).
 - **Herramientas**: utilidades de Windows para liberar espacio y comprobar el
   sistema (ver [Herramientas de Windows](#herramientas-de-windows)).
 - **Acerca de**: versión, enlaces, licencia y convivencia con Windows.
@@ -133,6 +141,22 @@ Historial siguen funcionando).
 - **Comprobar y actualizar**: ejecuta `freshclam`, recarga las firmas en `clamd`
   y muestra la fecha y el tamaño de la base de datos.
 
+#### Aviso de firmas viejas
+
+La antigüedad de las firmas se mide por la fecha de compilación de la base
+`daily` instalada (`daily.cld` o `daily.cvd`, la más reciente; si su cabecera no
+se puede leer, la fecha del archivo), no por la del último intento de
+actualizar. Así un equipo cuya actualización lleva días fallando deja de verse
+en verde:
+
+- **más de 3 días**: estado amarillo, «Las firmas tienen N días»;
+- **más de 7 días**: estado rojo, «Las firmas están desactualizadas (N días)».
+
+El aviso se ve en la tarjeta de protección del Panel, en la franja superior (con
+un botón **Actualizar ahora**) y en el icono y el texto de la bandeja. Mientras
+se están actualizando las firmas no se avisa, y al terminar con éxito el aviso
+desaparece.
+
 ### Icono de la bandeja
 
 Mientras ClamGuard está abierto muestra un icono en el **área de notificación**.
@@ -146,7 +170,11 @@ ventana, iniciar un análisis rápido, activar o detener el residente y salir.
   el residente es un servicio de Windows. También puedes elegir detenerla al
   salir (ver [Protección residente](#protección-residente)).
 - La ventana no impide apagar el equipo ni cerrar sesión.
-- Se muestran **avisos en la bandeja** cuando el residente detecta una amenaza.
+- Se muestran **avisos en la bandeja** cuando el residente detecta una amenaza
+  y cuando hay novedades en el arranque de Windows. Una amenaza del arranque
+  muestra un solo aviso («Amenaza en el inicio de Windows»), no dos.
+- Si las firmas llevan más de 3 días sin actualizarse, el punto del icono pasa
+  a amarillo, y a rojo con más de 7 (ver [Aviso de firmas viejas](#aviso-de-firmas-viejas)).
 
 ### Amenazas y cuarentena
 
@@ -171,7 +199,10 @@ El servicio `ClamGuardResident` arranca con Windows y vigila las carpetas
 configuradas en **Ajustes → Carpetas**. De forma predeterminada vigila
 también el Escritorio, Descargas, Documentos y temporal de todos los usuarios
 del equipo. Con la opción **Analizar unidades extraíbles (USB) al conectarlas**
-analiza por completo cada unidad nueva.
+analiza por completo cada unidad nueva y la vigila mientras está conectada (ver
+[Unidades USB y discos externos](#unidades-usb-y-discos-externos)). Además
+vigila el arranque de Windows (ver
+[Vigilancia del arranque de Windows](#vigilancia-del-arranque-de-windows)).
 
 - **Siempre activa**: cada vez que se abre ClamGuard (también al iniciar sesión)
   y ClamAV está instalado, el servicio se instala si falta y se arranca si está
@@ -187,6 +218,108 @@ analiza por completo cada unidad nueva.
   descartarlos.
 - Los archivos que superan los límites de análisis no se tratan como amenaza.
 - Ejecuta el **análisis programado** (ver [Configuración avanzada](#configuración-avanzada)).
+
+### Más carpetas vigiladas
+
+El interruptor **Vigilar también AppData, Inicio, ProgramData y adjuntos de
+Outlook** (**Ajustes → Protección avanzada**, activado por defecto) añade a la
+vigilancia, en cada perfil de usuario:
+
+- las carpetas de **Inicio** del usuario y la común;
+- `AppData\Roaming` y `AppData\Local`;
+- la caché de adjuntos de Outlook (`INetCache\Content.Outlook`);
+- el **Escritorio** y los **Documentos**, también si están redirigidos (por
+  ejemplo, a OneDrive). La ruta se lee de `User Shell Folders` en la colmena
+  cargada del usuario; si no está cargada, se usa la del perfil.
+
+Y, para todo el equipo, `C:\Users\Public` y **solo la raíz** de
+`C:\ProgramData`, sin sus subcarpetas (allí se dejan caer ejecutables sueltos,
+pero sus subcarpetas cambian sin parar).
+
+Para no saturar el equipo, dentro de AppData no se analizan las cachés que
+cambian constantemente: las de Chrome, Edge y Firefox, `Packages`, `INetCache`
+(salvo los adjuntos de Outlook), `Explorer`, `CrashDumps`, `D3DSCache` y las
+cachés de sombreadores de NVIDIA y AMD. Tampoco la carpeta de datos de ClamGuard
+ni la de Windows Defender. El residente mantiene su límite de cola. Las carpetas
+que añadas o quites en **Ajustes → Carpetas** siguen funcionando como antes, y
+al apagar el interruptor se vigila lo mismo que en versiones anteriores.
+
+### Unidades USB y discos externos
+
+Además de los pendrives (unidades extraíbles), ClamGuard trata como USB los
+**discos fijos conectados por USB** (discos externos), según WMI
+(`MSFT_Disk.BusType = 7` o `Win32_DiskDrive.InterfaceType = 'USB'`).
+
+- Al conectarlos se analizan por completo, igual que los pendrives.
+- Mientras están conectados, el residente vigila todo su contenido como una
+  carpeta más, con la misma cola y los mismos límites.
+- Al **expulsarlos de forma segura**, el residente suelta la unidad antes de que
+  Windows responda, para que la expulsión no falle por estar en uso; si la
+  expulsión no se completa, la unidad vuelve a vigilarse. Al desconectarlos sin
+  más, el vigilante se suelta sin errores.
+- Nunca se trata como USB la unidad del sistema ni la que contiene los datos de
+  ClamGuard. Las unidades sin letra o bloqueadas con BitLocker se saltan.
+- Con **Analizar unidades extraíbles (USB) al conectarlas** desactivado no se
+  analiza ni se vigila ninguna unidad USB.
+
+### Vigilancia del arranque de Windows
+
+El servicio residente vigila lo que se ejecuta solo al iniciar Windows:
+
+- las claves `Run` y `RunOnce` de `HKLM` (vistas de 64 y 32 bits) y de cada
+  usuario con la sesión cargada (`HKU\<SID>`);
+- las carpetas de **Inicio** de cada usuario y la común;
+- las **tareas programadas** (`C:\Windows\System32\Tasks`, con sus subcarpetas);
+- los **servicios** nuevos (`HKLM\SYSTEM\CurrentControlSet\Services` con
+  `ImagePath`). En los servicios alojados en `svchost.exe` se juzga su
+  `ServiceDll`, no `svchost.exe`.
+
+Cuando aparece una entrada nueva (o cambia el programa de una existente),
+ClamGuard averigua el archivo que ejecuta (la ruta del valor `Run`, el destino
+del acceso directo, la acción de la tarea o el `ImagePath` del servicio, sin
+argumentos y con las variables expandidas) y lo analiza con el motor:
+
+- **Si es malicioso**: el archivo va a cuarentena (o se elimina) según la
+  política de amenazas, la entrada se quita del inicio y se avisa con «Amenaza
+  en el inicio de Windows». Si el archivo está en uso, la entrada se retira
+  igualmente y se indica.
+- **Si está limpio**: se avisa de forma informativa («X se ha añadido al inicio
+  de Windows»). Al pulsar el aviso se abre la tarjeta **Inicio de Windows** del
+  Historial, donde el botón **Quitar del inicio** permite retirarla (pregunta
+  antes, con «No» por defecto).
+- **Lanzadores**: si la entrada usa `cmd`, `powershell`/`pwsh`, `wscript`,
+  `cscript`, `mshta`, `rundll32`, `regsvr32` u otras herramientas de Microsoft
+  que suelen usarse para ejecutar otra cosa (`msiexec`, `regasm`, `regsvcs`,
+  `InstallUtil`, `MSBuild`, `cmstp`, `odbcconf`, `forfiles`, `schtasks`, `wmic`,
+  `bitsadmin`, `certutil`), se analiza la carga útil (el script, la DLL, el
+  `.hta`…), no el lanzador, y la entrada nunca cuenta como de confianza. Si no hay
+  archivo que analizar (comando en línea, `-EncodedCommand`, una URL), se avisa
+  como «Comando sospechoso en el inicio de Windows», sin cuarentena.
+- **Sin aviso**: los programas firmados por Microsoft dentro de `%WINDIR%`, y las
+  actualizaciones de confianza: la misma entrada cuyo programa solo cambia en
+  el número de versión de la ruta y está firmado por el mismo editor que el
+  anterior (se analiza igualmente).
+- La primera vez se toma una foto de lo que ya hay, sin avisar; lo mismo la
+  primera vez que aparece la sesión cargada de cada usuario. Los avisos se muestran una sola vez y
+  los de más de 24 horas solo aparecen en la lista.
+
+Lo que **no** hace:
+
+- Nunca borra un servicio: solo lo deshabilita (`Start=4`). No deshabilita el
+  propio servicio de ClamGuard.
+- Nunca pone en cuarentena ni quita del inicio un archivo firmado por Microsoft
+  en Windows o en la carpeta de Windows Defender (lo más probable es un falso
+  positivo), ni un archivo que hayas marcado como seguro o excluido; solo lo
+  anota en la lista.
+- Nunca retira por sí solo una entrada «Comando sospechoso» ni una limpia: eso
+  solo lo hace el usuario con **Quitar del inicio**. Lo que se hace sobre el
+  arranque solo ocurre por una detección del motor o por tu confirmación.
+- No usa avisos del registro (`RegNotifyChangeKeyValue`): comprueba el registro
+  y las carpetas **cada 30 segundos**, y vigila además las carpetas de Inicio y
+  de tareas para reaccionar antes. Una entrada puede ejecutarse antes de que se
+  revise.
+- No revisa a los usuarios sin la sesión iniciada (su colmena no está cargada)
+  ni termina procesos que ya estén en marcha.
 
 ## Protección anti-ransomware
 
@@ -522,6 +655,8 @@ Administradores tienen acceso a esta carpeta. El programa está en
 | `allowlist.txt` | Archivos marcados como seguros (SHA-256). |
 | `firewall-state.txt` | Reglas activas guardadas al usar «Bloquear todo». |
 | `tools.json` | Último resultado de cada herramienta de la página Herramientas. |
+| `startup-events.json` | Últimas 200 novedades del arranque de Windows (las escribe el servicio y las lee la interfaz). |
+| `startup-baseline.json` | Entradas del arranque ya vistas. Si se pierde o se daña, se vuelve a tomar la foto sin avisar. |
 | `logs\clamguard.log` | Registro de la interfaz. |
 | `logs\resident.log` | Registro del servicio residente. |
 | `logs\msi-install.log` | Registro de la instalación del MSI de ClamAV. |
@@ -594,7 +729,9 @@ $env:CLAMGUARD_DATA = 'D:\ClamGuardData'
 - La protección residente se basa en `FileSystemWatcher`, no en un minifiltro del
   kernel. No bloquea un archivo antes de que se ejecute: lo analiza al crearse o
   modificarse. No sustituye a una suite antivirus completa.
-- No hay protección de arranque, correo, navegación web ni memoria en tiempo real.
+- No hay protección de correo, navegación web ni memoria en tiempo real. La
+  vigilancia del arranque comprueba cada 30 segundos: no impide que una entrada
+  nueva se ejecute antes de revisarla, y no termina procesos en marcha.
 - El análisis puede consumir CPU y disco, sobre todo la primera vez que se cargan
   las firmas.
 - ClamAV puede producir falsos positivos. Revisa siempre la cuarentena antes de
@@ -659,13 +796,15 @@ escalado). `dist\` no se sube al repositorio.
 .\tools\test.ps1     # devuelve código 0 si todo pasa
 ```
 
-Unas 420 comprobaciones cargan `dist\ClamGuard.Test.exe` en un proceso aparte,
+Unas 1100 comprobaciones cargan `dist\ClamGuard.Test.exe` en un proceso aparte,
 con una carpeta de datos temporal, sin permisos de administrador, sin ClamAV
 instalado y sin red: carpetas de confianza, ataques con uniones (*junctions*)
 contra la cuarentena y el borrado, detección de un programa que suplanta a
 `clamd`, validación de URL, migración de la configuración, exclusiones, análisis
 programados, historial CSV/HTML, instalación, cuarentena, lista de seguros,
-candados, auditoría, firmas digitales, actualización diaria y traducción.
+candados, auditoría, firmas digitales, actualización diaria, carpetas vigiladas,
+unidades USB, arranque de Windows (con fuentes falsas, sin tocar el registro, las
+tareas ni los servicios reales) y traducción.
 
 ### Integración continua
 
@@ -687,6 +826,10 @@ versiones, que solo usa la actualización automática.)
 ## Créditos y licencia
 
 - **Creado por:** David Casas M
+- **Continuado por:** Christiam, con una readaptación más completa sobre la base
+  de David Casas, con funciones nuevas y mejoradas, y con Windows Defender y
+  ClamGuard funcionando juntos para reforzar la seguridad (también en **Acerca
+  de**).
 - **GitHub:** [davidcasascompetenciadigital-prog](https://github.com/davidcasascompetenciadigital-prog)
 - **YouTube:** Competencia_Digital
 - **Twitch:** davidcasasm

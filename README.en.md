@@ -21,8 +21,14 @@ ClamGuard is designed to **work alongside Windows Defender**, not to replace it.
 
 - Quick scan, folder scan, full computer scan, memory scan and scanning from the
   Explorer context menu.
-- Always-on resident protection (a Windows service), including scanning USB
-  drives when they are connected.
+- Always-on resident protection (a Windows service): it also watches AppData,
+  the Startup folders, the root of ProgramData and Outlook attachments, and it
+  scans and watches USB drives (flash drives and external disks) while they are
+  connected.
+- Windows startup monitoring: every new program added to startup (Run keys,
+  Startup folders, scheduled tasks and services) is scanned.
+- Outdated signature warning: the status turns yellow or red when the
+  signatures have not been updated for days.
 - Anti-ransomware protection with decoy files.
 - Encrypted quarantine, safe-file list and exportable threat history.
 - Coexistence with Windows Defender without ever pausing it.
@@ -111,7 +117,9 @@ visiting the pages, but the Firewall, IOC and Audit actions wait until it ends
   and the events read, refreshed every minute while the page is in view (see
   [File auditing](#file-auditing)).
 - **History**: every detection, with CSV or HTML export (see
-  [Threats and quarantine](#threats-and-quarantine)).
+  [Threats and quarantine](#threats-and-quarantine)) and, below, the **Windows
+  startup** card with what was added to startup (see
+  [Windows startup monitoring](#windows-startup-monitoring)).
 - **Tools**: Windows utilities to free up space and check the system (see
   [Windows tools](#windows-tools)).
 - **About**: version, links, license and coexistence with Windows.
@@ -129,6 +137,21 @@ visiting the pages, but the Firewall, IOC and Audit actions wait until it ends
 - **Check and update**: runs `freshclam`, reloads the signatures in `clamd` and
   shows the date and size of the database.
 
+#### Outdated signature warning
+
+Signature age is measured by the build date of the installed `daily` database
+(`daily.cld` or `daily.cvd`, whichever is newer; if its header cannot be read,
+the file date), not by the date of the last update attempt. A computer whose
+updates have been failing for days no longer shows green:
+
+- **more than 3 days**: yellow status, "Signatures are N days old";
+- **more than 7 days**: red status, "Signatures are out of date (N days)".
+
+The warning appears on the protection card of the Dashboard, in the banner at
+the top (with an **Update now** button) and in the tray icon and its text. No
+warning is shown while the signatures are being updated, and it disappears once
+an update succeeds.
+
 ### Tray icon
 
 While ClamGuard is open it shows an icon in the **notification area**. The green
@@ -142,7 +165,11 @@ scan, turn the resident on or off, and exit.
   the resident is a Windows service. You can also choose to stop it on exit (see
   [Resident protection](#resident-protection)).
 - The window does not block shutting down or signing out.
-- **Tray notifications** are shown when the resident detects a threat.
+- **Tray notifications** are shown when the resident detects a threat and when
+  something is added to Windows startup. A startup threat shows a single
+  notification ("Threat in Windows startup"), not two.
+- If the signatures are more than 3 days old the icon dot turns yellow, and red
+  after more than 7 (see [Outdated signature warning](#outdated-signature-warning)).
 
 ### Threats and quarantine
 
@@ -165,7 +192,11 @@ and PUA detections are never deleted automatically: they are only quarantined.
 The `ClamGuardResident` service starts with Windows and watches the folders set
 in **Settings → Folders**. By default it also watches the Desktop, Downloads,
 Documents and temp folders of every user on the computer. With **Scan removable
-drives (USB) when they are connected.** it fully scans each new drive.
+drives (USB) when they are connected.** it fully scans each new drive and
+watches it while it is connected (see
+[USB drives and external disks](#usb-drives-and-external-disks)). It also
+watches Windows startup (see
+[Windows startup monitoring](#windows-startup-monitoring)).
 
 - **Always on**: every time ClamGuard opens (including at logon) and ClamAV is
   installed, the service is installed if missing and started if stopped.
@@ -180,6 +211,107 @@ drives (USB) when they are connected.** it fully scans each new drive.
   dropping them.
 - Files that exceed the scan limits are not treated as threats.
 - It runs the **scheduled scan** (see [Advanced settings](#advanced-settings)).
+
+### More watched folders
+
+The **Also watch AppData, Startup, ProgramData and Outlook attachments** switch
+(**Settings → Advanced protection**, on by default) adds, for each user profile:
+
+- the user's and the common **Startup** folders;
+- `AppData\Roaming` and `AppData\Local`;
+- the Outlook attachment cache (`INetCache\Content.Outlook`);
+- the **Desktop** and **Documents**, also when they are redirected (for example
+  to OneDrive). The path is read from `User Shell Folders` in the user's loaded
+  hive; if it is not loaded, the profile's default path is used.
+
+And, for the whole computer, `C:\Users\Public` and **only the root** of
+`C:\ProgramData`, without its subfolders (loose executables are dropped there,
+but its subfolders change all the time).
+
+To keep the computer responsive, caches inside AppData that change constantly
+are not scanned: those of Chrome, Edge and Firefox, `Packages`, `INetCache`
+(except Outlook attachments), `Explorer`, `CrashDumps`, `D3DSCache` and the
+NVIDIA and AMD shader caches. Neither are the ClamGuard data folder and the
+Windows Defender folder. The resident keeps its queue limit. Folders you add or
+remove in **Settings → Folders** work as before, and with the switch off the
+same folders as in earlier versions are watched.
+
+### USB drives and external disks
+
+Besides flash drives (removable drives), ClamGuard treats **fixed disks
+connected over USB** (external disks) as USB, according to WMI
+(`MSFT_Disk.BusType = 7` or `Win32_DiskDrive.InterfaceType = 'USB'`).
+
+- When connected they are fully scanned, just like flash drives.
+- While connected, the resident watches their whole content like any other
+  folder, with the same queue and limits.
+- When you **safely eject** one, the resident releases the drive before Windows
+  gets its answer, so the eject does not fail because the drive is in use; if
+  the eject does not complete, the drive is watched again. When a drive is
+  simply unplugged, its watcher is released without errors.
+- The system drive and the drive holding ClamGuard's data are never treated as
+  USB. Drives without a letter or locked by BitLocker are skipped.
+- With **Scan removable drives (USB) when they are connected.** turned off, no
+  USB drive is scanned or watched.
+
+### Windows startup monitoring
+
+The resident service watches what runs automatically when Windows starts:
+
+- the `Run` and `RunOnce` keys of `HKLM` (64- and 32-bit views) and of every
+  user with a loaded session (`HKU\<SID>`);
+- every user's and the common **Startup** folders;
+- **scheduled tasks** (`C:\Windows\System32\Tasks`, including subfolders);
+- new **services** (`HKLM\SYSTEM\CurrentControlSet\Services` with
+  `ImagePath`). For services hosted in `svchost.exe`, their `ServiceDll` is
+  judged, not `svchost.exe`.
+
+When a new entry appears (or the program of an existing one changes), ClamGuard
+works out the file it runs (the `Run` value path, the shortcut target, the task
+action or the service `ImagePath`, without arguments and with variables
+expanded) and scans it with the engine:
+
+- **If it is malicious**: the file is quarantined (or deleted) according to the
+  threat policy, the entry is removed from startup and a "Threat in Windows
+  startup" notification is shown. If the file is in use, the entry is still
+  removed and this is noted.
+- **If it is clean**: an informational notification is shown ("X was added to
+  Windows startup"). Clicking it opens the **Windows startup** card in History,
+  where the **Remove from startup** button removes it (it asks first, with "No"
+  as the default).
+- **Launchers**: if the entry uses `cmd`, `powershell`/`pwsh`, `wscript`,
+  `cscript`, `mshta`, `rundll32`, `regsvr32` or other Microsoft tools commonly
+  used to run something else (`msiexec`, `regasm`, `regsvcs`, `InstallUtil`,
+  `MSBuild`, `cmstp`, `odbcconf`, `forfiles`, `schtasks`, `wmic`, `bitsadmin`,
+  `certutil`), the payload is scanned (the script, the DLL, the `.hta`…), not the
+  launcher, and the entry never counts as trusted. If there is no file to scan
+  (an inline command, `-EncodedCommand`, a URL), it is reported as "Suspicious
+  command in Windows startup", without quarantine.
+- **No notification**: programs signed by Microsoft inside `%WINDIR%`, and
+  trusted updates: the same entry whose program only changes in the version
+  number of its path and is signed by the same publisher as before (it is still
+  scanned).
+- The first time, a snapshot of what is already there is taken without
+  notifying; the same happens the first time each user's loaded session is
+  seen. Notifications are shown only once, and those older than 24 hours only
+  appear in the list.
+
+What it does **not** do:
+
+- It never deletes a service: it only disables it (`Start=4`). It does not
+  disable ClamGuard's own service.
+- It never quarantines or removes from startup a file signed by Microsoft in
+  Windows or in the Windows Defender folder (that is most likely a false
+  positive), nor a file you marked as safe or excluded; it only records it in
+  the list.
+- It never removes a "Suspicious command" entry or a clean one on its own: only
+  you can, with **Remove from startup**. Anything done to Windows startup only
+  happens after an engine detection or your confirmation.
+- It does not use registry notifications (`RegNotifyChangeKeyValue`): it checks
+  the registry and folders **every 30 seconds**, and also watches the Startup
+  and tasks folders to react sooner. An entry may run before it is checked.
+- It does not check users without a loaded session (their hive is not loaded)
+  and it does not terminate processes that are already running.
 
 ## Anti-ransomware protection
 
@@ -513,6 +645,8 @@ Administrators can access this folder. The program lives in
 | `allowlist.txt` | Files marked as safe (SHA-256). |
 | `firewall-state.txt` | Active rules saved when using "Block all". |
 | `tools.json` | Last result of each tool on the Tools page. |
+| `startup-events.json` | The last 200 Windows startup events (written by the service, read by the interface). |
+| `startup-baseline.json` | Startup entries already seen. If it is lost or damaged, a new snapshot is taken without notifying. |
 | `logs\clamguard.log` | Interface log. |
 | `logs\resident.log` | Resident service log. |
 | `logs\msi-install.log` | ClamAV MSI installation log. |
@@ -585,7 +719,9 @@ $env:CLAMGUARD_DATA = 'D:\ClamGuardData'
 - Resident protection is based on `FileSystemWatcher`, not on a kernel
   minifilter. It does not block a file before it runs: it scans it when it is
   created or modified. It is not a replacement for a full antivirus suite.
-- There is no boot, email, web browsing or real-time memory protection.
+- There is no email, web browsing or real-time memory protection. Startup
+  monitoring checks every 30 seconds: it does not stop a new entry from running
+  before it is checked, and it does not terminate running processes.
 - Scanning can use CPU and disk, especially the first time the signatures are
   loaded.
 - ClamAV can produce false positives. Always review the quarantine before
@@ -649,13 +785,14 @@ reference for checking scaling). `dist\` is not committed.
 .\tools\test.ps1     # returns exit code 0 if everything passes
 ```
 
-About 420 checks load `dist\ClamGuard.Test.exe` in a separate process, with a
+About 1100 checks load `dist\ClamGuard.Test.exe` in a separate process, with a
 temporary data folder, without administrator rights, without ClamAV installed
 and without network access: trusted folders, junction attacks against
 quarantine and deletion, detection of a program impersonating `clamd`, URL
 validation, settings migration, exclusions, scheduled scans, CSV/HTML history,
 installation, quarantine, safe list, locks, auditing, digital signatures, daily
-update and translation.
+update, watched folders, USB drives, Windows startup (with fake sources, without
+touching the real registry, tasks or services) and translation.
 
 ### Continuous integration
 
@@ -677,6 +814,9 @@ by the automatic update.)
 ## Credits and license
 
 - **Created by:** David Casas M
+- **Continued by:** Christiam, with a more complete rework built on David Casas's
+  foundation, with new and improved features, and Windows Defender and ClamGuard
+  working together for stronger security (also shown in **About**).
 - **GitHub:** [davidcasascompetenciadigital-prog](https://github.com/davidcasascompetenciadigital-prog)
 - **YouTube:** Competencia_Digital
 - **Twitch:** davidcasasm
