@@ -403,8 +403,9 @@ namespace ClamGuard
                 if (IsDisposed) return;
                 RefreshSignatureAge();
                 ApplyResidentState(ResidentService.GetState());
-                CheckThreatNotification();
+                // Primero el arranque: así una amenaza del arranque solo muestra su propio globo.
                 CheckStartupNotifications();
+                CheckThreatNotification();
             };
             _trayTimer.Start();
 
@@ -2273,7 +2274,7 @@ namespace ClamGuard
         /// <summary>
         /// Avisa en la bandeja cuando el servicio residente registra una amenaza.
         /// </summary>
-        private void CheckThreatNotification()
+        public void CheckThreatNotification()
         {
             try
             {
@@ -2285,19 +2286,58 @@ namespace ClamGuard
                 HistoryPage history = _pages == null ? null : _pages.Get("history") as HistoryPage;
                 if (history != null && string.Equals(_pages.CurrentKey, "history", StringComparison.Ordinal))
                     history.RefreshRecords();
-                if (_tray == null) return;
-                _tray.BalloonTipTitle = L10n.Tr("ClamGuard: amenaza detectada");
-                _tray.BalloonTipText = (state.LastThreatName ?? "Amenaza") + "\n" + (state.LastThreatPath ?? string.Empty);
-                _tray.BalloonTipIcon = ToolTipIcon.Warning;
+                AppendLog(LogLevel.Threat, "Amenaza detectada: " + state.LastThreatPath + " [" + state.LastThreatName + "]");
+                // Una amenaza del arranque ya tiene su propio globo («Amenaza en el inicio
+                // de Windows»): no se muestran dos por la misma detección.
+                if (IsStartupThreat(state.LastThreatPath, AppState.ParseUtc(state.LastThreatUtc), StartupEventStore.Load()))
+                    return;
+                string title = L10n.Tr("ClamGuard: amenaza detectada");
+                string text = (state.LastThreatName ?? "Amenaza") + "\n" + (state.LastThreatPath ?? string.Empty);
+                Action<string, string, ToolTipIcon> hook = BalloonHook;
                 // Al pulsar el aviso se abre el Historial.
+                if (hook != null)
+                {
+                    hook(title, text, ToolTipIcon.Warning);
+                    _balloonShowsThreat = true;
+                    _balloonShowsStartup = false;
+                    return;
+                }
+                if (_tray == null) return;
+                _tray.BalloonTipTitle = title;
+                _tray.BalloonTipText = text;
+                _tray.BalloonTipIcon = ToolTipIcon.Warning;
                 _balloonShowsThreat = true;
                 _balloonShowsStartup = false;
                 _tray.ShowBalloonTip(8000);
-                AppendLog(LogLevel.Threat, "Amenaza detectada: " + state.LastThreatPath + " [" + state.LastThreatName + "]");
             }
             catch
             {
             }
+        }
+
+        /// <summary>
+        /// Margen entre la amenaza que anota la cuarentena y el evento del arranque
+        /// que el servicio escribe justo después (tras retirar la entrada).
+        /// </summary>
+        public static readonly TimeSpan StartupThreatWindow = TimeSpan.FromMinutes(5);
+
+        /// <summary>
+        /// La amenaza registrada (ruta y hora) es la de un evento «Amenaza» del arranque:
+        /// el mismo archivo con una diferencia de hora de como mucho
+        /// <see cref="StartupThreatWindow"/>.
+        /// </summary>
+        public static bool IsStartupThreat(string path, DateTime? threatUtc, IList<StartupEvent> events)
+        {
+            if (string.IsNullOrEmpty(path) || !threatUtc.HasValue || events == null) return false;
+            DateTime when = threatUtc.Value.ToUniversalTime();
+            foreach (StartupEvent e in events)
+            {
+                if (e == null || e.Verdict != StartupVerdict.Threat) continue;
+                if (!string.Equals(e.Target, path, StringComparison.OrdinalIgnoreCase)) continue;
+                TimeSpan diff = e.Utc.ToUniversalTime() - when;
+                if (diff.Duration() <= StartupThreatWindow) return true;
+            }
+            return false;
         }
 
         /// <summary>
@@ -2535,17 +2575,18 @@ namespace ClamGuard
             CancellationTokenSource cts = new CancellationTokenSource();
             _operation = cts;
             SetBusy(true, "Comprobando firmas de virus…", true);
-            // Mientras se actualiza no se avisa de firmas viejas.
-            _updatingSignatures = true;
-            RefreshSignatureAge();
-            UpdateTray(ResidentService.GetState());
-            _progress.IsIndeterminate = true;
-            _lblPercent.Text = string.Empty;
-            AppendLog(LogLevel.Info, "Comprobando actualizaciones de firmas...");
-
             UpdateResult result = null;
+            // Mientras se actualiza no se avisa de firmas viejas. El indicador se
+            // apaga siempre, aunque algo falle, para que el aviso no quede oculto.
+            _updatingSignatures = true;
             try
             {
+                RefreshSignatureAge();
+                UpdateTray(ResidentService.GetState());
+                _progress.IsIndeterminate = true;
+                _lblPercent.Text = string.Empty;
+                AppendLog(LogLevel.Info, "Comprobando actualizaciones de firmas...");
+
                 result = await Task.Run(delegate
                 {
                     return ClamAv.RunFreshclam(_settings, cts.Token, delegate(string line)
@@ -2558,7 +2599,10 @@ namespace ClamGuard
             {
                 AppendLog(LogLevel.Error, "Error al actualizar: " + ex.Message);
             }
-            _updatingSignatures = false;
+            finally
+            {
+                _updatingSignatures = false;
+            }
 
             if (IsDisposed) return false;
             _operation = null;

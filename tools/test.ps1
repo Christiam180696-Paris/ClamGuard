@@ -4420,6 +4420,18 @@ try {
     Check 'Vigilancia ampliada: carpeta de Windows Defender excluida' ([ClamGuard.PathPatterns]::IsExcluded("$pd\Microsoft\Windows Defender\Scans\x", $ex))
     Check 'Vigilancia ampliada: el residente descarta las caches' ([ClamGuard.FileMonitor]::IsIgnoredPath("$u\Local\Google\Chrome\User Data\Default\Cache\x"))
     Check 'Vigilancia ampliada: el residente no descarta AppData\Roaming' (-not [ClamGuard.FileMonitor]::IsIgnoredPath("$u\Roaming\evil.exe"))
+    # Patrones partidos una sola vez (camino caliente del residente): mismo resultado que la lista.
+    $cset = [ClamGuard.PathPatterns]::Compile($ex)
+    $cmpPaths = $cachePaths + @("$u\Roaming\evil.exe", "$u\Local\Programs\x\x.exe",
+        "$u\Local\Microsoft\Windows\INetCache\Content.Outlook\AB12\factura.exe", "$u\Local\Temp\x.exe",
+        "$pd\Microsoft\Windows Defender\Scans\x", 'C:\Users\a\AppData\Local\Packages2\x', 'C:\', 'C:\Users\a\AppData')
+    $cmpDiff = @($cmpPaths | Where-Object { [ClamGuard.PathPatterns]::IsExcluded($_, $cset) -ne [ClamGuard.PathPatterns]::IsExcluded($_, $ex) })
+    Check 'Vigilancia ampliada: patrones precompilados dan el mismo resultado' ($cset -ne $null -and $cset.Count -eq $ex.Count -and $cmpDiff.Count -eq 0) ($cmpDiff -join ' | ')
+    Check 'Vigilancia ampliada: patrones precompilados con la carpeta de datos' ([ClamGuard.PathPatterns]::IsExcluded((Join-Path ([ClamGuard.AppPaths]::DataDir) 'quarantine\x.exe'), $cset))
+    Check 'Vigilancia ampliada: patrones precompilados vacios o nulos no excluyen' (-not [ClamGuard.PathPatterns]::IsExcluded('C:\x', [ClamGuard.PathPatterns]::Compile($null)) -and -not [ClamGuard.PathPatterns]::IsExcluded('', $cset))
+    $ro1 = [ClamGuard.AppPaths]::RootOnlyMonitorPaths(); $ro1.Add('C:\Otra')
+    $ro2 = [ClamGuard.AppPaths]::RootOnlyMonitorPaths()
+    Check 'Vigilancia ampliada: la lista de solo raiz guardada no se altera desde fuera' ($ro2.Count -eq 1 -and $ro2[0] -ieq $pd -and -not [ClamGuard.AppPaths]::IsRootOnlyMonitorPath('C:\Otra')) ($ro2 -join ' | ')
 
     Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
 using System;
@@ -5704,6 +5716,61 @@ try {
     if ($siForm -ne $null) { $siForm.Dispose() }
     if ($siEnForm -ne $null) { $siEnForm.Dispose() }
     [ClamGuard.L10n]::Load('es-ES')
+    if (Test-Path $siFile) { Remove-Item $siFile -Force }
+    if (Test-Path $siSaved) { Move-Item $siSaved $siFile -Force }
+}
+
+# --- Proteccion: una amenaza del arranque avisa una sola vez -----------------------------
+Section 'Proteccion: amenaza del arranque sin globo doble'
+$dbMf = $null
+try {
+    if (Test-Path $siFile) { Move-Item $siFile $siSaved -Force }
+    [ClamGuard.StateStore]::Mutate([Action[ClamGuard.AppState]]{ param($s) $s.LastStartupEventShown = 0 })
+    $script:siBalloons.Clear()
+    $dbMf = [ClamGuard.MainForm]::new($false, $null, $true)
+    $dbMf.BalloonHook = $siHook
+    $dbPath = 'C:\Users\Ana\AppData\Roaming\doble.exe'
+
+    # El servicio pone en cuarentena (amenaza generica) y luego escribe el evento del arranque.
+    [ClamGuard.StateStore]::RecordThreat($dbPath, 'Win.Test.Doble')
+    $null = New-StartupTestEvent 'Threat' 'AppDoble' $dbPath 0 $true $null
+    $dbMf.CheckThreatNotification()
+    $dbMf.CheckStartupNotifications()
+    $dbTexts = @($script:siBalloons)
+    Check 'Inicio: amenaza del arranque, un solo globo (el del inicio)' ($dbTexts.Count -eq 1 -and $dbTexts[0].Contains('Amenaza en el inicio de Windows: AppDoble')) ($dbTexts -join ' / ')
+
+    # Mismo caso, con el orden del temporizador (primero el arranque).
+    $script:siBalloons.Clear()
+    $dbPath2 = 'C:\Users\Ana\AppData\Roaming\doble2.exe'
+    [ClamGuard.StateStore]::RecordThreat($dbPath2.ToUpperInvariant(), 'Win.Test.Doble2')
+    $null = New-StartupTestEvent 'Threat' 'AppDoble2' $dbPath2 0 $true $null
+    $dbMf.CheckStartupNotifications()
+    $dbMf.CheckThreatNotification()
+    $dbTexts = @($script:siBalloons)
+    Check 'Inicio: amenaza del arranque, un solo globo tambien en el orden del temporizador' ($dbTexts.Count -eq 1 -and $dbTexts[0].Contains('AppDoble2')) ($dbTexts -join ' / ')
+
+    # Una amenaza de otro archivo sigue avisando con el globo generico.
+    $script:siBalloons.Clear()
+    [ClamGuard.StateStore]::RecordThreat('C:\Users\Ana\Downloads\otra.exe', 'Win.Test.Otra')
+    $dbMf.CheckStartupNotifications()
+    $dbMf.CheckThreatNotification()
+    $dbTexts = @($script:siBalloons)
+    Check 'Inicio: una amenaza fuera del arranque avisa como siempre' ($dbTexts.Count -eq 1 -and $dbTexts[0].StartsWith('ClamGuard: amenaza detectada|Win.Test.Otra') -and $dbTexts[0].Contains('C:\Users\Ana\Downloads\otra.exe') -and $dbTexts[0].EndsWith('|Warning')) ($dbTexts -join ' / ')
+
+    # El mismo archivo detectado mucho despues de su evento del arranque tambien avisa.
+    $script:siBalloons.Clear()
+    $dbOld = 'C:\Users\Ana\AppData\Roaming\antigua.exe'
+    $null = New-StartupTestEvent 'Threat' 'AppAntigua' $dbOld 2 $true $null
+    $dbMf.CheckStartupNotifications()
+    $script:siBalloons.Clear()
+    [ClamGuard.StateStore]::RecordThreat($dbOld, 'Win.Test.Antigua')
+    $dbMf.CheckThreatNotification()
+    $dbTexts = @($script:siBalloons)
+    Check 'Inicio: el mismo archivo horas despues avisa con el globo generico' ($dbTexts.Count -eq 1 -and $dbTexts[0].Contains('Win.Test.Antigua')) ($dbTexts -join ' / ')
+} catch {
+    Check 'Inicio: las pruebas del globo doble se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    if ($dbMf -ne $null) { $dbMf.Dispose() }
     if (Test-Path $siFile) { Remove-Item $siFile -Force }
     if (Test-Path $siSaved) { Move-Item $siSaved $siFile -Force }
 }

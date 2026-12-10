@@ -297,8 +297,20 @@ namespace ClamGuard
         /// </summary>
         public static List<string> RootOnlyMonitorPaths()
         {
+            return new List<string>(RootOnlyMonitorPathsCached());
+        }
+
+        // GetFolderPath se consulta una vez: IsRootOnlyMonitorPath se usa en cada
+        // evento de archivo del residente.
+        private static List<string> _rootOnlyMonitorPaths;
+
+        private static List<string> RootOnlyMonitorPathsCached()
+        {
+            List<string> cached = _rootOnlyMonitorPaths;
+            if (cached != null) return cached;
             List<string> list = new List<string>();
             AddUnique(list, Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData));
+            _rootOnlyMonitorPaths = list;
             return list;
         }
 
@@ -307,7 +319,7 @@ namespace ClamGuard
             if (string.IsNullOrEmpty(path)) return false;
             try
             {
-                return ContainsPath(RootOnlyMonitorPaths(), Path.GetFullPath(path).TrimEnd('\\'));
+                return ContainsPath(RootOnlyMonitorPathsCached(), Path.GetFullPath(path).TrimEnd('\\'));
             }
             catch
             {

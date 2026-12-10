@@ -55,6 +55,38 @@ namespace ClamGuard
             return excluded;
         }
 
+        /// <summary>
+        /// Parte los patrones una sola vez, para el camino caliente del residente
+        /// (cada evento de archivo). Los nulos y vacíos se ignoran.
+        /// </summary>
+        public static PathPatternSet Compile(IList<string> patterns)
+        {
+            return new PathPatternSet(patterns);
+        }
+
+        /// <summary>Igual que <see cref="IsExcluded(string, IList{string})"/>, con patrones ya partidos.</summary>
+        public static bool IsExcluded(string path, PathPatternSet patterns)
+        {
+            if (string.IsNullOrEmpty(path) || patterns == null) return false;
+            string[] p = Split(path);
+            if (p.Length == 0) return false;
+            bool excluded = false;
+            for (int i = 0; i < patterns.Segments.Length; i++)
+            {
+                string[] q = patterns.Segments[i];
+                if (q.Length == 0 || q.Length > p.Length) continue;
+                if (patterns.Exceptions[i])
+                {
+                    if (PrefixMatches(p, q, q.Length, false)) return false;
+                }
+                else if (!excluded && PrefixMatches(p, q, q.Length, false))
+                {
+                    excluded = true;
+                }
+            }
+            return excluded;
+        }
+
         public static bool IsException(string pattern)
         {
             return pattern != null && pattern.StartsWith(ExceptionPrefix, StringComparison.Ordinal);
@@ -76,10 +108,45 @@ namespace ClamGuard
             return true;
         }
 
-        private static string[] Split(string value)
+        internal static string[] Split(string value)
         {
             if (string.IsNullOrEmpty(value)) return new string[0];
             return value.Replace('/', '\\').Split(new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+        }
+    }
+
+    /// <summary>
+    /// Patrones de <see cref="PathPatterns"/> ya partidos en segmentos (ver
+    /// <see cref="PathPatterns.Compile"/>). Inmutable.
+    /// </summary>
+    public sealed class PathPatternSet
+    {
+        internal readonly string[][] Segments;
+        internal readonly bool[] Exceptions;
+
+        internal PathPatternSet(IList<string> patterns)
+        {
+            List<string[]> segments = new List<string[]>();
+            List<bool> exceptions = new List<bool>();
+            if (patterns != null)
+            {
+                for (int i = 0; i < patterns.Count; i++)
+                {
+                    string pattern = patterns[i];
+                    if (string.IsNullOrEmpty(pattern)) continue;
+                    bool exception = PathPatterns.IsException(pattern);
+                    segments.Add(PathPatterns.Split(exception ? pattern.Substring(PathPatterns.ExceptionPrefix.Length) : pattern));
+                    exceptions.Add(exception);
+                }
+            }
+            Segments = segments.ToArray();
+            Exceptions = exceptions.ToArray();
+        }
+
+        /// <summary>Número de patrones (sin contar los nulos o vacíos).</summary>
+        public int Count
+        {
+            get { return Segments.Length; }
         }
     }
 }

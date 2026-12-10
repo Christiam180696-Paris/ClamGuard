@@ -37,6 +37,8 @@ namespace ClamGuard
 
         // Cachés y carpetas que no se analizan aunque estén dentro de una carpeta vigilada.
         private static readonly List<string> Exclusions = AppPaths.MonitorExclusions();
+        // Los mismos patrones ya partidos, para cada evento de archivo.
+        private static readonly PathPatternSet CompiledExclusions = PathPatterns.Compile(Exclusions);
 
         private readonly Func<AppSettings> _settings;
         private readonly ClamdHost _clamd;
@@ -387,7 +389,7 @@ namespace ClamGuard
         {
             if (string.IsNullOrEmpty(path)) return true;
             if (AppPaths.IsUnder(path, AppPaths.DataDir)) return true;
-            if (PathPatterns.IsExcluded(path, Exclusions)) return true;
+            if (PathPatterns.IsExcluded(path, CompiledExclusions)) return true;
             if (DefenderPaths.IsDefenderPath(path)) return true;
             if (CanaryStore.IsCanaryName(Path.GetFileName(path))) return true;
             if (path.IndexOf(@"\System Volume Information", StringComparison.OrdinalIgnoreCase) >= 0) return true;
@@ -892,12 +894,13 @@ namespace ClamGuard
         {
             List<string> targets = new List<string>();
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return targets;
+            PathPatternSet compiled = PathPatterns.Compile(patterns);
             if (rootOnly)
             {
                 try
                 {
                     foreach (string file in Directory.GetFiles(root))
-                        if (!PathPatterns.IsExcluded(file, patterns)) targets.Add(file);
+                        if (!PathPatterns.IsExcluded(file, compiled)) targets.Add(file);
                 }
                 catch
                 {
@@ -920,7 +923,7 @@ namespace ClamGuard
                     DirectoryInfo info = new DirectoryInfo(dir);
                     if ((info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
                     foreach (FileInfo file in info.GetFiles())
-                        if (!PathPatterns.IsExcluded(file.FullName, patterns)) targets.Add(file.FullName);
+                        if (!PathPatterns.IsExcluded(file.FullName, compiled)) targets.Add(file.FullName);
                     foreach (DirectoryInfo sub in info.GetDirectories())
                         if (!SkipWhole(sub.FullName, patterns)) stack.Push(sub.FullName);
                 }
