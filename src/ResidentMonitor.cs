@@ -1050,6 +1050,19 @@ namespace ClamGuard
         }
     }
 
+    /// <summary>Resultado de la cuarentena o el borrado de una amenaza.</summary>
+    public enum ThreatActionOutcome
+    {
+        // En cuarentena o eliminado.
+        Done,
+        // El archivo ya no existía (lo eliminó otro programa).
+        Gone,
+        // En uso: queda en pending-quarantine.json para el reinicio.
+        Pending,
+        // Error.
+        Failed
+    }
+
     /// <summary>
     /// Aplica la política configurada ante una amenaza detectada.
     /// </summary>
@@ -1136,38 +1149,60 @@ namespace ClamGuard
             string note = StopFor(path, signature, log);
 
             if (settings.IsDeletePolicy && !IsHeuristic(signature))
-            {
-                bool inUse;
-                string error;
-                bool deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, out inUse, out error);
-                if (!deleted && inUse && File.Exists(path))
-                {
-                    Pause();
-                    deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, out inUse, out error);
-                }
-                if (deleted)
-                {
-                    if (log != null) log(LogLevel.Ok, "Archivo eliminado: " + path);
-                }
-                else if (!File.Exists(path))
-                {
-                    NoteRemovedByOther(path, signature, note, log);
-                }
-                else if (inUse)
-                {
-                    PendingQuarantine.Add(path, signature);
-                    ThreatHistory.Add(FullPath(path), signature ?? string.Empty, ThreatHistory.WithNote(ActionPendingDelete, note), string.Empty);
-                    // Error: la vigilancia del arranque lo anota como «en uso». Lo borra el
-                    // servicio al arrancar (PendingQuarantine), con la ruta verificada.
-                    if (log != null) log(LogLevel.Error, "El archivo está en uso; se eliminará al reiniciar: " + path);
-                }
-                else if (log != null)
-                {
-                    log(LogLevel.Error, "No se pudo eliminar " + path + ": " + error);
-                }
-                return;
-            }
+                DeleteOrPend(path, signature, note, log);
+            else
+                QuarantineOrPend(path, signature, note, log);
+        }
 
+        /// <summary>
+        /// Borra el archivo (con la nota del corte en el historial). Si está en uso se reintenta
+        /// una vez tras <see cref="RetryDelay"/> y, si aún falla, queda en
+        /// <see cref="PendingQuarantine"/>. No comprueba exclusiones ni corta: quien llama ya
+        /// lo hizo. También lo usa el diálogo del análisis manual.
+        /// </summary>
+        public static ThreatActionOutcome DeleteOrPend(string path, string signature, string note,
+            Action<LogLevel, string> log)
+        {
+            bool inUse;
+            string error;
+            bool deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, out inUse, out error);
+            if (!deleted && inUse && File.Exists(path))
+            {
+                Pause();
+                deleted = QuarantineStore.DeleteFilePermanently(path, signature, note, out inUse, out error);
+            }
+            if (deleted)
+            {
+                if (log != null) log(LogLevel.Ok, "Archivo eliminado: " + path);
+                return ThreatActionOutcome.Done;
+            }
+            if (!File.Exists(path))
+            {
+                NoteRemovedByOther(path, signature, note, log);
+                return ThreatActionOutcome.Gone;
+            }
+            if (inUse)
+            {
+                PendingQuarantine.Add(path, signature);
+                ThreatHistory.Add(FullPath(path), signature ?? string.Empty, ThreatHistory.WithNote(ActionPendingDelete, note), string.Empty);
+                // Error: la vigilancia del arranque lo anota como «en uso». Lo borra el
+                // servicio al arrancar (PendingQuarantine), con la ruta verificada.
+                if (log != null) log(LogLevel.Error, "El archivo está en uso; se eliminará al reiniciar: " + path);
+                return ThreatActionOutcome.Pending;
+            }
+            if (log != null) log(LogLevel.Error, "No se pudo eliminar " + path + ": " + error);
+            return ThreatActionOutcome.Failed;
+        }
+
+        /// <summary>
+        /// Pone el archivo en cuarentena (con la nota del corte en el historial). Si está en uso
+        /// se reintenta una vez tras <see cref="RetryDelay"/> y, si aún falla, queda en
+        /// <see cref="PendingQuarantine"/>. No comprueba exclusiones ni corta: quien llama ya
+        /// lo hizo. También lo usa el diálogo del análisis manual.
+        /// </summary>
+        public static ThreatActionOutcome QuarantineOrPend(string path, string signature, string note,
+            Action<LogLevel, string> log)
+        {
             Func<string, string, string, QuarantineResult> quarantine = QuarantineAction();
             QuarantineResult result = quarantine(path, signature, note);
             if (!result.Success && result.InUse && File.Exists(path))
@@ -1178,23 +1213,24 @@ namespace ClamGuard
             if (result.Success)
             {
                 if (log != null) log(LogLevel.Ok, "Puesto en cuarentena: " + path);
+                return ThreatActionOutcome.Done;
             }
-            else if (!File.Exists(path))
+            if (!File.Exists(path))
             {
                 NoteRemovedByOther(path, signature, note, log);
+                return ThreatActionOutcome.Gone;
             }
-            else if (result.InUse)
+            if (result.InUse)
             {
                 PendingQuarantine.Add(path, signature);
                 ThreatHistory.Add(FullPath(path), signature ?? string.Empty, ThreatHistory.WithNote(ActionPendingQuarantine, note),
                     result.Entry == null ? string.Empty : result.Entry.Sha256);
                 // Error: la vigilancia del arranque lo anota como «en uso».
                 if (log != null) log(LogLevel.Error, "El archivo está en uso; se pondrá en cuarentena al reiniciar: " + path);
+                return ThreatActionOutcome.Pending;
             }
-            else if (log != null)
-            {
-                log(LogLevel.Error, "No se pudo poner en cuarentena " + path + ": " + result.Error);
-            }
+            if (log != null) log(LogLevel.Error, "No se pudo poner en cuarentena " + path + ": " + result.Error);
+            return ThreatActionOutcome.Failed;
         }
 
         /// <summary>

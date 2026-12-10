@@ -39,6 +39,13 @@ namespace ClamGuard
         public Func<string, string, MessageBoxButtons, MessageBoxIcon, DialogResult> Ask;
 
         /// <summary>
+        /// Corte de los procesos de una detección del análisis manual al conocerse el resultado
+        /// (sustituible en las pruebas). Sigue la política: las heurísticas y PUA firmadas no se
+        /// cortan hasta que el usuario elige Cuarentena o Borrar en <see cref="ThreatDialog"/>.
+        /// </summary>
+        public Func<string, string, KillReport> StopProcesses = ProcessTerminator.StopForDetection;
+
+        /// <summary>
         /// Comprueba si el servicio residente está activo; si es null, se consulta
         /// el servicio. Tambien para pruebas.
         /// </summary>
@@ -2208,11 +2215,15 @@ namespace ClamGuard
             _lblPercent.Text = string.Empty;
             Progress<ScanProgress> progress = new Progress<ScanProgress>(UpdateScanProgress);
             ScanResult result = null;
+            Dictionary<string, string> stopNotes = null;
             try
             {
                 result = await Task.Run(delegate
                 {
-                    return Scanner.ScanMemory(_settings, cts.Token, progress, new Action<LogLevel, string>(LogFromAnyThread));
+                    ScanResult found = Scanner.ScanMemory(_settings, cts.Token, progress, new Action<LogLevel, string>(LogFromAnyThread));
+                    // Las detecciones se cortan en cuanto se conocen, antes de mostrar nada.
+                    stopNotes = StopDetectedProcesses(found);
+                    return found;
                 });
             }
             catch (Exception ex)
@@ -2238,7 +2249,10 @@ namespace ClamGuard
                     "cuarentena porque el archivo está en uso, cierra el programa o reinicia y vuelve a intentarlo.",
                     "Análisis de memoria", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 using (ThreatDialog dialog = new ThreatDialog(result, _settings, new Action<LogLevel, string>(LogFromAnyThread)))
+                {
+                    dialog.DetectionNotes = stopNotes;
                     dialog.ShowDialog(this);
+                }
                 RefreshStatusAsync();
             }
             else
@@ -2554,12 +2568,16 @@ namespace ClamGuard
 
             Progress<ScanProgress> progress = new Progress<ScanProgress>(UpdateScanProgress);
             ScanResult result = null;
+            Dictionary<string, string> stopNotes = null;
             try
             {
                 result = await Task.Run(delegate
                 {
-                    return Scanner.Scan(_settings, targets, cts.Token, progress,
+                    ScanResult found = Scanner.Scan(_settings, targets, cts.Token, progress,
                         new Action<LogLevel, string>(LogFromAnyThread));
+                    // Las detecciones se cortan en cuanto se conocen, antes de mostrar nada.
+                    stopNotes = StopDetectedProcesses(found);
+                    return found;
                 });
             }
             catch (Exception ex)
@@ -2607,6 +2625,7 @@ namespace ClamGuard
                 using (ThreatDialog dialog = new ThreatDialog(result, _settings,
                     new Action<LogLevel, string>(LogFromAnyThread)))
                 {
+                    dialog.DetectionNotes = stopNotes;
                     dialog.ShowDialog(this);
                 }
                 RefreshStatusAsync();
@@ -2615,6 +2634,34 @@ namespace ClamGuard
             {
                 AppendLog(LogLevel.Ok, "El equipo está limpio. No se encontraron amenazas.");
             }
+        }
+
+        /// <summary>
+        /// Corta los procesos de cada detección de un análisis manual en cuanto se conoce el
+        /// resultado (también si se canceló), con <see cref="StopProcesses"/>. Devuelve la nota
+        /// de cada ruta para el historial y la anota en el registro. Nunca lanza.
+        /// </summary>
+        public Dictionary<string, string> StopDetectedProcesses(ScanResult result)
+        {
+            Dictionary<string, string> notes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Func<string, string, KillReport> stop = StopProcesses;
+            if (result == null || stop == null) return notes;
+            foreach (ScanThreat threat in result.Threats)
+            {
+                if (threat == null || string.IsNullOrEmpty(threat.Path) || notes.ContainsKey(threat.Path)) continue;
+                try
+                {
+                    KillReport report = stop(threat.Path, threat.Signature);
+                    string note = report == null || report.Note == null ? string.Empty : report.Note;
+                    notes[threat.Path] = note;
+                    if (note.Length > 0) LogFromAnyThread(LogLevel.Info, "Corte de procesos (" + threat.Path + "): " + note);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("Corte de procesos: " + ex.Message);
+                }
+            }
+            return notes;
         }
 
         private void UpdateScanProgress(ScanProgress value)

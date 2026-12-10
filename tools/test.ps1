@@ -6665,6 +6665,224 @@ try {
     if (Test-Path $fxDir) { Remove-Item $fxDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+Section 'Proteccion: cortar procesos en el analisis manual'
+$msDir = Join-Path ([IO.Path]::GetTempPath()) ('ClamGuardTest-ms-' + [Guid]::NewGuid().ToString('N'))
+$msMf = $null
+$msDlg = @()
+$msTA = [ClamGuard.ThreatActions]
+try {
+    New-Item -ItemType Directory -Path $msDir | Out-Null
+    Add-Type -ReferencedAssemblies $refDll, 'System.Windows.Forms' -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Windows.Forms;
+public class MsSource : ClamGuard.IProcessSource
+{
+    public Dictionary<string, int> Pids = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    public IList<ClamGuard.ProcessIdentity> ProcessesWithImage(string path)
+    {
+        List<ClamGuard.ProcessIdentity> r = new List<ClamGuard.ProcessIdentity>();
+        int pid;
+        if (Pids.TryGetValue(path, out pid))
+        {
+            ClamGuard.ProcessIdentity p = new ClamGuard.ProcessIdentity();
+            p.Pid = pid; p.StartTime = 1000 + pid; p.Image = path;
+            r.Add(p);
+        }
+        return r;
+    }
+    public IList<ClamGuard.ProcessIdentity> ProcessesWithModule(string dllPath) { return new List<ClamGuard.ProcessIdentity>(); }
+}
+public class MsRec
+{
+    public MsSource Source = new MsSource();
+    public HashSet<string> Signed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public List<int> Killed = new List<int>();
+    public List<string> Calls = new List<string>();
+    public List<string> Asked = new List<string>();
+    public DialogResult Answer = DialogResult.OK;
+    public bool QuarantineInUse;
+    private ClamGuard.KillOutcome Kill(ClamGuard.ProcessIdentity p) { Killed.Add(p.Pid); return ClamGuard.KillOutcome.Exited; }
+    private bool IsSigned(string image) { return Signed.Contains(image); }
+    private static bool Never(string image) { return false; }
+    private ClamGuard.KillReport Run(string path, string signature, bool confirmed)
+    {
+        Calls.Add((confirmed ? "stop!:" : "stop:") + Path.GetFileName(path));
+        return ClamGuard.ProcessTerminator.StopForDetection(path, signature, Source, Kill, Never, IsSigned, Never, confirmed);
+    }
+    public ClamGuard.KillReport Stop(string path, string signature) { return Run(path, signature, false); }
+    public ClamGuard.KillReport StopConfirmed(string path, string signature) { return Run(path, signature, true); }
+    public ClamGuard.QuarantineResult Quarantine(string path, string signature, string note)
+    {
+        Calls.Add("quarantine:" + Path.GetFileName(path));
+        if (QuarantineInUse)
+        {
+            ClamGuard.QuarantineResult f = new ClamGuard.QuarantineResult();
+            f.InUse = true;
+            f.Error = "en uso";
+            return f;
+        }
+        return ClamGuard.QuarantineStore.QuarantineFile(path, signature, note);
+    }
+    public DialogResult Ask(string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon)
+    {
+        Asked.Add(text);
+        return Answer;
+    }
+    public Func<string, string, ClamGuard.KillReport> StopFunc() { return Stop; }
+    public Func<string, string, ClamGuard.KillReport> StopConfirmedFunc() { return StopConfirmed; }
+    public Func<string, string, string, ClamGuard.QuarantineResult> QuarantineFunc() { return Quarantine; }
+    public Func<string, string, MessageBoxButtons, MessageBoxIcon, DialogResult> AskFunc() { return Ask; }
+}
+"@
+    $PKP = [ClamGuard.ProcessKillPolicy]
+    $KD = [ClamGuard.KillDecision]
+    $msNo = [Func[string, bool]]{ param($s) $false }
+    $msYes = [Func[string, bool]]{ param($s) $true }
+    $msApp = 'C:\Program Files\App\app.exe'
+
+    # 1. Politica: la eleccion del usuario corta una heuristica firmada, nunca lo protegido ni lo permitido.
+    Check 'Politica: heuristica firmada con confirmacion del usuario se corta' ($PKP::Decide($msApp, 'Heuristics.Y', $msNo, $msYes, $msNo, $true) -eq $KD::Kill)
+    Check 'Politica: heuristica firmada sin confirmacion no se corta' ($PKP::Decide($msApp, 'Heuristics.Y', $msNo, $msYes, $msNo, $false) -eq $KD::SignedHeuristic)
+    Check 'Politica: la confirmacion no corta lo protegido' ($PKP::Decide('C:\Windows\System32\svchost.exe', 'Heuristics.Y', $msYes, $msYes, $msNo, $true) -eq $KD::Protected)
+    Check 'Politica: la confirmacion no corta lsass' ($PKP::Decide('lsass.exe', 'Heuristics.Y', $msNo, $msYes, $msNo, $true) -eq $KD::Protected)
+    Check 'Politica: la confirmacion no corta lo permitido' ($PKP::Decide($msApp, 'Heuristics.Y', $msNo, $msYes, $msYes, $true) -eq $KD::Allowed)
+
+    function New-MsCase([string]$tag) {
+        $dir = Join-Path $msDir $tag
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $trojan = Join-Path $dir 'trojan.exe'
+        $heur = Join-Path $dir 'heur.exe'
+        [IO.File]::WriteAllText($trojan, 'malo')
+        [IO.File]::WriteAllText($heur, 'dudoso')
+        $rec = New-Object MsRec
+        $rec.Source.Pids[$trojan] = 5001
+        $rec.Source.Pids[$heur] = 5002
+        [void]$rec.Signed.Add($trojan)
+        [void]$rec.Signed.Add($heur)
+        $res = New-Object ClamGuard.ScanResult
+        $t1 = New-Object ClamGuard.ScanThreat; $t1.Path = $trojan; $t1.Signature = 'Win.Trojan.X'
+        $t2 = New-Object ClamGuard.ScanThreat; $t2.Path = $heur; $t2.Signature = 'Heuristics.Y'
+        $res.Threats.Add($t1); $res.Threats.Add($t2)
+        return @{ Trojan = $trojan; Heur = $heur; Rec = $rec; Result = $res }
+    }
+    function New-MsDialog($case) {
+        $d = New-Object ClamGuard.ThreatDialog($case.Result, (New-Object ClamGuard.AppSettings), $null)
+        $d.StopProcesses = $case.Rec.StopConfirmedFunc()
+        $d.Ask = $case.Rec.AskFunc()
+        $script:msDlg += $d
+        return $d
+    }
+    function Get-MsHistory([string]$path) {
+        @([ClamGuard.ThreatHistory]::Load() | Where-Object { [string]::Equals($_.Path, $path, [StringComparison]::OrdinalIgnoreCase) })
+    }
+
+    # 2. Al mostrarse el resultado: la deteccion firme se corta; la heuristica firmada no.
+    $c = New-MsCase 'resultado'
+    $msMf = [ClamGuard.MainForm]::new($false, $null, $true)
+    $msMf.StopProcesses = $c.Rec.StopFunc()
+    $notes = $msMf.StopDetectedProcesses($c.Result)
+    Check 'Resultado: la deteccion firme se corta al mostrarse' ($c.Rec.Killed.Contains(5001)) ($c.Rec.Killed -join ',')
+    Check 'Resultado: la heuristica firmada no se corta al mostrarse' (-not $c.Rec.Killed.Contains(5002)) ($c.Rec.Killed -join ',')
+    Check 'Resultado: se consultan las dos detecciones sin confirmacion' (($c.Rec.Calls -join ',') -eq 'stop:trojan.exe,stop:heur.exe') ($c.Rec.Calls -join ',')
+    Check 'Resultado: nota del corte de la deteccion firme' ($notes[$c.Trojan] -eq 'Proceso detenido (PID 5001)') ([string]$notes[$c.Trojan])
+    Check 'Resultado: nota de la heuristica firmada' ($notes[$c.Heur] -eq [ClamGuard.ProcessTerminator]::NoteSignedHeuristic) ([string]$notes[$c.Heur])
+
+    # 3. Heuristica sin firma: se corta ya al detectarse (regla global).
+    $c3 = New-MsCase 'sinfirma'
+    $c3.Rec.Signed.Clear()
+    $msMf.StopProcesses = $c3.Rec.StopFunc()
+    $null = $msMf.StopDetectedProcesses($c3.Result)
+    Check 'Resultado: la heuristica sin firma se corta al detectarse' ($c3.Rec.Killed.Contains(5002) -and $c3.Rec.Killed.Contains(5001)) ($c3.Rec.Killed -join ',')
+
+    # 4. Cerrar no corta la heuristica ni toca los archivos.
+    $c4 = New-MsCase 'cerrar'
+    $d4 = New-MsDialog $c4
+    $closeBtn = $null
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($d4)
+    while ($stack.Count -gt 0) {
+        $ctl = $stack.Pop()
+        if ($ctl -is [System.Windows.Forms.Button] -and $ctl.Text -eq 'Cerrar') { $closeBtn = $ctl }
+        foreach ($child in $ctl.Controls) { $stack.Push($child) }
+    }
+    Check 'Cerrar: el boton existe' ($closeBtn -ne $null)
+    if ($closeBtn -ne $null) {
+        [System.Windows.Forms.Control].GetMethod('OnClick', [Reflection.BindingFlags]'Instance,NonPublic').Invoke($closeBtn, @([EventArgs]::Empty)) | Out-Null
+    }
+    Check 'Cerrar: no corta la heuristica' ($c4.Rec.Calls.Count -eq 0 -and -not $c4.Rec.Killed.Contains(5002)) ($c4.Rec.Calls -join ',')
+    Check 'Cerrar: los archivos siguen ahi' ((Test-Path $c4.Heur) -and (Test-Path $c4.Trojan))
+
+    # 5. Cuarentena: corta la heuristica (confirmado) y despues la pone en cuarentena.
+    $c5 = New-MsCase 'cuarentena'
+    $msTA::Quarantine = $c5.Rec.QuarantineFunc()
+    $d5 = New-MsDialog $c5
+    $c5.Rec.Source.Pids.Remove($c5.Trojan) | Out-Null
+    $d5.DetectionNotes = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    $d5.DetectionNotes[$c5.Trojan] = 'Proceso detenido (PID 5001)'
+    $d5.QuarantineAll()
+    $order = $c5.Rec.Calls -join ','
+    Check 'Cuarentena: corta la heuristica firmada' ($c5.Rec.Killed.Contains(5002)) ($c5.Rec.Killed -join ',')
+    Check 'Cuarentena: corta antes de la cuarentena' ($order -eq 'stop!:trojan.exe,quarantine:trojan.exe,stop!:heur.exe,quarantine:heur.exe') $order
+    Check 'Cuarentena: los dos archivos quedan en cuarentena' (-not (Test-Path $c5.Heur) -and -not (Test-Path $c5.Trojan))
+    $h5 = Get-MsHistory $c5.Heur
+    Check 'Cuarentena: el historial de la heuristica lleva la nota del corte' ($h5.Count -ge 1 -and $h5[0].Action -eq 'cuarentena. Proceso detenido (PID 5002)') (($h5 | ForEach-Object { $_.Action }) -join ' / ')
+    $h5t = Get-MsHistory $c5.Trojan
+    Check 'Cuarentena: la deteccion firme conserva la nota del corte al detectarse' ($h5t.Count -ge 1 -and $h5t[0].Action -eq 'cuarentena. Proceso detenido (PID 5001)') (($h5t | ForEach-Object { $_.Action }) -join ' / ')
+
+    # 6. Borrar: confirma, corta la heuristica y la elimina. Si se responde No, no corta.
+    $c6 = New-MsCase 'borrar'
+    $d6 = New-MsDialog $c6
+    $c6.Rec.Answer = [System.Windows.Forms.DialogResult]::No
+    $d6.DeleteAll()
+    Check 'Borrar: si no se confirma, no corta' ($c6.Rec.Calls.Count -eq 0 -and (Test-Path $c6.Heur)) ($c6.Rec.Calls -join ',')
+    $d6b = New-MsDialog $c6
+    $c6.Rec.Answer = [System.Windows.Forms.DialogResult]::Yes
+    $d6b.DeleteAll()
+    Check 'Borrar: corta la heuristica firmada' ($c6.Rec.Killed.Contains(5002)) ($c6.Rec.Killed -join ',')
+    Check 'Borrar: los archivos se eliminan' (-not (Test-Path $c6.Heur) -and -not (Test-Path $c6.Trojan))
+    $h6 = Get-MsHistory $c6.Heur
+    Check 'Borrar: el historial lleva la nota del corte' ($h6.Count -ge 1 -and $h6[0].Action -eq 'eliminado. Proceso detenido (PID 5002)') (($h6 | ForEach-Object { $_.Action }) -join ' / ')
+
+    # 7. Cuarentena en uso: reintento tras 2 s y pendiente; el aviso lo dice.
+    $c7 = New-MsCase 'enuso'
+    $c7.Rec.QuarantineInUse = $true
+    $msTA::Quarantine = $c7.Rec.QuarantineFunc()
+    $msWaits = New-Object System.Collections.Generic.List[int]
+    $msTA::Wait = [Action[TimeSpan]]{ param($t) $msWaits.Add([int]$t.TotalSeconds) }
+    $d7 = New-MsDialog $c7
+    $d7.QuarantineAll()
+    $pend = @([ClamGuard.PendingQuarantine]::Load() | Where-Object { [string]::Equals($_.Path, [IO.Path]::GetFullPath($c7.Heur), [StringComparison]::OrdinalIgnoreCase) })
+    Check 'En uso: se reintenta una vez tras 2 s por archivo' (($msWaits -join ',') -eq '2,2') ($msWaits -join ',')
+    Check 'En uso: queda en pending-quarantine.json' ($pend.Count -eq 1) ("pendientes: " + @([ClamGuard.PendingQuarantine]::Load()).Count)
+    $last = if ($c7.Rec.Asked.Count -gt 0) { $c7.Rec.Asked[$c7.Rec.Asked.Count - 1] } else { '' }
+    Check 'En uso: el aviso dice que se pondran en cuarentena al reiniciar' ($last -eq [ClamGuard.ThreatDialog]::QuarantineSummary(0, 2, 0)) $last
+
+    # 8. Ingles de los avisos nuevos.
+    [ClamGuard.L10n]::Load('en')
+    $enQ = [ClamGuard.L10n]::Tr([ClamGuard.ThreatDialog]::QuarantineSummary(1, 2, 0))
+    Check 'Ingles: aviso de cuarentena pendiente' ($enQ -eq "1 file(s) quarantined.`n2 file(s) are in use and will be quarantined on restart.") $enQ
+    $enD = [ClamGuard.L10n]::Tr([ClamGuard.ThreatDialog]::DeleteSummary(1, 2, 0))
+    Check 'Ingles: aviso de borrado pendiente' ($enD -eq "1 file(s) deleted.`n2 file(s) are in use and will be deleted on restart.") $enD
+    $enLog = [ClamGuard.L10n]::Tr('Corte de procesos (C:\x\a.exe): Proceso detenido (PID 7)')
+    Check 'Ingles: linea del registro del corte' ($enLog -eq 'Stopping processes (C:\x\a.exe): Process stopped (PID 7)') $enLog
+} catch {
+    Check 'Analisis manual: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    [ClamGuard.L10n]::Load('es-ES')
+    foreach ($d in $msDlg) { try { $d.Dispose() } catch { } }
+    if ($msMf -ne $null) { $msMf.Dispose() }
+    try {
+        $msTA::StopProcesses = [TaSafe]::Stop()
+        $msTA::Wait = [TaSafe]::Wait()
+        $msTA::Quarantine = $null
+    } catch { }
+    $pqLeft = Join-Path $env:CLAMGUARD_DATA 'pending-quarantine.json'
+    if (Test-Path $pqLeft) { Remove-Item $pqLeft -Force }
+    if (Test-Path $msDir) { Remove-Item $msDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

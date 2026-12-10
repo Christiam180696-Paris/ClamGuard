@@ -19,12 +19,44 @@ namespace ClamGuard
         private readonly Action<LogLevel, string> _log;
         private ListView _list;
 
+        /// <summary>
+        /// Corte de los procesos de una amenaza al pulsar Cuarentena o Borrar (sustituible en
+        /// las pruebas). Por defecto confirmado por el usuario: también corta las heurísticas
+        /// y PUA firmadas, nunca lo protegido ni lo permitido.
+        /// </summary>
+        public Func<string, string, KillReport> StopProcesses = ProcessTerminator.StopConfirmed;
+
+        /// <summary>
+        /// Notas del corte hecho al conocerse el resultado (ruta -> nota). Si al actuar ya no
+        /// queda nada que cortar, el historial lleva la nota de entonces.
+        /// </summary>
+        public Dictionary<string, string> DetectionNotes;
+
+        /// <summary>Avisos y confirmaciones (sustituible en las pruebas).</summary>
+        public Func<string, string, MessageBoxButtons, MessageBoxIcon, DialogResult> Ask;
+
         public ThreatDialog(ScanResult result, AppSettings settings, Action<LogLevel, string> log)
         {
             _result = result;
             _settings = settings;
             _log = log;
+            Ask = DefaultAsk;
             BuildUi();
+        }
+
+        private DialogResult DefaultAsk(string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon)
+        {
+            // Las confirmaciones (Sí/No) se abren con «No» seleccionado.
+            MessageBoxDefaultButton def = buttons == MessageBoxButtons.YesNo
+                ? MessageBoxDefaultButton.Button2 : MessageBoxDefaultButton.Button1;
+            return Msg.Show(this, text, caption, buttons, icon, def);
+        }
+
+        private DialogResult AskUser(string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon)
+        {
+            Func<string, string, MessageBoxButtons, MessageBoxIcon, DialogResult> ask = Ask;
+            if (ask == null) ask = DefaultAsk;
+            return ask(text, caption, buttons, icon);
         }
 
         private void BuildUi()
@@ -147,48 +179,22 @@ namespace ClamGuard
 
         private void QuarantineAll_Click(object sender, EventArgs e)
         {
-            int ok = 0;
-            int failed = 0;
-            Cursor = Cursors.WaitCursor;
-            try
-            {
-                for (int i = 0; i < _result.Threats.Count; i++)
-                {
-                    ScanThreat threat = _result.Threats[i];
-                    QuarantineResult result = QuarantineStore.QuarantineFile(threat.Path, threat.Signature);
-                    if (result.Success)
-                    {
-                        ok++;
-                        if (_log != null) _log(LogLevel.Ok, "En cuarentena: " + threat.Path);
-                    }
-                    else
-                    {
-                        failed++;
-                        if (_log != null) _log(LogLevel.Error, "No se pudo poner en cuarentena " + threat.Path + ": " + result.Error);
-                    }
-                }
-            }
-            finally
-            {
-                Cursor = Cursors.Default;
-            }
-
-            string message = ok + " archivo(s) en cuarentena.";
-            if (failed > 0) message += "\n" + failed + " archivo(s) no se pudieron mover. Revisa el registro.";
-            Msg.Show(this, message, "Cuarentena", MessageBoxButtons.OK,
-                failed > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
-            if (failed == 0) DialogResult = DialogResult.OK;
-            Close();
+            QuarantineAll();
         }
 
         private void DeleteAll_Click(object sender, EventArgs e)
         {
-            DialogResult confirm = Msg.Show(this,
-                "Se eliminarán definitivamente " + _result.Threats.Count + " archivo(s). Esta acción no se puede deshacer.\n\n¿Continuar?",
-                "Eliminar amenazas", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
-            if (confirm != DialogResult.Yes) return;
+            DeleteAll();
+        }
 
+        /// <summary>
+        /// Cuarentena de todas las amenazas: por cada una, primero se cortan sus procesos y luego
+        /// se pone en cuarentena (si está en uso, un reintento tras 2 s y queda pendiente).
+        /// </summary>
+        public void QuarantineAll()
+        {
             int ok = 0;
+            int pending = 0;
             int failed = 0;
             Cursor = Cursors.WaitCursor;
             try
@@ -196,19 +202,13 @@ namespace ClamGuard
                 for (int i = 0; i < _result.Threats.Count; i++)
                 {
                     ScanThreat threat = _result.Threats[i];
-                    bool scheduled;
-                    string error;
-                    bool deleted = QuarantineStore.DeleteFilePermanently(threat.Path, threat.Signature, out scheduled, out error);
-                    if (deleted)
-                    {
-                        ok++;
-                        if (_log != null) _log(LogLevel.Ok, (scheduled ? "Se eliminará al reiniciar: " : "Eliminado: ") + threat.Path);
-                    }
-                    else
-                    {
-                        failed++;
-                        if (_log != null) _log(LogLevel.Error, "No se pudo eliminar " + threat.Path + ": " + error);
-                    }
+                    string note = StopBeforeAction(threat);
+                    ThreatActionOutcome outcome = ThreatActions.QuarantineOrPend(threat.Path, threat.Signature, note, _log);
+                    if (outcome == ThreatActionOutcome.Done) ok++;
+                    else if (outcome == ThreatActionOutcome.Pending) pending++;
+                    else if (outcome == ThreatActionOutcome.Failed) failed++;
+                    if (outcome == ThreatActionOutcome.Done || outcome == ThreatActionOutcome.Pending)
+                        StateStore.RecordThreat(FullPath(threat.Path), threat.Signature);
                 }
             }
             finally
@@ -216,12 +216,102 @@ namespace ClamGuard
                 Cursor = Cursors.Default;
             }
 
-            string message = ok + " archivo(s) eliminados.";
-            if (failed > 0) message += "\n" + failed + " archivo(s) no se pudieron eliminar. Revisa el registro.";
-            Msg.Show(this, message, "Eliminar amenazas", MessageBoxButtons.OK,
-                failed > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+            AskUser(QuarantineSummary(ok, pending, failed), "Cuarentena", MessageBoxButtons.OK,
+                failed > 0 || pending > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
             if (failed == 0) DialogResult = DialogResult.OK;
             Close();
+        }
+
+        /// <summary>
+        /// Borrado de todas las amenazas tras confirmarlo: por cada una, primero se cortan sus
+        /// procesos y luego se elimina (si está en uso, un reintento tras 2 s y queda pendiente).
+        /// </summary>
+        public void DeleteAll()
+        {
+            DialogResult confirm = AskUser(
+                "Se eliminarán definitivamente " + _result.Threats.Count + " archivo(s). Esta acción no se puede deshacer.\n\n¿Continuar?",
+                "Eliminar amenazas", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (confirm != DialogResult.Yes) return;
+
+            int ok = 0;
+            int pending = 0;
+            int failed = 0;
+            Cursor = Cursors.WaitCursor;
+            try
+            {
+                for (int i = 0; i < _result.Threats.Count; i++)
+                {
+                    ScanThreat threat = _result.Threats[i];
+                    string note = StopBeforeAction(threat);
+                    ThreatActionOutcome outcome = ThreatActions.DeleteOrPend(threat.Path, threat.Signature, note, _log);
+                    if (outcome == ThreatActionOutcome.Done) ok++;
+                    else if (outcome == ThreatActionOutcome.Pending) pending++;
+                    else if (outcome == ThreatActionOutcome.Failed) failed++;
+                }
+            }
+            finally
+            {
+                Cursor = Cursors.Default;
+            }
+
+            AskUser(DeleteSummary(ok, pending, failed), "Eliminar amenazas", MessageBoxButtons.OK,
+                failed > 0 || pending > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+            if (failed == 0) DialogResult = DialogResult.OK;
+            Close();
+        }
+
+        /// <summary>Aviso tras la cuarentena (en español; Msg lo traduce).</summary>
+        public static string QuarantineSummary(int ok, int pending, int failed)
+        {
+            string message = ok + " archivo(s) en cuarentena.";
+            if (pending > 0) message += "\n" + pending + " archivo(s) están en uso y se pondrán en cuarentena al reiniciar.";
+            if (failed > 0) message += "\n" + failed + " archivo(s) no se pudieron mover. Revisa el registro.";
+            return message;
+        }
+
+        /// <summary>Aviso tras el borrado (en español; Msg lo traduce).</summary>
+        public static string DeleteSummary(int ok, int pending, int failed)
+        {
+            string message = ok + " archivo(s) eliminados.";
+            if (pending > 0) message += "\n" + pending + " archivo(s) están en uso y se eliminarán al reiniciar.";
+            if (failed > 0) message += "\n" + failed + " archivo(s) no se pudieron eliminar. Revisa el registro.";
+            return message;
+        }
+
+        // Corta los procesos de la amenaza (el usuario eligió actuar). Devuelve la nota para el
+        // historial: la de ahora o, si ya no quedaba nada, la del corte al detectarla.
+        private string StopBeforeAction(ScanThreat threat)
+        {
+            string note = string.Empty;
+            Func<string, string, KillReport> stop = StopProcesses;
+            if (stop != null)
+            {
+                try
+                {
+                    KillReport report = stop(threat.Path, threat.Signature);
+                    if (report != null && !string.IsNullOrEmpty(report.Note))
+                    {
+                        note = report.Note;
+                        if (_log != null) _log(LogLevel.Info, "Corte de procesos (" + threat.Path + "): " + note);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("Corte de procesos: " + ex.Message);
+                }
+            }
+            if (note.Length == 0 && DetectionNotes != null)
+            {
+                string earlier;
+                if (DetectionNotes.TryGetValue(threat.Path, out earlier) && !string.IsNullOrEmpty(earlier)) note = earlier;
+            }
+            return note;
+        }
+
+        private static string FullPath(string path)
+        {
+            try { return Path.GetFullPath(path); }
+            catch { return path; }
         }
     }
 }

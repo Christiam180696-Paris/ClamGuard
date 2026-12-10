@@ -45,13 +45,24 @@ namespace ClamGuard
         public static KillDecision Decide(string image, string signature, Func<string, bool> isMicrosoftProtected,
             Func<string, bool> hasValidSignature, Func<string, bool> isAllowed)
         {
+            return Decide(image, signature, isMicrosoftProtected, hasValidSignature, isAllowed, false);
+        }
+
+        /// <summary>
+        /// Igual que la anterior; con <paramref name="userConfirmed"/> (el usuario pulsó
+        /// Cuarentena o Borrar en el análisis manual) una heurística o PUA firmada también se
+        /// corta. Nunca cambia lo protegido ni lo permitido.
+        /// </summary>
+        public static KillDecision Decide(string image, string signature, Func<string, bool> isMicrosoftProtected,
+            Func<string, bool> hasValidSignature, Func<string, bool> isAllowed, bool userConfirmed)
+        {
             try
             {
                 if (string.IsNullOrEmpty(image)) return KillDecision.Protected;
                 if (IsCriticalName(image)) return KillDecision.Protected;
                 if (isMicrosoftProtected != null && isMicrosoftProtected(image)) return KillDecision.Protected;
                 if (isAllowed != null && isAllowed(image)) return KillDecision.Allowed;
-                if (ThreatActions.IsHeuristic(signature) && hasValidSignature != null && hasValidSignature(image))
+                if (!userConfirmed && ThreatActions.IsHeuristic(signature) && hasValidSignature != null && hasValidSignature(image))
                     return KillDecision.SignedHeuristic;
                 return KillDecision.Kill;
             }
@@ -285,6 +296,24 @@ namespace ClamGuard
         /// <summary>Con la fuente, el corte y las comprobaciones reales.</summary>
         public static KillReport StopForDetection(string path, string signature)
         {
+            return StopForDetection(path, signature, false);
+        }
+
+        /// <summary>
+        /// Corte confirmado por el usuario (Cuarentena o Borrar en el análisis manual): también
+        /// corta las heurísticas y PUA firmadas.
+        /// </summary>
+        public static KillReport StopConfirmed(string path, string signature)
+        {
+            return StopForDetection(path, signature, true);
+        }
+
+        /// <summary>
+        /// Con la fuente, el corte y las comprobaciones reales; <paramref name="userConfirmed"/>
+        /// como en <see cref="ProcessKillPolicy.Decide(string, string, Func{string, bool}, Func{string, bool}, Func{string, bool}, bool)"/>.
+        /// </summary>
+        public static KillReport StopForDetection(string path, string signature, bool userConfirmed)
+        {
             AppSettings settings = null;
             try { settings = AppSettings.Load(); }
             catch { }
@@ -302,12 +331,19 @@ namespace ClamGuard
                 return settings != null && settings.IsUserExcluded(image);
             };
             return StopForDetection(path, signature, new SystemProcessSource(), KillReal,
-                isProtected, HasValidSignature, isAllowed);
+                isProtected, HasValidSignature, isAllowed, userConfirmed);
         }
 
         public static KillReport StopForDetection(string path, string signature, IProcessSource source,
             Func<ProcessIdentity, KillOutcome> kill, Func<string, bool> isMicrosoftProtected,
             Func<string, bool> hasValidSignature, Func<string, bool> isAllowed)
+        {
+            return StopForDetection(path, signature, source, kill, isMicrosoftProtected, hasValidSignature, isAllowed, false);
+        }
+
+        public static KillReport StopForDetection(string path, string signature, IProcessSource source,
+            Func<ProcessIdentity, KillOutcome> kill, Func<string, bool> isMicrosoftProtected,
+            Func<string, bool> hasValidSignature, Func<string, bool> isAllowed, bool userConfirmed)
         {
             KillReport report = new KillReport();
             report.Note = string.Empty;
@@ -340,7 +376,7 @@ namespace ClamGuard
                     anyProtected = true;
                     continue;
                 }
-                KillDecision decision = ProcessKillPolicy.Decide(p.Image, signature, isMicrosoftProtected, hasValidSignature, isAllowed);
+                KillDecision decision = ProcessKillPolicy.Decide(p.Image, signature, isMicrosoftProtected, hasValidSignature, isAllowed, userConfirmed);
                 if (decision != KillDecision.Kill)
                 {
                     // Protected cuenta todo lo que no se corta; la nota dice por qué.

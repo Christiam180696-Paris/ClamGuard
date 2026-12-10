@@ -1364,5 +1364,9 @@
   "se pondrá en cuarentena al reiniciar": "will be quarantined on restart",
   "se eliminará al reiniciar": "will be deleted on restart",
   "ClamGuard: amenaza detectada y se ha detenido el proceso": "ClamGuard: threat detected and the process was stopped",
-  "Reinicia el equipo para terminar de poner en cuarentena una amenaza": "Restart the computer to finish quarantining a threat"
+  "Reinicia el equipo para terminar de poner en cuarentena una amenaza": "Restart the computer to finish quarantining a threat",
+  " archivo(s) están en uso y se pondrán en cuarentena al reiniciar.": " file(s) are in use and will be quarantined on restart.",
+  " archivo(s) están en uso y se eliminarán al reiniciar.": " file(s) are in use and will be deleted on restart.",
+  "El archivo está en uso; se pondrá en cuarentena al reiniciar: ": "The file is in use; it will be quarantined on restart: ",
+  "Corte de procesos (": "Stopping processes ("
 }
