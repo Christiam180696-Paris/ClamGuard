@@ -8670,7 +8670,8 @@ public static class RrHooks
     Check 'IsStale: servicio anterior al exe y copia antigua en uso' ($RR::IsStale($t0, $t1, $now, $true))
     Check 'IsStale: servicio posterior al exe no es antiguo' (-not $RR::IsStale($t1, $t0, $now, $true))
     Check 'IsStale: sin copia antigua en uso no es antiguo' (-not $RR::IsStale($t0, $t1, $now, $false))
-    Check 'IsStale: sin horas, decide la copia antigua en uso' (($RR::IsStale($null, $null, $now, $true)) -and -not ($RR::IsStale($null, $null, $now, $false)))
+    Check 'IsStale: sin hora del servicio, decide la copia antigua en uso' (($RR::IsStale($null, $t1, $now, $true)) -and -not ($RR::IsStale($null, $t1, $now, $false)))
+    Check 'IsStale: sin ClamGuard.exe instalado no se reinicia' (-not $RR::IsStale($null, $null, $now, $true) -and -not $RR::IsStale($t0, $null, $now, $true))
     Check 'IsStale: hora del exe en el futuro no se tiene en cuenta' (-not $RR::IsStale($t0, $now.AddHours(3), $now, $true))
 
     # Autocorreccion: copia .old en uso (se simula con un handle abierto sin permitir borrar)

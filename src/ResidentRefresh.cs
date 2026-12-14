@@ -102,13 +102,15 @@ namespace ClamGuard
         /// ejecutando) y el proceso del servicio arrancó antes de escribirse el
         /// ClamGuard.exe actual. La copia en uso sola no basta: la puede tener
         /// abierta el icono de la bandeja de otro usuario. Sin las horas (no se
-        /// pudieron leer) decide solo la copia en uso. Una hora del ejecutable en
+        /// pudieron leer) decide solo la copia en uso, salvo si falta el ejecutable instalado. Una hora del ejecutable en
         /// el futuro (reloj cambiado) no se tiene en cuenta.
         /// </summary>
         public static bool IsStale(DateTime? serviceStartUtc, DateTime? installedWriteUtc, DateTime nowUtc, bool oldCopyInUse)
         {
             if (!oldCopyInUse) return false;
-            if (!serviceStartUtc.HasValue || !installedWriteUtc.HasValue) return true;
+            // Sin ClamGuard.exe instalado no se reinicia: el servicio no podria volver a arrancar.
+            if (!installedWriteUtc.HasValue) return false;
+            if (!serviceStartUtc.HasValue) return true;
             if (installedWriteUtc.Value > nowUtc.AddMinutes(5)) return false;
             return serviceStartUtc.Value < installedWriteUtc.Value;
         }
