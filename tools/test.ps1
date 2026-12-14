@@ -7603,6 +7603,267 @@ public class PsSlowSource : ClamGuard.IProcessStartSource
     if ($rsW -ne $null) { try { $rsW.Stop() } catch { } }
 }
 
+Section 'Proteccion: DNS, proveedores y copia de seguridad'
+try {
+Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public class DnsFakeNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
+{
+    public List<ClamGuard.AdapterDns> List = new List<ClamGuard.AdapterDns>();
+    public List<string> Calls = new List<string>();
+    public HashSet<string> Templates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    public List<string> Removed = new List<string>();
+    public List<string> Resolved = new List<string>();
+    public bool Healthy = true;
+    public bool Doh;
+    public string ThrowOn;
+    public int Flushes;
+
+    public ClamGuard.AdapterDns Add(string id, string name, string description, bool dhcp, string[] servers4, bool hasV6)
+    {
+        ClamGuard.AdapterDns a = new ClamGuard.AdapterDns();
+        a.Id = id; a.Name = name; a.Description = description;
+        a.HasIPv6 = hasV6; a.Dhcp4 = dhcp; a.Dhcp6 = true;
+        a.Servers4 = servers4 ?? new string[0];
+        a.Servers6 = new string[0];
+        List.Add(a);
+        return a;
+    }
+    public ClamGuard.AdapterDns Get(string id)
+    {
+        foreach (ClamGuard.AdapterDns a in List) if (a.Id == id) return a;
+        return null;
+    }
+    public string S4(string id) { return string.Join(",", Get(id).Servers4); }
+    public string S6(string id) { return string.Join(",", Get(id).Servers6); }
+    public int CallsFor(string id)
+    {
+        int n = 0;
+        foreach (string c in Calls) if (c.Split(':')[1] == id) n++;
+        return n;
+    }
+    public string Joined() { return string.Join(" | ", Calls); }
+
+    public IList<ClamGuard.AdapterDns> Adapters()
+    {
+        List<ClamGuard.AdapterDns> copy = new List<ClamGuard.AdapterDns>();
+        foreach (ClamGuard.AdapterDns a in List)
+        {
+            ClamGuard.AdapterDns c = new ClamGuard.AdapterDns();
+            c.Id = a.Id; c.Name = a.Name; c.Description = a.Description; c.IsVirtualOrVpn = a.IsVirtualOrVpn;
+            c.HasIPv6 = a.HasIPv6; c.Dhcp4 = a.Dhcp4; c.Dhcp6 = a.Dhcp6;
+            c.Servers4 = (string[])a.Servers4.Clone(); c.Servers6 = (string[])a.Servers6.Clone();
+            c.DohMode = a.DohMode;
+            copy.Add(c);
+        }
+        return copy;
+    }
+    public void SetDns(string id, string[] v4, string[] v6)
+    {
+        Calls.Add("dns:" + id + ":" + (v4 == null ? "-" : string.Join(",", v4)) + ":" + (v6 == null ? "-" : string.Join(",", v6)));
+        if (id == ThrowOn) throw new InvalidOperationException("adaptador ocupado");
+        ClamGuard.AdapterDns a = Get(id);
+        if (v4 != null) { a.Dhcp4 = false; a.Servers4 = (string[])v4.Clone(); }
+        if (v6 != null) { a.Dhcp6 = false; a.Servers6 = (string[])v6.Clone(); }
+    }
+    public void SetDhcp(string id)
+    {
+        Calls.Add("dhcp:" + id);
+        ClamGuard.AdapterDns a = Get(id);
+        a.Dhcp4 = true; a.Dhcp6 = true; a.Servers4 = new string[0]; a.Servers6 = new string[0];
+    }
+    public void SetDoh(string id, string template, string mode)
+    {
+        Calls.Add("doh:" + id + ":" + (template ?? "-") + "|" + (mode ?? "-"));
+        ClamGuard.AdapterDns a = Get(id);
+        a.DohMode = mode;
+        if (template != null)
+        {
+            foreach (string s in a.Servers4) Templates.Add(s);
+            foreach (string s in a.Servers6) Templates.Add(s);
+        }
+    }
+    public bool Resolves(string host) { Resolved.Add(host); return Healthy; }
+    public void FlushCache() { Flushes++; }
+    public bool SupportsDoh { get { return Doh; } }
+    public bool HasDohTemplate(string server) { return Templates.Contains(server); }
+    public void RemoveDohTemplate(string server) { Removed.Add(server); Templates.Remove(server); }
+}
+"@
+    function New-DnsNet {
+        $n = New-Object DnsFakeNet
+        [void]$n.Add('wifi', 'Wi-Fi', 'Intel(R) Wi-Fi 6 AX201 160MHz', $true, $null, $true)
+        [void]$n.Add('eth', 'Ethernet', 'Realtek PCIe GbE Family Controller', $false, [string[]]@('192.168.1.1'), $false)
+        [void]$n.Add('hv', 'vEthernet (Default Switch)', 'Hyper-V Virtual Ethernet Adapter', $false, [string[]]@('172.20.0.1'), $false)
+        return ,$n
+    }
+    $dnsFile = Join-Path $env:CLAMGUARD_DATA 'dns-backup.json'
+    $cf = 'Cloudflare'; $ag = 'AdGuard'; $cu = 'Custom'
+    $cfT = 'https://security.cloudflare-dns.com/dns-query'
+    $agT = 'https://dns.adguard-dns.com/dns-query'
+
+    # Valores exactos de los proveedores.
+    $pi = [ClamGuard.DnsProviders]::Get($cf, '', '')
+    Check 'DNS: Cloudflare con sus valores exactos' ((($pi.V4 -join ',') -eq '1.1.1.2,1.0.0.2') -and (($pi.V6 -join ',') -eq '2606:4700:4700::1112,2606:4700:4700::1002') -and $pi.DohTemplate -eq $cfT) (($pi.V4 -join ',') + ' ' + ($pi.V6 -join ',') + ' ' + $pi.DohTemplate)
+    $pi = [ClamGuard.DnsProviders]::Get($ag, '', '')
+    Check 'DNS: AdGuard con sus valores exactos' ((($pi.V4 -join ',') -eq '94.140.14.14,94.140.15.15') -and (($pi.V6 -join ',') -eq '2a10:50c0::ad1:ff,2a10:50c0::ad2:ff') -and $pi.DohTemplate -eq $agT) (($pi.V4 -join ',') + ' ' + ($pi.V6 -join ',') + ' ' + $pi.DohTemplate)
+    $pi = [ClamGuard.DnsProviders]::Get($cu, '192.168.1.53, 192.168.1.54', '')
+    Check 'DNS: Personalizado con dos IPv4 validas, sin IPv6 ni DoH' ($pi -ne $null -and (($pi.V4 -join ',') -eq '192.168.1.53,192.168.1.54') -and $pi.V6.Length -eq 0 -and $pi.DohTemplate -eq $null)
+    $pi = [ClamGuard.DnsProviders]::Get($cu, '192.168.1.53', 'fd00::53')
+    Check 'DNS: Personalizado con IPv6 opcional' ($pi -ne $null -and (($pi.V6 -join ',') -eq 'fd00::53'))
+    Check 'DNS: Personalizado con 999.1.1.1 no es valido' ($null -eq [ClamGuard.DnsProviders]::Get($cu, '999.1.1.1', ''))
+    Check 'DNS: Personalizado con texto, vacio, "1" o tres IP no es valido' (($null -eq [ClamGuard.DnsProviders]::Get($cu, 'abc', '')) -and ($null -eq [ClamGuard.DnsProviders]::Get($cu, '', '')) -and ($null -eq [ClamGuard.DnsProviders]::Get($cu, '1', '')) -and ($null -eq [ClamGuard.DnsProviders]::Get($cu, '1.1.1.1,2.2.2.2,3.3.3.3', '')))
+    Check 'DNS: Personalizado con IPv6 no valida o una IPv4 en el campo IPv6 no es valido' (($null -eq [ClamGuard.DnsProviders]::Get($cu, '192.168.1.53', 'abc')) -and ($null -eq [ClamGuard.DnsProviders]::Get($cu, '192.168.1.53', '10.0.0.1')) -and ($null -eq [ClamGuard.DnsProviders]::Get($cu, 'fd00::1', '')))
+
+    # Adaptadores virtuales y de VPN.
+    function Test-Virt([string]$name, [string]$desc) {
+        $a = New-Object ClamGuard.AdapterDns
+        $a.Name = $name; $a.Description = $desc
+        return [ClamGuard.DnsPlanner]::IsVirtualOrVpn($a)
+    }
+    Check 'DNS: WireGuard Tunnel es VPN' (Test-Virt 'wg0' 'WireGuard Tunnel')
+    Check 'DNS: TAP-Windows Adapter V9 es VPN' (Test-Virt 'Ethernet 3' 'TAP-Windows Adapter V9')
+    Check 'DNS: Hyper-V, WSL, VirtualBox, VMware, WAN Miniport, OpenVPN, Tailscale, ZeroTier, AnyConnect y Fortinet son virtuales o VPN' ((Test-Virt 'vEthernet (WSL)' 'Hyper-V Virtual Ethernet Adapter') -and (Test-Virt 'Ethernet 2' 'VirtualBox Host-Only Ethernet Adapter') -and (Test-Virt 'VMnet8' 'VMware Virtual Ethernet Adapter for VMnet8') -and (Test-Virt 'x' 'WAN Miniport (IP)') -and (Test-Virt 'x' 'OpenVPN Data Channel Offload') -and (Test-Virt 'Tailscale' 'Tailscale Tunnel') -and (Test-Virt 'x' 'ZeroTier Virtual Port') -and (Test-Virt 'x' 'Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter for Windows x64') -and (Test-Virt 'x' 'Fortinet SSL VPN Virtual Ethernet Adapter') -and (Test-Virt 'x' 'TUN adapter'))
+    Check 'DNS: Intel(R) Wi-Fi 6 AX201 no es virtual' (-not (Test-Virt 'Wi-Fi' 'Intel(R) Wi-Fi 6 AX201 160MHz'))
+    Check 'DNS: un adaptador fisico corriente no es virtual' (-not (Test-Virt 'Ethernet' 'Realtek PCIe GbE Family Controller'))
+
+    # Activar con Cloudflare.
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    $r = [ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    Check 'DNS: Enable devuelve Applied' ($r -eq [ClamGuard.DnsResult]::Applied) ([string]$r)
+    Check 'DNS: wifi y ethernet con 1.1.1.2 y 1.0.0.2' ($net.S4('wifi') -eq '1.1.1.2,1.0.0.2' -and $net.S4('eth') -eq '1.1.1.2,1.0.0.2') ($net.Joined())
+    Check 'DNS: IPv6 del proveedor solo en el adaptador con IPv6' ($net.S6('wifi') -eq '2606:4700:4700::1112,2606:4700:4700::1002' -and $net.S6('eth') -eq '') ($net.Joined())
+    Check 'DNS: el adaptador Hyper-V no se toca' ($net.CallsFor('hv') -eq 0 -and $net.S4('hv') -eq '172.20.0.1' -and $bk.Find('hv') -eq $null) ($net.Joined())
+    $ew = $bk.Find('wifi'); $ee = $bk.Find('eth')
+    Check 'DNS: la copia tiene wifi=DHCP y ethernet=192.168.1.1' ($ew -ne $null -and $ew.Previous.Dhcp4 -and $ee -ne $null -and -not $ee.Previous.Dhcp4 -and (($ee.Previous.Servers4 -join ',') -eq '192.168.1.1') -and -not $ew.Modified -and -not $ee.Modified)
+    Check 'DNS: comprobacion de salud con www.microsoft.com' ($net.Resolved -contains 'www.microsoft.com')
+    Check 'DNS: la copia se guarda en dns-backup.json' (Test-Path $dnsFile)
+    Check 'DNS: sin DoH no se llama a SetDoh' (-not ($net.Joined() -like '*doh:*'))
+    $ld = [ClamGuard.DnsBackupStore]::Load()
+    Check 'DNS: la copia guardada se vuelve a leer igual' ($ld.Entries.Count -eq 2 -and $ld.Find('wifi').Previous.Dhcp4 -and (($ld.Find('eth').Previous.Servers4 -join ',') -eq '192.168.1.1'))
+
+    # Desactivar.
+    $net.Calls.Clear()
+    $fl = $net.Flushes
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+    $w = $net.Get('wifi'); $e = $net.Get('eth')
+    Check 'DNS: Disable deja wifi=DHCP y ethernet=192.168.1.1' ($w.Dhcp4 -and $w.Servers4.Length -eq 0 -and -not $e.Dhcp4 -and $net.S4('eth') -eq '192.168.1.1') ($net.Joined())
+    Check 'DNS: Disable vacia la cache' ($net.Flushes -gt $fl)
+    Check 'DNS: Disable deja la copia vacia y sin archivo' ($bk.Entries.Count -eq 0 -and -not (Test-Path $dnsFile))
+    Check 'DNS: Disable no toca el adaptador Hyper-V' ($net.CallsFor('hv') -eq 0)
+
+    # Review Focus 3: el DNS no responde en esta red.
+    $net = New-DnsNet
+    $net.Healthy = $false
+    $bk = New-Object ClamGuard.DnsBackup
+    $r = [ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    $w = $net.Get('wifi'); $e = $net.Get('eth')
+    Check 'DNS: sin respuesta devuelve HealthFailed' ($r -eq [ClamGuard.DnsResult]::HealthFailed) ([string]$r)
+    Check 'DNS: sin respuesta, wifi y ethernet restaurados' ($w.Dhcp4 -and $w.Dhcp6 -and $w.Servers4.Length -eq 0 -and $w.Servers6.Length -eq 0 -and -not $e.Dhcp4 -and $net.S4('eth') -eq '192.168.1.1' -and $net.S4('hv') -eq '172.20.0.1') ($net.Joined())
+    Check 'DNS: sin respuesta, la copia queda vacia' ($bk.Entries.Count -eq 0 -and -not (Test-Path $dnsFile))
+
+    # Fallo a mitad: el segundo adaptador lanza una excepcion.
+    $net = New-DnsNet
+    $net.ThrowOn = 'eth'
+    $bk = New-Object ClamGuard.DnsBackup
+    $r = [ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    $w = $net.Get('wifi')
+    Check 'DNS: un error al aplicar devuelve Failed' ($r -eq [ClamGuard.DnsResult]::Failed) ([string]$r)
+    Check 'DNS: un error al aplicar deshace los adaptadores ya cambiados' ($w.Dhcp4 -and $w.Servers4.Length -eq 0 -and $net.S4('eth') -eq '192.168.1.1') ($net.Joined())
+
+    # Cambio de proveedor con la opcion activa.
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    $r = [ClamGuard.DnsPlanner]::Enable($net, $ag, '', '', $bk)
+    Check 'DNS: cambio a AdGuard con la opcion activa' ($r -eq [ClamGuard.DnsResult]::Applied -and $net.S4('wifi') -eq '94.140.14.14,94.140.15.15' -and $net.S4('eth') -eq '94.140.14.14,94.140.15.15' -and $net.S6('wifi') -eq '2a10:50c0::ad1:ff,2a10:50c0::ad2:ff') ($net.Joined())
+    Check 'DNS: al cambiar de proveedor la copia sigue siendo la original' ($bk.Entries.Count -eq 2 -and $bk.Find('wifi').Previous.Dhcp4 -and (($bk.Find('eth').Previous.Servers4 -join ',') -eq '192.168.1.1'))
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+    Check 'DNS: tras cambiar de proveedor, Disable vuelve a lo de antes de ClamGuard' ($net.Get('wifi').Dhcp4 -and $net.S4('eth') -eq '192.168.1.1') ($net.Joined())
+
+    # DoH (Windows 11).
+    $net = New-DnsNet
+    $net.Doh = $true
+    $net.Get('wifi').DohMode = 'off'
+    [void]$net.Templates.Add('1.1.1.2'); [void]$net.Templates.Add('1.0.0.2')
+    [void]$net.Templates.Add('2606:4700:4700::1112'); [void]$net.Templates.Add('2606:4700:4700::1002')
+    $bk = New-Object ClamGuard.DnsBackup
+    [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    $pref = [ClamGuard.DnsPlanner]::DohPreferred
+    Check 'DNS: SetDoh con la plantilla de Cloudflare y cifrado preferido en wifi y ethernet' (($net.Calls -contains ('doh:wifi:' + $cfT + '|' + $pref)) -and ($net.Calls -contains ('doh:eth:' + $cfT + '|' + $pref))) ($net.Joined())
+    Check 'DNS: SetDoh nunca en el adaptador Hyper-V' ($net.CallsFor('hv') -eq 0)
+    Check 'DNS: las plantillas que trae Windows no se apuntan como anadidas' ($bk.AddedDohServers.Count -eq 0) (($bk.AddedDohServers) -join ',')
+    Check 'DNS: la copia guarda el modo DoH anterior' ($bk.Find('wifi').Previous.DohMode -eq 'off' -and $bk.Find('wifi').DohApplied)
+    [void][ClamGuard.DnsPlanner]::Enable($net, $ag, '', '', $bk)
+    Check 'DNS: SetDoh con la plantilla de AdGuard al cambiar' ($net.Calls -contains ('doh:wifi:' + $agT + '|' + $pref)) ($net.Joined())
+    Check 'DNS: se apuntan las plantillas que anade ClamGuard' (($bk.AddedDohServers -contains '94.140.14.14') -and ($bk.AddedDohServers -contains '94.140.15.15') -and ($bk.AddedDohServers -contains '2a10:50c0::ad1:ff') -and -not ($bk.AddedDohServers -contains '1.1.1.2')) (($bk.AddedDohServers) -join ',')
+    $net.Calls.Clear()
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+    Check 'DNS: Disable quita solo las plantillas que anadio ClamGuard' (($net.Removed -contains '94.140.14.14') -and ($net.Removed -contains '2a10:50c0::ad2:ff') -and -not ($net.Removed -contains '1.1.1.2') -and -not ($net.Removed -contains '1.0.0.2')) (($net.Removed) -join ',')
+    Check 'DNS: Disable restaura el modo DoH anterior por adaptador' ($net.Get('wifi').DohMode -eq 'off' -and $net.Get('eth').DohMode -eq $null) ($net.Joined())
+    $net = New-DnsNet
+    $net.Doh = $true
+    $bk = New-Object ClamGuard.DnsBackup
+    $r = [ClamGuard.DnsPlanner]::Enable($net, $cu, '192.168.1.53', '', $bk)
+    Check 'DNS: Personalizado se aplica sin DoH' ($r -eq [ClamGuard.DnsResult]::Applied -and $net.S4('eth') -eq '192.168.1.53' -and -not ($net.Joined() -like '*doh:*')) ($net.Joined())
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+
+    # Reconcile: cambiado por otro programa (VPN).
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    $net.Get('eth').Servers4 = [string[]]@('10.8.0.1')
+    $net.Calls.Clear()
+    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    Check 'DNS: Reconcile marca Modified la ethernet cambiada a 10.8.0.1' ($bk.Find('eth').Modified -and -not $bk.Find('wifi').Modified)
+    Check 'DNS: Reconcile no pisa el adaptador modificado' ($net.CallsFor('eth') -eq 0 -and $net.S4('eth') -eq '10.8.0.1') ($net.Joined())
+    Check 'DNS: la marca Modified se guarda' ([ClamGuard.DnsBackupStore]::Load().Find('eth').Modified)
+    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    Check 'DNS: un segundo Reconcile sigue sin tocarlo' ($net.CallsFor('eth') -eq 0)
+    [void][ClamGuard.DnsPlanner]::Enable($net, $ag, '', '', $bk)
+    Check 'DNS: cambiar de proveedor no pisa el adaptador modificado' ($net.S4('eth') -eq '10.8.0.1' -and $net.S4('wifi') -eq '94.140.14.14,94.140.15.15') ($net.Joined())
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+    Check 'DNS: Disable deja la ethernet modificada en 10.8.0.1 y descarta su copia' ($net.S4('eth') -eq '10.8.0.1' -and $bk.Entries.Count -eq 0 -and $net.Get('wifi').Dhcp4) ($net.Joined())
+
+    # Reconcile: adaptador nuevo.
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    [void]$net.Add('usb', 'Ethernet 4', 'ASIX AX88179 USB 3.0 to Gigabit Ethernet Adapter', $false, [string[]]@('192.168.8.1'), $false)
+    [void]$net.Add('wg', 'wg0', 'WireGuard Tunnel', $false, [string[]]@('10.2.0.1'), $false)
+    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    Check 'DNS: Reconcile guarda y protege un adaptador nuevo' ($bk.Find('usb') -ne $null -and (($bk.Find('usb').Previous.Servers4 -join ',') -eq '192.168.8.1') -and $net.S4('usb') -eq '1.1.1.2,1.0.0.2') ($net.Joined())
+    Check 'DNS: Reconcile no toca un adaptador de VPN nuevo' ($bk.Find('wg') -eq $null -and $net.CallsFor('wg') -eq 0)
+    Check 'DNS: Reconcile no cambia los ya protegidos' (-not $bk.Find('wifi').Modified -and -not $bk.Find('eth').Modified)
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+    Check 'DNS: Disable restaura tambien el adaptador nuevo' ($net.S4('usb') -eq '192.168.8.1')
+    # Adaptador nuevo en una red que no responde: se deja como estaba y no se reintenta.
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    [void]$net.Add('usb', 'Ethernet 4', 'ASIX AX88179 USB 3.0 to Gigabit Ethernet Adapter', $false, [string[]]@('192.168.8.1'), $false)
+    $net.Healthy = $false
+    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    Check 'DNS: adaptador nuevo sin respuesta se restaura' ($net.S4('usb') -eq '192.168.8.1' -and $bk.Find('usb') -ne $null -and $bk.Find('usb').Modified) ($net.Joined())
+    $net.Calls.Clear()
+    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    Check 'DNS: y no se reintenta cada 5 min' ($net.CallsFor('usb') -eq 0) ($net.Joined())
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+
+    # Personalizado no valido: no cambia nada.
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    $r = [ClamGuard.DnsPlanner]::Enable($net, $cu, '999.1.1.1', '', $bk)
+    Check 'DNS: Personalizado con 999.1.1.1 no cambia nada' ($r -eq [ClamGuard.DnsResult]::InvalidProvider -and $net.Calls.Count -eq 0 -and $bk.Entries.Count -eq 0 -and -not (Test-Path $dnsFile)) ([string]$r + ' ' + $net.Joined())
+} catch {
+    Check 'DNS: las pruebas se ejecutan sin errores' $false $_.Exception.Message
+} finally {
+    $dnsLeft = Join-Path $env:CLAMGUARD_DATA 'dns-backup.json'
+    if (Test-Path $dnsLeft) { Remove-Item -Force $dnsLeft -ErrorAction SilentlyContinue }
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }
