@@ -427,9 +427,9 @@ bloquea sitios peligrosos:
 | **AdGuard DNS** (bloquea publicidad, rastreadores y malware) | `94.140.14.14`, `94.140.15.15` | `2a10:50c0::ad1:ff`, `2a10:50c0::ad2:ff` |
 | **Personalizado** (por ejemplo, tu Pi-hole) | 1 o 2 IPv4 | hasta 2 IPv6 (opcionales) |
 
-- **Cifrado**: en **Windows 11** se activa DNS sobre HTTPS (DoH) con Cloudflare y
-  AdGuard. En **Windows 10 el DNS no va cifrado** con ningún proveedor.
-  **Personalizado** tampoco va cifrado, tampoco en Windows 11.
+- **Sin cifrar**: en esta versión el DNS **no va cifrado** (no se usa DNS sobre
+  HTTPS) con ningún proveedor, tampoco en Windows 11. Las consultas siguen
+  pasando sin cifrar por la red, como con el DNS de tu router.
 - Los adaptadores virtuales y de VPN (Hyper-V, WSL, VMware, VirtualBox, VPN, etc.)
   no se tocan, y solo se cambia el IPv6 de los adaptadores que lo usan.
 - Tras aplicarlo se comprueba que el DNS resuelve. Si el proveedor elegido no
@@ -439,18 +439,21 @@ bloquea sitios peligrosos:
 - **VPN y navegador**: no tiene efecto si el navegador usa su propio DNS seguro o
   con una VPN que fuerce el suyo.
 - El servicio revisa los adaptadores cada 5 minutos y cuando cambia la red:
-  protege los nuevos, pero **no sobrescribe** un adaptador cuyo DNS haya cambiado
-  otro programa (se marca «Modificado por otro programa»). La tarjeta muestra el
-  estado de cada adaptador.
+  vuelve a comprobar que el DNS elegido resuelve (si te conectas a una red que lo
+  bloquea, restaura el anterior, desactiva la opción y avisa con un globo en la
+  bandeja y en la tarjeta), protege los adaptadores nuevos y **no sobrescribe** un
+  adaptador cuyo DNS haya cambiado otro programa (se marca «Modificado por otro
+  programa»). La tarjeta muestra el estado de cada adaptador.
 
 **Cómo se restaura**: antes de cambiar nada, ClamGuard guarda en
 `%ProgramData%\ClamGuard\dns-backup.json` la configuración anterior de cada
 adaptador (automática por DHCP o fija, incluidas las direcciones IPv4 e IPv6 por
-separado, y el modo DoH). Al **desactivar** la opción el servicio devuelve cada
-adaptador a su estado anterior y retira solo las plantillas DoH que añadió
-ClamGuard. La **desinstalación** también lo restaura; si algún adaptador no se
-puede restaurar, el informe lo indica con su DNS anterior y la desinstalación
-continúa.
+separado). Al **desactivar** la opción el servicio devuelve cada adaptador a su
+estado anterior. Un adaptador que no está conectado en ese momento (una base o un
+adaptador USB) conserva su copia y se restaura cuando vuelve. La
+**desinstalación** también lo restaura; si algún adaptador no se puede restaurar
+o no está conectado, el informe lo indica con su DNS anterior y la
+desinstalación continúa.
 
 ## Protección anti-ransomware
 

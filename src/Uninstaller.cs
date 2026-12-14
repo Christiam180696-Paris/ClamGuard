@@ -619,8 +619,10 @@ namespace ClamGuard
                 }
                 else
                 {
+                    // También los adaptadores que no estaban (una base o un adaptador USB
+                    // desenchufados): siguen con el DNS de ClamGuard hasta que se cambie a mano.
                     string text = "No se pudo restaurar el DNS de: " + DnsProtection.LeftoverText(left) +
-                        ". Revísalo en la configuración de red de Windows.";
+                        ". Si es un adaptador desconectado (una base o un adaptador USB), conéctalo; revisa su DNS en la configuración de red de Windows.";
                     report.AddWarning(text);
                     Emit(log, LogLevel.Warn, text);
                 }

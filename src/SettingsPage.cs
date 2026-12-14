@@ -63,11 +63,12 @@ namespace ClamGuard
         private TextBox _txtDnsV6;
         private Label _lblDnsError;
         private Label _lblDnsStatus;
-        private Label _lblDnsNoteWin10;
+        private Label _lblDnsNoteEncryption;
         private Label _lblDnsNoteAdGuard;
-        private Label _lblDnsNoteCustom;
         private Label _lblDnsNoteVpn;
         private BlockRow _dnsCustomRow;
+        // Valor del interruptor DNS al leer los ajustes (para saber si el usuario lo tocó).
+        private bool _loadedDnsEnabled;
         private BlockRow _dnsInfoRow;
         private bool _dnsCustomShown;
         private ToggleSwitch _tglRemovable;
@@ -213,21 +214,25 @@ namespace ClamGuard
         public TextBox DnsV6Box { get { return _txtDnsV6; } }
         public Label DnsErrorLabel { get { return _lblDnsError; } }
         public Label DnsStatusLabel { get { return _lblDnsStatus; } }
-        public Label DnsWin10Label { get { return _lblDnsNoteWin10; } }
+        public Label DnsEncryptionNote { get { return _lblDnsNoteEncryption; } }
+        public bool DnsEncryptionNoteShown { get { return NoteStack.IsShown(_lblDnsNoteEncryption); } }
         public Label DnsAdGuardNote { get { return _lblDnsNoteAdGuard; } }
-        public Label DnsCustomNote { get { return _lblDnsNoteCustom; } }
-        public bool DnsCustomNoteShown { get { return NoteStack.IsShown(_lblDnsNoteCustom); } }
         public Label DnsVpnNote { get { return _lblDnsNoteVpn; } }
         public bool DnsCustomShown { get { return _dnsCustomShown; } }
-        public bool DnsWin10NoteShown { get { return NoteStack.IsShown(_lblDnsNoteWin10); } }
         public bool DnsAdGuardNoteShown { get { return NoteStack.IsShown(_lblDnsNoteAdGuard); } }
 
-        /// <summary>Estado por adaptador y si Windows cifra el DNS; las pruebas los sustituyen.</summary>
+        /// <summary>
+        /// Estado por adaptador, si el DNS va cifrado y el último aviso del servicio (24 h);
+        /// las pruebas los sustituyen.
+        /// </summary>
         public static Func<DnsStatus> DnsStatusSource = DnsProtection.CurrentStatus;
         public static Func<bool> DnsEncryptionSupported = DefaultDnsEncryptionSupported;
+        public static Func<string> DnsLastEventSource = DnsProtection.RecentEvent;
 
+        // DoH está desactivado en 1.5.0 (DnsFeatures.DohEnabled): ningún Windows cifra el DNS.
         private static bool DefaultDnsEncryptionSupported()
         {
+            if (!DnsFeatures.DohEnabled) return false;
             try { return RealNetworkConfig.WindowsBuild() >= 22000; }
             catch { return false; }
         }
@@ -236,7 +241,7 @@ namespace ClamGuard
         public const string DnsCloudflareText = "Cloudflare: bloquea malware";
         public const string DnsAdGuardText = "AdGuard DNS: bloquea publicidad, rastreadores y malware";
         public const string DnsCustomText = "Personalizado (por ejemplo, tu Pi-hole)";
-        public const string DnsWin10Text = "En Windows 10 el DNS no va cifrado.";
+        public const string DnsNoEncryptionText = "En esta versión el DNS no va cifrado con ningún proveedor.";
         public const string DnsCustomNoteText = "El DNS personalizado no va cifrado.";
         public const string DnsAdGuardNoteText = "Bloquear publicidad puede romper alguna web; si pasa, vuelve a Cloudflare o desactívalo.";
         public const string DnsVpnNoteText = "No tiene efecto si el navegador usa su propio DNS seguro o con una VPN que fuerce el suyo.";
@@ -288,16 +293,14 @@ namespace ClamGuard
             AddRow(card, _dnsCustomRow);
 
             _lblDnsStatus = NewNote(Theme.TextPrimary);
-            _lblDnsNoteWin10 = NewNote(Theme.TextSecondary);
-            _lblDnsNoteWin10.Text = DnsWin10Text;
-            _lblDnsNoteCustom = NewNote(Theme.TextSecondary);
-            _lblDnsNoteCustom.Text = DnsCustomNoteText;
+            _lblDnsNoteEncryption = NewNote(Theme.TextSecondary);
+            _lblDnsNoteEncryption.Text = DnsNoEncryptionText;
             _lblDnsNoteAdGuard = NewNote(Theme.TextSecondary);
             _lblDnsNoteAdGuard.Text = DnsAdGuardNoteText;
             _lblDnsNoteVpn = NewNote(Theme.TextSecondary);
             _lblDnsNoteVpn.Text = DnsVpnNoteText;
             _dnsInfoRow = new BlockRow("Estado", string.Empty,
-                new NoteStack(_lblDnsStatus, _lblDnsNoteWin10, _lblDnsNoteCustom, _lblDnsNoteAdGuard, _lblDnsNoteVpn));
+                new NoteStack(_lblDnsStatus, _lblDnsNoteEncryption, _lblDnsNoteAdGuard, _lblDnsNoteVpn));
             AddRow(card, _dnsInfoRow);
             return card;
         }
@@ -320,14 +323,17 @@ namespace ClamGuard
 
         private void UpdateDnsVisibility()
         {
-            if (_dnsCustomRow == null || _lblDnsNoteCustom == null) return;
+            if (_dnsCustomRow == null || _lblDnsNoteEncryption == null) return;
             _dnsCustomShown = _cboDnsProvider.SelectedIndex == 2;
             _dnsCustomRow.Visible = _dnsCustomShown;
             NoteStack.SetShown(_lblDnsNoteAdGuard, _cboDnsProvider.SelectedIndex == 1);
-            // Windows 10 no cifra con ningún proveedor; en Windows 11 solo el personalizado va sin cifrar.
+            // Una sola nota: sin DNS cifrado (1.5.0, cualquier Windows) sale con todos los
+            // proveedores; con DNS cifrado, solo con Personalizado, que nunca lo va.
             bool encryption = DnsEncryptionSupported();
-            NoteStack.SetShown(_lblDnsNoteWin10, !encryption);
-            NoteStack.SetShown(_lblDnsNoteCustom, encryption && _cboDnsProvider.SelectedIndex == 2);
+            string note = encryption ? DnsCustomNoteText : DnsNoEncryptionText;
+            if (!string.Equals(_lblDnsNoteEncryption.Text, L10n.Tr(note), StringComparison.Ordinal))
+                _lblDnsNoteEncryption.Text = L10n.Tr(note);
+            NoteStack.SetShown(_lblDnsNoteEncryption, !encryption || _cboDnsProvider.SelectedIndex == 2);
             UpdateDnsError(false);
         }
 
@@ -361,10 +367,48 @@ namespace ClamGuard
                         sb.Append(a.Name).Append(": ").Append(L10n.Tr(a.Text));
                     }
                 }
+                if (_settings != null && !_settings.DnsProtectionEnabled)
+                {
+                    // El servicio la apagó (el DNS no responde en esta red, etc.): se dice por qué.
+                    string ev = DnsLastEventSource == null ? null : DnsLastEventSource();
+                    if (!string.IsNullOrEmpty(ev)) sb.Insert(0, L10n.Tr(ev) + "." + (sb.Length > 0 ? "\n" : string.Empty));
+                }
                 if (sb.Length == 0 && _settings != null && _settings.DnsProtectionEnabled) sb.Append(L10n.Tr(DnsPendingText));
             }
             catch { }
-            _lblDnsStatus.Text = sb.ToString();
+            string text = sb.ToString();
+            if (!string.Equals(_lblDnsStatus.Text, text, StringComparison.Ordinal))
+            {
+                _lblDnsStatus.Text = text;
+                if (_lblDnsStatus.Parent != null) _lblDnsStatus.Parent.PerformLayout();
+            }
+        }
+
+        /// <summary>
+        /// Relee lo que cambia el servicio (lo llama la ventana con Ajustes a la vista y al
+        /// llegar un aviso DNS): sin cambios pendientes y con otros valores DNS en el disco
+        /// (por ejemplo, el servicio apagó la opción), se releen los ajustes; si no, solo el
+        /// estado por adaptador.
+        /// </summary>
+        public void RefreshDnsState()
+        {
+            try
+            {
+                if (_snapshot != null && !IsDirty)
+                {
+                    AppSettings disk = AppSettings.Load();
+                    if (disk.DnsProtectionEnabled != _settings.DnsProtectionEnabled ||
+                        !string.Equals(disk.DnsProvider ?? string.Empty, _settings.DnsProvider ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Discard();
+                        return;
+                    }
+                }
+                RefreshDnsStatus();
+            }
+            catch
+            {
+            }
         }
 
         /// <summary>El análisis al arrancar solo se puede cambiar con la protección al acceder activa.</summary>
@@ -1059,6 +1103,7 @@ namespace ClamGuard
                 _tglContextMenu.Checked = s.ContextMenuEnabled;
 
                 _tglDns.Checked = s.DnsProtectionEnabled;
+                _loadedDnsEnabled = s.DnsProtectionEnabled;
                 int dnsIndex = Array.IndexOf(DnsProviderValues, (s.DnsProvider ?? string.Empty).ToLowerInvariant());
                 _cboDnsProvider.SelectedIndex = dnsIndex < 0 ? 0 : dnsIndex;
                 _txtDnsV4.Text = s.DnsCustomV4 ?? string.Empty;
@@ -1322,7 +1367,12 @@ namespace ClamGuard
             _settings.MonitorExtendedPaths = _tglExtendedPaths.Checked;
             _settings.ClamdLowPrivilege = _tglLowPrivilege.Checked;
             _settings.ScanThreads = (int)_numThreads.Value;
-            _settings.DnsProtectionEnabled = _tglDns.Checked;
+            // El servicio puede haber apagado la opción (el DNS no respondía): si el usuario no
+            // ha tocado el interruptor, se guarda lo del disco y no se vuelve a activar.
+            if (_tglDns.Checked == _loadedDnsEnabled)
+                _settings.DnsProtectionEnabled = AppSettings.Load().DnsProtectionEnabled;
+            else
+                _settings.DnsProtectionEnabled = _tglDns.Checked;
             _settings.DnsProvider = SelectedDnsProvider();
             _settings.DnsCustomV4 = _txtDnsV4.Text.Trim();
             _settings.DnsCustomV6 = _txtDnsV6.Text.Trim();

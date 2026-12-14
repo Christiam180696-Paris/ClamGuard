@@ -72,6 +72,7 @@ namespace ClamGuard
         private static int ShootDns(SettingsPage page, Form form, string outDir, string suffix)
         {
             Func<DnsStatus> oldSource = SettingsPage.DnsStatusSource;
+            Func<string> oldEvent = SettingsPage.DnsLastEventSource;
             int count = 0;
             try
             {
@@ -101,10 +102,19 @@ namespace ClamGuard
                 page.ShowSection(SettingsSection.Dns);
                 Pump(400);
                 Save(form, outDir, "ajustes-dns-personalizado-" + suffix); count++;
+
+                // El servicio apagó la opción porque el DNS no respondía: la tarjeta lo dice.
+                SettingsPage.DnsStatusSource = delegate { return new DnsStatus(); };
+                SettingsPage.DnsLastEventSource = delegate { return DnsProtection.HealthFailedEvent; };
+                page.Discard();
+                page.ShowSection(SettingsSection.Dns);
+                Pump(400);
+                Save(form, outDir, "ajustes-dns-aviso-" + suffix); count++;
             }
             finally
             {
                 SettingsPage.DnsStatusSource = oldSource;
+                SettingsPage.DnsLastEventSource = oldEvent;
                 page.Discard();
                 page.ShowSection(SettingsSection.General);
                 Pump(200);

@@ -20,6 +20,20 @@ namespace ClamGuard
     /// <summary>Resultado de activar la protección DNS.</summary>
     public enum DnsResult { Applied, HealthFailed, Failed, InvalidProvider }
 
+    /// <summary>Interruptores de la protección DNS.</summary>
+    public static class DnsFeatures
+    {
+        /// <summary>
+        /// DNS sobre HTTPS (DoH) en Windows 11. Desactivado en 1.5.0: los valores de
+        /// DohFlags, la plantilla con «netsh dns add encryption» y la vuelta atrás no se han
+        /// comprobado en un Windows 11 real. Antes de activarlo hay que probar en Windows 11
+        /// activar, «netsh dns show encryption», Get-DnsClientDohServerAddress, el estado
+        /// «Protegido (cifrado)» y desactivar con la restauración. Es el único interruptor:
+        /// RealNetworkConfig.SupportsDoh, DnsPlanner y Ajustes lo leen de aquí.
+        /// </summary>
+        public static readonly bool DohEnabled = false;
+    }
+
     /// <summary>Servidores y plantilla DoH de un proveedor.</summary>
     public sealed class DnsProviderInfo
     {
@@ -233,6 +247,28 @@ namespace ClamGuard
             }
             JsonStore.Save(file, backup);
         }
+
+        /// <summary>
+        /// Guarda y comprueba que la copia está en el disco y se puede leer con todas sus
+        /// entradas (JsonStore.Save no avisa si falla la escritura). Devuelve false si no.
+        /// </summary>
+        public static bool SaveVerified(DnsBackup backup)
+        {
+            Save(backup);
+            if (DnsProtection.IsEmpty(backup)) return true;
+            try
+            {
+                if (!File.Exists(FilePath)) return false;
+                DnsBackup disk = Load();
+                foreach (DnsBackupEntry e in backup.Entries)
+                    if (disk.Find(e.Id) == null) return false;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
     }
 
     /// <summary>Lógica de la protección DNS, sin tocar el sistema (todo pasa por INetworkConfig).</summary>
@@ -289,8 +325,13 @@ namespace ClamGuard
                         if (e.Modified) continue;
                         targets.Add(a);
                     }
-                    // La copia se escribe antes de tocar nada.
-                    DnsBackupStore.Save(backup);
+                    // La copia se escribe (y se comprueba en el disco) antes de tocar nada: sin
+                    // ella no se podría restaurar tras reiniciar o desinstalar.
+                    if (!DnsBackupStore.SaveVerified(backup))
+                    {
+                        AppLog.Warn("Protección DNS: no se pudo guardar la copia del DNS en " + DnsBackupStore.FilePath + "; no se cambia nada.");
+                        return DnsResult.Failed;
+                    }
                     foreach (AdapterDns a in targets)
                         Apply(net, a, info, backup);
                     DnsBackupStore.Save(backup);
@@ -336,23 +377,27 @@ namespace ClamGuard
         }
 
         /// <summary>
-        /// Lo llama el servicio cada 5 min con la opción activa: protege los adaptadores
-        /// nuevos y marca Modified a los que otro programa haya cambiado.
+        /// Lo llama el servicio cada 5 min y al cambiar la red con la opción activa: marca
+        /// Modified a los adaptadores que otro programa haya cambiado, comprueba que el DNS
+        /// elegido sigue resolviendo en la red actual y protege los adaptadores nuevos. Si los
+        /// ya protegidos no resuelven (otra red que bloquea el proveedor), lo restaura todo y
+        /// devuelve HealthFailed; si no, Applied.
         /// </summary>
-        public static void Reconcile(INetworkConfig net, DnsProvider p, string customV4, string customV6, DnsBackup backup)
+        public static DnsResult Reconcile(INetworkConfig net, DnsProvider p, string customV4, string customV6, DnsBackup backup)
         {
             DnsProviderInfo info = DnsProviders.Get(p, customV4, customV6);
-            if (info == null || net == null || backup == null) return;
+            if (info == null || net == null || backup == null) return DnsResult.InvalidProvider;
             lock (Sync)
             {
                 bool changed = false;
+                bool anyProtected = false;
                 List<AdapterDns> fresh = new List<AdapterDns>();
                 IList<AdapterDns> adapters;
                 try { adapters = net.Adapters(); }
                 catch (Exception ex)
                 {
                     AppLog.Warn("No se pudieron leer los adaptadores de red: " + ex.Message);
-                    return;
+                    return DnsResult.Applied;
                 }
                 foreach (AdapterDns a in adapters)
                 {
@@ -360,25 +405,46 @@ namespace ClamGuard
                     DnsBackupEntry e = backup.Find(a.Id);
                     if (e == null)
                     {
-                        e = new DnsBackupEntry();
-                        e.Id = a.Id;
-                        e.Previous = a.Clone();
-                        backup.Entries.Add(e);
                         fresh.Add(a);
-                        changed = true;
                         continue;
                     }
                     if (e.Modified) continue;
-                    if (!Matches(a, info))
+                    if (!Matches(a, info, e))
                     {
                         e.Modified = true;
                         changed = true;
                         AppLog.Info("DNS: el adaptador " + a.Name + " lo ha cambiado otro programa; no se pisa.");
                     }
+                    else
+                    {
+                        anyProtected = true;
+                    }
+                }
+                // Un portátil protegido en casa puede llegar a una red que solo deja usar su
+                // propio DNS: si el elegido ya no resuelve, se vuelve al anterior.
+                if (anyProtected && !Healthy(net))
+                {
+                    AppLog.Warn("El DNS elegido no responde en esta red; se restaura el anterior.");
+                    RestoreAll(net, backup);
+                    return DnsResult.HealthFailed;
+                }
+                foreach (AdapterDns a in fresh)
+                {
+                    DnsBackupEntry e = new DnsBackupEntry();
+                    e.Id = a.Id;
+                    e.Previous = a.Clone();
+                    backup.Entries.Add(e);
+                    changed = true;
+                }
+                if (fresh.Count > 0 && !DnsBackupStore.SaveVerified(backup))
+                {
+                    // Sin copia en el disco no se toca el adaptador nuevo.
+                    foreach (AdapterDns a in fresh) backup.Entries.Remove(backup.Find(a.Id));
+                    AppLog.Warn("Protección DNS: no se pudo guardar la copia del DNS; no se protege el adaptador nuevo.");
+                    fresh.Clear();
                 }
                 if (fresh.Count > 0)
                 {
-                    DnsBackupStore.Save(backup);
                     bool ok = true;
                     try
                     {
@@ -405,16 +471,39 @@ namespace ClamGuard
                     }
                 }
                 if (changed) DnsBackupStore.Save(backup);
+                return DnsResult.Applied;
             }
+        }
+
+        // Comprobación de salud con un segundo intento: tras un cambio de red el adaptador
+        // puede tardar unos segundos en tener conexión.
+        private static bool Healthy(INetworkConfig net)
+        {
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    net.FlushCache();
+                    if (net.Resolves(HealthHost)) return true;
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn("No se pudo comprobar el DNS: " + ex.Message);
+                }
+            }
+            return false;
         }
 
         // Pone los servidores del proveedor y, si se puede, DoH en modo preferido.
         private static void Apply(INetworkConfig net, AdapterDns a, DnsProviderInfo info, DnsBackup backup)
         {
-            string[] v6 = (a.HasIPv6 && info.V6 != null && info.V6.Length > 0) ? info.V6 : null;
-            net.SetDns(a.Id, info.V4, v6);
             DnsBackupEntry e = backup.Find(a.Id);
-            if (!net.SupportsDoh) return;
+            // Solo IPv6 si el adaptador ya lo tenía al guardar la copia: si no, la restauración
+            // no lo devolvería y se quedaría con el DNS IPv6 del proveedor.
+            bool v6Allowed = a.HasIPv6 && (e == null || e.Previous == null || e.Previous.HasIPv6);
+            string[] v6 = (v6Allowed && info.V6 != null && info.V6.Length > 0) ? info.V6 : null;
+            net.SetDns(a.Id, info.V4, v6);
+            if (!DnsFeatures.DohEnabled || !net.SupportsDoh) return;
             if (info.DohTemplate == null)
             {
                 // Personalizado: sin DoH. Si un proveedor anterior lo puso, se devuelve el modo previo.
@@ -440,7 +529,9 @@ namespace ClamGuard
             if (e != null) e.DohApplied = true;
         }
 
-        // Restaura todo lo guardado; conserva solo las entradas que no se pudieron restaurar.
+        // Restaura todo lo guardado; conserva las entradas que no se pudieron restaurar y las
+        // de los adaptadores que no están (una base o un adaptador USB desenchufados): se
+        // restauran cuando vuelvan, y la desinstalación los indica.
         private static void RestoreAll(INetworkConfig net, DnsBackup backup)
         {
             HashSet<string> present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -459,10 +550,17 @@ namespace ClamGuard
             {
                 // Modificado por otro programa: se deja como está y se descarta su copia.
                 if (e.Modified) continue;
-                // El adaptador ya no existe: no hay nada que restaurar.
-                if (!present.Contains(e.Id)) continue;
+                // El adaptador no está ahora: sigue con el DNS de ClamGuard en el registro, así
+                // que se conserva su copia para restaurarlo cuando vuelva.
+                if (!present.Contains(e.Id))
+                {
+                    keep.Add(e);
+                    continue;
+                }
                 if (!TryRestore(net, e)) keep.Add(e);
             }
+            // Ya no hay ningún proveedor aplicado: al volver a activar se usa Enable.
+            backup.AppliedKey = null;
             IDohTemplates templates = net as IDohTemplates;
             if (templates != null)
             {
@@ -510,10 +608,13 @@ namespace ClamGuard
             }
         }
 
-        private static bool Matches(AdapterDns a, DnsProviderInfo info)
+        // El IPv6 solo cuenta si el adaptador ya lo tenía al guardar la copia (ClamGuard no
+        // pone DNS IPv6 en un adaptador que no lo tenía; que aparezca no es un cambio externo).
+        private static bool Matches(AdapterDns a, DnsProviderInfo info, DnsBackupEntry e)
         {
             if (!SameSet(a.Servers4, info.V4)) return false;
-            if (a.HasIPv6 && info.V6 != null && info.V6.Length > 0 && !SameSet(a.Servers6, info.V6)) return false;
+            bool v6Ours = e == null || e.Previous == null || e.Previous.HasIPv6;
+            if (v6Ours && a.HasIPv6 && info.V6 != null && info.V6.Length > 0 && !SameSet(a.Servers6, info.V6)) return false;
             return true;
         }
 
@@ -592,7 +693,7 @@ namespace ClamGuard
         /// restaurarlos al desactivar o desinstalar (un cable desenchufado no pierde su copia).
         /// </summary>
         public static Func<bool, INetworkConfig> NetworkFactory = DefaultFactory;
-        /// <summary>Aviso para el usuario (registro del residente).</summary>
+        /// <summary>Aviso para el usuario: registro del residente y estado (RecordEvent).</summary>
         public static Action<string> EventSink = DefaultSink;
         /// <summary>Restauración al desinstalar; sustituible en las pruebas.</summary>
         public static Action<INetworkConfig> UninstallHook = DefaultUninstall;
@@ -604,8 +705,54 @@ namespace ClamGuard
 
         private static void DefaultSink(string message)
         {
-            AppLog.Warn(message);
+            RecordEvent(message);
         }
+
+        /// <summary>
+        /// Anota el aviso en el registro y en state.json (DnsEvent y su hora): la interfaz lo
+        /// muestra en un globo de la bandeja (MainForm.CheckDnsNotification) y en la tarjeta
+        /// Protección DNS de Ajustes.
+        /// </summary>
+        public static void RecordEvent(string message)
+        {
+            AppLog.Warn(message);
+            StateStore.Mutate(delegate (AppState s)
+            {
+                s.DnsEvent = message;
+                s.DnsEventUtc = AppState.ToUtc(DateTime.UtcNow);
+            });
+        }
+
+        /// <summary>Último aviso de la protección DNS de las últimas 24 h, o null. Nunca lanza.</summary>
+        public static string RecentEvent()
+        {
+            try
+            {
+                AppState state = StateStore.Load();
+                if (string.IsNullOrEmpty(state.DnsEvent)) return null;
+                DateTime? when = AppState.ParseUtc(state.DnsEventUtc);
+                if (!when.HasValue || DateTime.UtcNow - when.Value > TimeSpan.FromHours(24)) return null;
+                return state.DnsEvent;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // Tras aplicarse bien, el aviso anterior ya no vale.
+        private static void ClearEvent()
+        {
+            if (string.IsNullOrEmpty(StateStore.Load().DnsEvent)) return;
+            StateStore.Mutate(delegate (AppState s)
+            {
+                s.DnsEvent = null;
+                s.DnsEventUtc = null;
+            });
+        }
+
+        // Para no repetir en el registro cada 5 min lo que sigue sin restaurar.
+        private static string _lastLeftover;
 
         private static void DefaultUninstall(INetworkConfig net)
         {
@@ -651,8 +798,9 @@ namespace ClamGuard
         /// <summary>
         /// Aplica los ajustes guardados (los lee del disco en cada llamada). Desactivada:
         /// restaura lo que quede en la copia. Activada sin copia o con otro proveedor: Enable;
-        /// si falla, apaga la opción, la guarda y avisa. Si no: Reconcile. Devuelve el
-        /// resultado de Enable, o null si no se llamó. Puede lanzar: el servicio usa
+        /// si falla, apaga la opción, la guarda y avisa. Si no: Reconcile, y si el DNS elegido
+        /// ya no resuelve en la red actual, lo mismo que con HealthFailed. Devuelve el
+        /// resultado de Enable, HealthFailed de Reconcile o null. Puede lanzar: el servicio usa
         /// DnsServiceWorker.RunOnce, que nunca lanza.
         /// </summary>
         public static DnsResult? Apply()
@@ -674,8 +822,18 @@ namespace ClamGuard
                         if (!IsEmpty(backup))
                         {
                             DnsPlanner.Disable(NetworkFactory(true), backup);
-                            if (IsEmpty(backup)) AppLog.Ok("Protección DNS desactivada: DNS anterior restaurado.");
-                            else AppLog.Warn("Protección DNS: " + LeftoverText(backup) + " sin restaurar; se reintentará.");
+                            if (IsEmpty(backup))
+                            {
+                                AppLog.Ok("Protección DNS desactivada: DNS anterior restaurado.");
+                                _lastLeftover = null;
+                            }
+                            else
+                            {
+                                string left = LeftoverText(backup);
+                                if (!string.Equals(left, _lastLeftover, StringComparison.Ordinal))
+                                    AppLog.Warn("Protección DNS: " + left + " sin restaurar (o desconectado); se reintentará.");
+                                _lastLeftover = left;
+                            }
                         }
                         return null;
                     }
@@ -700,6 +858,7 @@ namespace ClamGuard
                             backup.AppliedKey = key;
                             DnsBackupStore.Save(backup);
                             AppLog.Ok("Protección DNS aplicada (" + p.ToString() + ").");
+                            ClearEvent();
                         }
                         else
                         {
@@ -709,7 +868,14 @@ namespace ClamGuard
                         return r;
                     }
 
-                    DnsPlanner.Reconcile(NetworkFactory(false), p, settings.DnsCustomV4, settings.DnsCustomV6, backup);
+                    DnsResult rr = DnsPlanner.Reconcile(NetworkFactory(false), p, settings.DnsCustomV4, settings.DnsCustomV6, backup);
+                    if (rr == DnsResult.HealthFailed)
+                    {
+                        // También los adaptadores desconectados que siguen en la copia.
+                        if (!IsEmpty(backup)) DnsPlanner.Disable(NetworkFactory(true), backup);
+                        TurnOff(HealthFailedEvent);
+                        return rr;
+                    }
                     return null;
                 }
                 finally
@@ -946,6 +1112,8 @@ namespace ClamGuard
         {
             get
             {
+                // DoH sin comprobar en Windows 11: desactivado en 1.5.0 (DnsFeatures).
+                if (!DnsFeatures.DohEnabled) return false;
                 if (!_supportsDoh.HasValue) _supportsDoh = WindowsBuild() >= 22000;
                 return _supportsDoh.Value;
             }

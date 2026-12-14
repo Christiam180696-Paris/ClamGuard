@@ -352,6 +352,14 @@ namespace ClamGuard
         [DataMember(Order = 25)] public string OfferedVersion;
         /// <summary>Último evento del arranque (StartupEvent.Id) que la interfaz ya avisó.</summary>
         [DataMember(Order = 26)] public long LastStartupEventShown;
+        /// <summary>
+        /// Último aviso de la protección DNS del servicio (por ejemplo, que el DNS elegido no
+        /// responde y se ha desactivado) y su hora; la interfaz lo muestra una vez en la bandeja.
+        /// </summary>
+        [DataMember(Order = 27)] public string DnsEvent;
+        [DataMember(Order = 28)] public string DnsEventUtc;
+        /// <summary>DnsEventUtc del último aviso DNS que la interfaz ya mostró.</summary>
+        [DataMember(Order = 29)] public string DnsEventShownUtc;
 
         public static DateTime? ParseUtc(string value)
         {

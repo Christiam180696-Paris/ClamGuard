@@ -397,9 +397,9 @@ your network adapters to that of a provider that blocks dangerous sites:
 | **AdGuard DNS** (blocks ads, trackers and malware) | `94.140.14.14`, `94.140.15.15` | `2a10:50c0::ad1:ff`, `2a10:50c0::ad2:ff` |
 | **Custom** (for example, your Pi-hole) | 1 or 2 IPv4 | up to 2 IPv6 (optional) |
 
-- **Encryption**: on **Windows 11**, DNS over HTTPS (DoH) is enabled for Cloudflare
-  and AdGuard. On **Windows 10 the DNS is not encrypted** with any provider.
-  **Custom** is not encrypted either, not even on Windows 11.
+- **Not encrypted**: in this version DNS is **not encrypted** (DNS over HTTPS is
+  not used) with any provider, not even on Windows 11. Queries still travel
+  unencrypted over the network, as with your router's DNS.
 - Virtual and VPN adapters (Hyper-V, WSL, VMware, VirtualBox, VPNs, etc.) are not
   touched, and IPv6 is only changed on adapters that use it.
 - After applying it, ClamGuard checks that the DNS resolves. If the chosen provider
@@ -409,17 +409,20 @@ your network adapters to that of a provider that blocks dangerous sites:
 - **VPN and browser**: it has no effect if the browser uses its own secure DNS, or
   with a VPN that forces its own.
 - The service checks the adapters every 5 minutes and when the network changes: it
-  protects new ones, but it **does not overwrite** an adapter whose DNS another
-  program has changed (it is marked "Modified by another program"). The card shows
-  the state of each adapter.
+  checks again that the chosen DNS resolves (if you join a network that blocks it,
+  it restores the previous one, turns the option off and notifies you with a tray
+  balloon and on the card), it protects new adapters and it **does not overwrite**
+  an adapter whose DNS another program has changed (it is marked "Changed by
+  another program"). The card shows the state of each adapter.
 
 **How it is restored**: before changing anything, ClamGuard saves each adapter's
 previous configuration in `%ProgramData%\ClamGuard\dns-backup.json` (automatic
-through DHCP or static, with the IPv4 and IPv6 addresses kept separately, and the
-DoH mode). When you **turn the option off**, the service returns each adapter to
-its previous state and removes only the DoH templates that ClamGuard added.
-**Uninstalling** restores it too; if an adapter cannot be restored, the report
-lists it with its previous DNS and the uninstall continues.
+through DHCP or static, with the IPv4 and IPv6 addresses kept separately). When
+you **turn the option off**, the service returns each adapter to its previous
+state. An adapter that is not connected at that moment (a dock or a
+USB adapter) keeps its backup and is restored when it comes back.
+**Uninstalling** restores it too; if an adapter cannot be restored or is not
+connected, the report lists it with its previous DNS and the uninstall continues.
 
 ## Anti-ransomware protection
 

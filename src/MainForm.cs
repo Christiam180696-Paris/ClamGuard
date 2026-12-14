@@ -98,6 +98,10 @@ namespace ClamGuard
         private bool _balloonShowsStartup;
         // Último evento del arranque ya avisado (también se guarda en el estado).
         private long _lastStartupShown;
+        // El último aviso de la bandeja es de la protección DNS: al pulsarlo se abre Ajustes.
+        private bool _balloonShowsDns;
+        // Hora (DnsEventUtc) del último aviso DNS ya mostrado (también se guarda en el estado).
+        private string _lastDnsShown;
 
         /// <summary>
         /// Para pruebas: si no es null, los avisos de novedades del arranque se le pasan
@@ -160,6 +164,7 @@ namespace ClamGuard
             AppState initialState = StateStore.Load();
             _lastThreatSeen = initialState.LastThreatUtc;
             _lastStartupShown = initialState.LastStartupEventShown;
+            _lastDnsShown = initialState.DnsEventShownUtc;
             BuildUi();
             TrySetIcon();
             CreateTray();
@@ -422,6 +427,8 @@ namespace ClamGuard
                 CheckStartupNotifications();
                 CheckThreatNotification();
                 CheckPendingQuarantine();
+                CheckDnsNotification();
+                RefreshVisibleDnsCard();
             };
             _trayTimer.Start();
 
@@ -562,7 +569,11 @@ namespace ClamGuard
         public void NavigateForBalloon()
         {
             if (IsDisposed) return;
-            if (_balloonShowsStartup)
+            if (_balloonShowsDns)
+            {
+                ShowSettings(SettingsSection.Dns);
+            }
+            else if (_balloonShowsStartup)
             {
                 if (!NavigateTo("history", true)) return;
                 HistoryPage history = _pages == null ? null : _pages.Get("history") as HistoryPage;
@@ -2304,6 +2315,70 @@ namespace ClamGuard
             NavigateTo("history", true);
         }
 
+        public const string DnsOffTitle = "ClamGuard: protección DNS desactivada";
+
+        /// <summary>
+        /// Avisa una vez en la bandeja cuando el servicio deja un aviso de la protección DNS
+        /// (DnsProtection.RecordEvent: por ejemplo, el DNS elegido no responde en esta red y se
+        /// ha restaurado el anterior). Los de más de 24 h solo se anotan. También relee la
+        /// tarjeta DNS de Ajustes, porque el servicio ha apagado la opción.
+        /// </summary>
+        public void CheckDnsNotification()
+        {
+            try
+            {
+                AppState state = StateStore.Load();
+                if (string.IsNullOrEmpty(state.DnsEvent) || string.IsNullOrEmpty(state.DnsEventUtc) ||
+                    string.Equals(state.DnsEventUtc, _lastDnsShown, StringComparison.Ordinal)) return;
+                string shown = state.DnsEventUtc;
+                _lastDnsShown = shown;
+                StateStore.Mutate(delegate (AppState s) { s.DnsEventShownUtc = shown; });
+
+                SettingsPage settings = _pages == null ? null : _pages.Get("settings") as SettingsPage;
+                if (settings != null) settings.RefreshDnsState();
+
+                DateTime? when = AppState.ParseUtc(shown);
+                if (!when.HasValue || DateTime.UtcNow - when.Value > TimeSpan.FromHours(24)) return;
+                string text = L10n.Tr(state.DnsEvent) + ".";
+                AppendLog(LogLevel.Warn, text);
+                string title = L10n.Tr(DnsOffTitle);
+                Action<string, string, ToolTipIcon> hook = BalloonHook;
+                if (hook != null)
+                {
+                    hook(title, text, ToolTipIcon.Warning);
+                }
+                else
+                {
+                    if (_tray == null) return;
+                    _tray.BalloonTipTitle = title;
+                    _tray.BalloonTipText = text;
+                    _tray.BalloonTipIcon = ToolTipIcon.Warning;
+                    _tray.ShowBalloonTip(8000);
+                }
+                _balloonShowsDns = true;
+                _balloonShowsThreat = false;
+                _balloonShowsStartup = false;
+            }
+            catch
+            {
+            }
+        }
+
+        // Con Ajustes a la vista, el estado DNS se mantiene al día (lo cambia el servicio).
+        private void RefreshVisibleDnsCard()
+        {
+            try
+            {
+                if (!Visible || Opacity < 1 || WindowState == FormWindowState.Minimized || _pages == null) return;
+                if (!string.Equals(_pages.CurrentKey, "settings", StringComparison.Ordinal)) return;
+                SettingsPage settings = _pages.Current as SettingsPage;
+                if (settings != null) settings.RefreshDnsState();
+            }
+            catch
+            {
+            }
+        }
+
         /// <summary>
         /// Avisa en la bandeja cuando el servicio residente registra una amenaza.
         /// </summary>
@@ -2336,6 +2411,7 @@ namespace ClamGuard
                 {
                     hook(title, text, ToolTipIcon.Warning);
                     _balloonShowsThreat = true;
+                    _balloonShowsDns = false;
                     _balloonShowsStartup = false;
                     return;
                 }
@@ -2344,6 +2420,7 @@ namespace ClamGuard
                 _tray.BalloonTipText = text;
                 _tray.BalloonTipIcon = ToolTipIcon.Warning;
                 _balloonShowsThreat = true;
+                _balloonShowsDns = false;
                 _balloonShowsStartup = false;
                 _tray.ShowBalloonTip(8000);
             }
@@ -2436,6 +2513,7 @@ namespace ClamGuard
                     else if (_tray != null)
                     {
                         _balloonShowsThreat = true;
+                        _balloonShowsDns = false;
                         _balloonShowsStartup = false;
                         _tray.BalloonTipTitle = title;
                         _tray.BalloonTipText = hint;
@@ -2577,6 +2655,7 @@ namespace ClamGuard
                 hook(title, text, icon);
                 _balloonShowsThreat = false;
                 _balloonShowsStartup = true;
+                _balloonShowsDns = false;
                 return;
             }
             try
@@ -2587,6 +2666,7 @@ namespace ClamGuard
                 _tray.BalloonTipIcon = icon;
                 _balloonShowsThreat = false;
                 _balloonShowsStartup = true;
+                _balloonShowsDns = false;
                 _tray.ShowBalloonTip(8000);
             }
             catch

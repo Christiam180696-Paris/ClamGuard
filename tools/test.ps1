@@ -7792,7 +7792,18 @@ public class DnsFakeNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
     [ClamGuard.DnsPlanner]::Disable($net, $bk)
     Check 'DNS: tras cambiar de proveedor, Disable vuelve a lo de antes de ClamGuard' ($net.Get('wifi').Dhcp4 -and $net.S4('eth') -eq '192.168.1.1') ($net.Joined())
 
-    # DoH (Windows 11).
+    # Revision final I-3: DoH desactivado en 1.5.0 (sin probar en Windows 11).
+    Check 'DNS: DoH desactivado en esta version (un solo interruptor)' (-not [ClamGuard.DnsFeatures]::DohEnabled)
+    Check 'DNS: el adaptador real no ofrece DoH' (-not (New-Object ClamGuard.RealNetworkConfig).SupportsDoh)
+    $net = New-DnsNet
+    $net.Doh = $true
+    $bk = New-Object ClamGuard.DnsBackup
+    $r = [ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    Check 'DNS: con DoH desactivado no se llama a SetDoh aunque el adaptador lo admita' ($r -eq [ClamGuard.DnsResult]::Applied -and -not ($net.Joined() -like '*doh:*') -and -not $bk.Find('wifi').DohApplied) ($net.Joined())
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+
+    # DoH (Windows 11): solo cuando se active el interruptor.
+    if ([ClamGuard.DnsFeatures]::DohEnabled) {
     $net = New-DnsNet
     $net.Doh = $true
     $net.Get('wifi').DohMode = 'off'
@@ -7818,6 +7829,7 @@ public class DnsFakeNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
     $r = [ClamGuard.DnsPlanner]::Enable($net, $cu, '192.168.1.53', '', $bk)
     Check 'DNS: Personalizado se aplica sin DoH' ($r -eq [ClamGuard.DnsResult]::Applied -and $net.S4('eth') -eq '192.168.1.53' -and -not ($net.Joined() -like '*doh:*')) ($net.Joined())
     [ClamGuard.DnsPlanner]::Disable($net, $bk)
+    }
 
     # Reconcile: cambiado por otro programa (VPN).
     $net = New-DnsNet
@@ -7825,11 +7837,11 @@ public class DnsFakeNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
     [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
     $net.Get('eth').Servers4 = [string[]]@('10.8.0.1')
     $net.Calls.Clear()
-    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    [void][ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
     Check 'DNS: Reconcile marca Modified la ethernet cambiada a 10.8.0.1' ($bk.Find('eth').Modified -and -not $bk.Find('wifi').Modified)
     Check 'DNS: Reconcile no pisa el adaptador modificado' ($net.CallsFor('eth') -eq 0 -and $net.S4('eth') -eq '10.8.0.1') ($net.Joined())
     Check 'DNS: la marca Modified se guarda' ([ClamGuard.DnsBackupStore]::Load().Find('eth').Modified)
-    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    [void][ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
     Check 'DNS: un segundo Reconcile sigue sin tocarlo' ($net.CallsFor('eth') -eq 0)
     [void][ClamGuard.DnsPlanner]::Enable($net, $ag, '', '', $bk)
     Check 'DNS: cambiar de proveedor no pisa el adaptador modificado' ($net.S4('eth') -eq '10.8.0.1' -and $net.S4('wifi') -eq '94.140.14.14,94.140.15.15') ($net.Joined())
@@ -7842,7 +7854,7 @@ public class DnsFakeNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
     [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
     [void]$net.Add('usb', 'Ethernet 4', 'ASIX AX88179 USB 3.0 to Gigabit Ethernet Adapter', $false, [string[]]@('192.168.8.1'), $false)
     [void]$net.Add('wg', 'wg0', 'WireGuard Tunnel', $false, [string[]]@('10.2.0.1'), $false)
-    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    [void][ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
     Check 'DNS: Reconcile guarda y protege un adaptador nuevo' ($bk.Find('usb') -ne $null -and (($bk.Find('usb').Previous.Servers4 -join ',') -eq '192.168.8.1') -and $net.S4('usb') -eq '1.1.1.2,1.0.0.2') ($net.Joined())
     Check 'DNS: Reconcile no toca un adaptador de VPN nuevo' ($bk.Find('wg') -eq $null -and $net.CallsFor('wg') -eq 0)
     Check 'DNS: Reconcile no cambia los ya protegidos' (-not $bk.Find('wifi').Modified -and -not $bk.Find('eth').Modified)
@@ -7852,13 +7864,17 @@ public class DnsFakeNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
     $net = New-DnsNet
     $bk = New-Object ClamGuard.DnsBackup
     [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    # Solo el adaptador nuevo esta activo (los ya protegidos se comprueban aparte, ver I-1).
+    $offW = $net.Get('wifi'); $offE = $net.Get('eth')
+    [void]$net.List.Remove($offW); [void]$net.List.Remove($offE)
     [void]$net.Add('usb', 'Ethernet 4', 'ASIX AX88179 USB 3.0 to Gigabit Ethernet Adapter', $false, [string[]]@('192.168.8.1'), $false)
     $net.Healthy = $false
-    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    [void][ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
     Check 'DNS: adaptador nuevo sin respuesta se restaura' ($net.S4('usb') -eq '192.168.8.1' -and $bk.Find('usb') -ne $null -and $bk.Find('usb').Modified) ($net.Joined())
     $net.Calls.Clear()
-    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    [void][ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
     Check 'DNS: y no se reintenta cada 5 min' ($net.CallsFor('usb') -eq 0) ($net.Joined())
+    $net.List.Add($offW); $net.List.Add($offE)
     [ClamGuard.DnsPlanner]::Disable($net, $bk)
 
     # Fix 1 (I1): direcciones de Personalizado en forma canonica y comparadas como IP.
@@ -7868,14 +7884,14 @@ public class DnsFakeNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
     $net = New-DnsNet
     $bk = New-Object ClamGuard.DnsBackup
     [void][ClamGuard.DnsPlanner]::Enable($net, $cu, '192.168.1.53', 'FD00:0:0:0::0053', $bk)
-    [ClamGuard.DnsPlanner]::Reconcile($net, $cu, '192.168.1.53', 'FD00:0:0:0::0053', $bk)
+    [void][ClamGuard.DnsPlanner]::Reconcile($net, $cu, '192.168.1.53', 'FD00:0:0:0::0053', $bk)
     Check 'DNS: Reconcile no marca Modified una IPv6 de Personalizado escrita sin abreviar' (-not $bk.Find('wifi').Modified -and -not $bk.Find('eth').Modified) ($net.S6('wifi'))
     [ClamGuard.DnsPlanner]::Disable($net, $bk)
     $net = New-DnsNet
     $bk = New-Object ClamGuard.DnsBackup
     [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
     $net.Get('wifi').Servers6 = [string[]]@('2606:4700:4700:0::1112', '2606:4700:4700::1002')
-    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    [void][ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
     Check 'DNS: Reconcile compara las direcciones como IP, no como texto' (-not $bk.Find('wifi').Modified)
     [ClamGuard.DnsPlanner]::Disable($net, $bk)
 
@@ -7883,16 +7899,79 @@ public class DnsFakeNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
     $net = New-DnsNet
     $bk = New-Object ClamGuard.DnsBackup
     [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    $offW = $net.Get('wifi'); $offE = $net.Get('eth')
+    [void]$net.List.Remove($offW); [void]$net.List.Remove($offE)
     [void]$net.Add('usb', 'Ethernet 4', 'ASIX AX88179 USB 3.0 to Gigabit Ethernet Adapter', $false, [string[]]@('192.168.8.1'), $false)
     $net.Healthy = $false
     $net.ThrowOnServers = '192.168.8.1'
-    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    [void][ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
     Check 'DNS: si no se pudo restaurar el adaptador nuevo, no se marca Modified y se conserva su copia' ($bk.Find('usb') -ne $null -and -not $bk.Find('usb').Modified -and (($bk.Find('usb').Previous.Servers4 -join ',') -eq '192.168.8.1')) ($net.Joined())
     Check 'DNS: esa copia sigue en dns-backup.json' ([ClamGuard.DnsBackupStore]::Load().Find('usb') -ne $null)
     $net.ThrowOnServers = $null
     $net.Healthy = $true
+    $net.List.Add($offW); $net.List.Add($offE)
     [ClamGuard.DnsPlanner]::Disable($net, $bk)
     Check 'DNS: Disable restaura despues el adaptador nuevo' ($net.S4('usb') -eq '192.168.8.1' -and $bk.Entries.Count -eq 0) ($net.Joined())
+
+    # Revision final I-1: un adaptador ya protegido en una red que bloquea el proveedor.
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    $net.Resolved.Clear(); $net.Calls.Clear()
+    $r = [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    Check 'DNS: Reconcile comprueba la salud de los adaptadores ya protegidos' ($net.Resolved.Count -gt 0 -and $r -eq [ClamGuard.DnsResult]::Applied -and $net.Calls.Count -eq 0) ([string]$r + ' ' + $net.Joined())
+    $net.Healthy = $false
+    $r = [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    $w = $net.Get('wifi')
+    Check 'DNS: si el proveedor deja de responder en la red, Reconcile devuelve HealthFailed' ($r -eq [ClamGuard.DnsResult]::HealthFailed) ([string]$r)
+    Check 'DNS: y restaura el DNS anterior de todos los adaptadores' ($w.Dhcp4 -and $w.Servers4.Length -eq 0 -and $net.S4('eth') -eq '192.168.1.1' -and $bk.Entries.Count -eq 0 -and -not (Test-Path $dnsFile)) ($net.Joined())
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    $net.Get('wifi').Servers4 = [string[]]@('10.8.0.1'); $net.Get('eth').Servers4 = [string[]]@('10.8.0.1')
+    $net.Healthy = $false
+    $net.Resolved.Clear()
+    $r = [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    Check 'DNS: sin adaptadores protegidos no se comprueba ni se restaura nada' ($r -eq [ClamGuard.DnsResult]::Applied -and $net.Resolved.Count -eq 0 -and $net.S4('eth') -eq '10.8.0.1') ([string]$r + ' ' + $net.Joined())
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+
+    # Revision final I-2: adaptador ausente (base o USB desenchufados) al desactivar.
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    $ethA = $net.Get('eth')
+    [void]$net.List.Remove($ethA)
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+    Check 'DNS: Disable conserva la copia de un adaptador ausente' ($bk.Entries.Count -eq 1 -and $bk.Find('eth') -ne $null -and (Test-Path $dnsFile) -and $net.Get('wifi').Dhcp4) ($net.Joined())
+    Check 'DNS: el adaptador ausente aparece en lo que queda sin restaurar' ([ClamGuard.DnsProtection]::LeftoverText($bk) -eq 'Ethernet (192.168.1.1)') ([ClamGuard.DnsProtection]::LeftoverText($bk))
+    Check 'DNS: tras desactivar la copia ya no dice que haya un proveedor aplicado' ($bk.AppliedKey -eq $null) ($bk.AppliedKey)
+    $net.List.Add($ethA)
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+    Check 'DNS: al volver el adaptador, Disable lo restaura' ($net.S4('eth') -eq '192.168.1.1' -and $bk.Entries.Count -eq 0 -and -not (Test-Path $dnsFile)) ($net.Joined())
+
+    # Revision final T5-M1: si la copia no llega al disco no se toca ningun adaptador.
+    New-Item -ItemType Directory -Path $dnsFile -Force | Out-Null
+    try {
+        $net = New-DnsNet
+        $bk = New-Object ClamGuard.DnsBackup
+        $r = [ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+        Check 'DNS: si no se puede guardar la copia, Enable devuelve Failed sin tocar nada' ($r -eq [ClamGuard.DnsResult]::Failed -and $net.CallsFor('wifi') -eq 0 -and $net.CallsFor('eth') -eq 0) ([string]$r + ' ' + $net.Joined())
+    } finally {
+        Remove-Item -Recurse -Force $dnsFile -ErrorAction SilentlyContinue
+        Remove-Item -Force ($dnsFile + '.tmp') -ErrorAction SilentlyContinue
+    }
+
+    # Revision final T5-M5: aparece IPv6 en un adaptador protegido que no lo tenia.
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    $net.Get('eth').HasIPv6 = $true
+    [void][ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    Check 'DNS: aparecer IPv6 no marca Modified un adaptador protegido' (-not $bk.Find('eth').Modified) ($net.Joined())
+    [void][ClamGuard.DnsPlanner]::Enable($net, $ag, '', '', $bk)
+    Check 'DNS: al cambiar de proveedor no se pone IPv6 donde antes no habia' ($net.S4('eth') -eq '94.140.14.14,94.140.15.15' -and $net.S6('eth') -eq '') ($net.Joined())
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+    Check 'DNS: y al desactivar vuelve a 192.168.1.1' ($net.S4('eth') -eq '192.168.1.1' -and $bk.Entries.Count -eq 0) ($net.Joined())
 
     # Personalizado no valido: no cambia nada.
     $net = New-DnsNet
@@ -8071,6 +8150,39 @@ public class DnsActiveOnlyNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplate
     $r = $worker.RunOnce()
     Check 'DNS servicio: si el cambio de proveedor falla, el adaptador desconectado se restaura' ($r -eq [ClamGuard.DnsResult]::HealthFailed -and $net.S4('eth') -eq '192.168.1.1' -and $net.Get('wifi').Dhcp4 -and -not (Test-Path $dnsFile)) ([string]$r + ' ' + $net.Joined())
 
+    # Revision final I-1: en cada pasada se comprueba la salud de lo ya protegido.
+    $net = New-DnsNet
+    $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net)
+    [DnsSvcHooks]::Events.Clear()
+    Set-DnsSettings $true 'cloudflare' '' ''
+    [void]$worker.RunOnce()
+    $net.Healthy = $false
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: si la red deja de responder con el proveedor, se restaura todo' ($r -eq [ClamGuard.DnsResult]::HealthFailed -and $net.Get('wifi').Dhcp4 -and $net.S4('eth') -eq '192.168.1.1' -and -not (Test-Path $dnsFile)) ([string]$r + ' ' + $net.Joined())
+    Check 'DNS servicio: y se apaga la opcion y se avisa al usuario' ((-not ([ClamGuard.AppSettings]::Load()).DnsProtectionEnabled) -and (([DnsSvcHooks]::Events -join '|') -like ('*' + $hfText + '*'))) ([DnsSvcHooks]::Events -join '|')
+    $net = New-DnsNet
+    $inactive = New-Object 'System.Collections.Generic.HashSet[string]'
+    $DP::NetworkFactory = [DnsSvcHooks]::WithInactive($net, $inactive)
+    Set-DnsSettings $true 'cloudflare' '' ''
+    [void]$worker.RunOnce()
+    [void]$inactive.Add('eth')
+    $net.Healthy = $false
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: al fallar la comprobacion tambien se restaura el adaptador desconectado' ($r -eq [ClamGuard.DnsResult]::HealthFailed -and $net.S4('eth') -eq '192.168.1.1' -and $net.Get('wifi').Dhcp4 -and -not (Test-Path $dnsFile)) ([string]$r + ' ' + $net.Joined())
+
+    # Revision final I-4: el aviso llega al estado que lee la interfaz.
+    [ClamGuard.StateStore]::Mutate([Action[ClamGuard.AppState]]{ param($s) $s.DnsEvent = $null; $s.DnsEventUtc = $null })
+    $dnsOldSink.Invoke($hfText)
+    $stD = [ClamGuard.StateStore]::Load()
+    Check 'DNS servicio: el aviso por defecto se guarda en el estado para la interfaz' ($stD.DnsEvent -eq $hfText -and [ClamGuard.AppState]::ParseUtc($stD.DnsEventUtc) -ne $null) ("evento=" + $stD.DnsEvent + " utc=" + $stD.DnsEventUtc)
+    $net = New-DnsNet
+    $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net)
+    Set-DnsSettings $true 'cloudflare' '' ''
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: al aplicarse bien se borra el aviso anterior' ($r -eq [ClamGuard.DnsResult]::Applied -and [string]::IsNullOrEmpty([ClamGuard.StateStore]::Load().DnsEvent)) ([ClamGuard.StateStore]::Load().DnsEvent)
+    Set-DnsSettings $false 'cloudflare' '' ''
+    [void]$worker.RunOnce()
+
     # Textos del usuario en ingles.
     [ClamGuard.L10n]::Load('en')
     $evEn = ([ClamGuard.L10n]::Tr($DP::HealthFailedEvent) -ne $DP::HealthFailedEvent) -and ([ClamGuard.L10n]::Tr($DP::FailedEvent) -ne $DP::FailedEvent) -and ([ClamGuard.L10n]::Tr($DP::InvalidEvent) -ne $DP::InvalidEvent) -and -not ([ClamGuard.L10n]::Tr($DP::HealthFailedEvent) -match '[\u00e1\u00e9\u00ed\u00f3\u00fa]| el | en ')
@@ -8095,17 +8207,22 @@ public class DnsActiveOnlyNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplate
     $byId = @{}
     foreach ($x in $st.Adapters) { $byId[$x.Id] = $x }
     Check 'DNS estado: activo y un estado por adaptador' ($st.Enabled -and $byId.ContainsKey('wifi') -and $byId.ContainsKey('eth') -and $byId.ContainsKey('usb') -and -not $byId.ContainsKey('hv')) (($st.Adapters | ForEach-Object { $_.Id + '=' + $_.Text }) -join ', ')
-    Check 'DNS estado: con DoH, Protegido (cifrado)' ($byId['wifi'].Text -eq 'Protegido (cifrado)' -and $byId['wifi'].Name -eq 'Wi-Fi')
+    # Con DoH desactivado en esta version (I-3) el estado nunca dice que va cifrado.
+    $encText = 'Protegido'
+    if ([ClamGuard.DnsFeatures]::DohEnabled) { $encText = 'Protegido (cifrado)' }
+    Check 'DNS estado: con un adaptador que admite DoH, el estado que corresponde a esta version' ($byId['wifi'].Text -eq $encText -and $byId['wifi'].Name -eq 'Wi-Fi') ($byId['wifi'].Text)
     Check 'DNS estado: adaptador aun sin proteger, No disponible' ($byId['usb'].Text -eq 'No disponible')
     $net.Get('eth').Servers4 = [string[]]@('10.8.0.1')
     [void]$worker.RunOnce()
-    $net.List.Remove($net.Get('wifi')) | Out-Null
+    $wifiA = $net.Get('wifi')
+    $net.List.Remove($wifiA) | Out-Null
     $st = $DP::CurrentStatus()
     $byId = @{}
     foreach ($x in $st.Adapters) { $byId[$x.Id] = $x }
     Check 'DNS estado: cambiado por otro programa' ($byId['eth'].Text -eq 'Modificado por otro programa') (($st.Adapters | ForEach-Object { $_.Id + '=' + $_.Text }) -join ', ')
     Check 'DNS estado: adaptador que ya no esta, No disponible' ($byId['wifi'].Text -eq 'No disponible')
-    Check 'DNS estado: el adaptador nuevo queda protegido tras la comprobacion' ($byId['usb'].Text -eq 'Protegido (cifrado)')
+    Check 'DNS estado: el adaptador nuevo queda protegido tras la comprobacion' ($byId['usb'].Text -eq $encText) ($byId['usb'].Text)
+    $net.List.Add($wifiA)
     $net.Doh = $false
     Set-DnsSettings $false 'cloudflare' '' ''
     [void]$worker.RunOnce()
@@ -8135,7 +8252,11 @@ public class DnsActiveOnlyNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplate
     [ClamGuard.Uninstaller]::RestoreDns($rep, $null)
     $w = $net.Get('wifi'); $e = $net.Get('eth')
     Check 'DNS desinstalar: adaptadores restaurados' ($w.Dhcp4 -and $w.Dhcp6 -and $w.Servers4.Length -eq 0 -and -not $e.Dhcp4 -and $net.S4('eth') -eq '192.168.1.1' -and $net.CallsFor('hv') -eq 0) ($net.Joined())
-    Check 'DNS desinstalar: modo DoH restaurado y plantillas anadidas quitadas' ($w.DohMode -eq $null -and ($net.Removed -contains '94.140.14.14')) ($net.Joined())
+    if ([ClamGuard.DnsFeatures]::DohEnabled) {
+        Check 'DNS desinstalar: modo DoH restaurado y plantillas anadidas quitadas' ($w.DohMode -eq $null -and ($net.Removed -contains '94.140.14.14')) ($net.Joined())
+    } else {
+        Check 'DNS desinstalar: sin DoH en esta version no se toca el modo DoH ni las plantillas' ($w.DohMode -eq $null -and $net.Removed.Count -eq 0 -and -not ($net.Joined() -like '*doh:*')) ($net.Joined())
+    }
     Check 'DNS desinstalar: no queda dns-backup.json' (-not (Test-Path $dnsFile))
     Check 'DNS desinstalar: la opcion queda desactivada (el servicio no la vuelve a aplicar)' (-not ([ClamGuard.AppSettings]::Load()).DnsProtectionEnabled)
     Check 'DNS desinstalar: el informe lo anota' (($rep.Done -join '|') -like '*DNS*') (($rep.Done + $rep.Warnings) -join '|')
@@ -8153,6 +8274,20 @@ public class DnsActiveOnlyNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplate
     [ClamGuard.Uninstaller]::RestoreDns($rep, $null)
     Check 'DNS desinstalar: un adaptador sin restaurar queda en el informe como aviso' (($rep.Warnings -join '|') -like '*DNS*' -and (Test-Path $dnsFile) -and $net.Get('wifi').Dhcp4) (($rep.Done + $rep.Warnings) -join '|')
     $net.ThrowOnServers = $null
+    [ClamGuard.DnsPlanner]::Disable($net, [ClamGuard.DnsBackupStore]::Load())
+
+    # Revision final I-2: un adaptador ausente al desinstalar no se da por restaurado.
+    $net = New-DnsNet
+    $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net)
+    Set-DnsSettings $true 'cloudflare' '' ''
+    [void]$worker.RunOnce()
+    $ethA = $net.Get('eth')
+    [void]$net.List.Remove($ethA)
+    $rep = New-Object ClamGuard.UninstallReport
+    [ClamGuard.Uninstaller]::RestoreDns($rep, $null)
+    $repText = (@($rep.Done) + @($rep.Warnings)) -join '|'
+    Check 'DNS desinstalar: un adaptador ausente queda como aviso con su DNS anterior' ((($rep.Warnings -join '|') -like '*Ethernet (192.168.1.1)*') -and (($rep.Warnings -join '|') -like '*desconectado*') -and -not (($rep.Done -join '|') -like '*DNS de los adaptadores restaurado*') -and $net.Get('wifi').Dhcp4) $repText
+    $net.List.Add($ethA)
     [ClamGuard.DnsPlanner]::Disable($net, [ClamGuard.DnsBackupStore]::Load())
 
     # Sin copia, desinstalar no toca la red.
@@ -8194,8 +8329,13 @@ $dnsUiSj = Join-Path $env:CLAMGUARD_DATA 'settings.json'
 $dnsUiBackup = [IO.File]::ReadAllText($dnsUiSj)
 $dnsUiOldStatus = [ClamGuard.SettingsPage]::DnsStatusSource
 $dnsUiOldEnc = [ClamGuard.SettingsPage]::DnsEncryptionSupported
+$dnsUiOldEvent = [ClamGuard.SettingsPage]::DnsLastEventSource
 try {
     $SP = [ClamGuard.SettingsPage]
+    $noEncText = 'En esta versi' + [char]0x00F3 + 'n el DNS no va cifrado con ning' + [char]0x00FA + 'n proveedor.'
+    Check 'DNS Ajustes: por defecto ningun Windows cuenta como DNS cifrado en esta version' (-not $dnsUiOldEnc.Invoke())
+    $script:dnsUiEvent = $null
+    $SP::DnsLastEventSource = [Func[string]]{ $script:dnsUiEvent }
     $SP::DnsEncryptionSupported = [Func[bool]]{ $false }
     $SP::DnsStatusSource = [Func[ClamGuard.DnsStatus]]{
         $st = New-Object ClamGuard.DnsStatus
@@ -8223,18 +8363,19 @@ try {
     Check 'DNS Ajustes: los tres proveedores con su texto' (($items -join '|') -eq 'Cloudflare: bloquea malware|AdGuard DNS: bloquea publicidad, rastreadores y malware|Personalizado (por ejemplo, tu Pi-hole)') ($items -join '|')
     Check 'DNS Ajustes: sin Personalizado no se ven los campos de IP' (-not $dPage.DnsCustomShown)
     Check 'DNS Ajustes: la nota de AdGuard no se ve con Cloudflare' (-not $dPage.DnsAdGuardNoteShown)
-    Check 'DNS Ajustes: nota de Windows 10 visible si no hay DNS cifrado' ($dPage.DnsWin10NoteShown -and $dPage.DnsWin10Label.Text -eq 'En Windows 10 el DNS no va cifrado.')
+    Check 'DNS Ajustes: nota de que el DNS no va cifrado, en cualquier Windows' ($dPage.DnsEncryptionNoteShown -and $dPage.DnsEncryptionNote.Text -eq $noEncText) ($dPage.DnsEncryptionNote.Text)
     $descLbl = @(Get-Descendants $dPage | Where-Object { $_ -is [System.Windows.Forms.Label] -and ([string]$_.Text).StartsWith('Cambia el DNS de tus adaptadores') })
     Check 'DNS Ajustes: la descripcion dice que se puede desactivar en cualquier momento' ($descLbl.Count -eq 1 -and $descLbl[0].Text.EndsWith('Puedes desactivarla en cualquier momento.')) (($descLbl | ForEach-Object { $_.Text }) -join '|')
     $longest = ($items | Sort-Object Length -Descending | Select-Object -First 1)
     $needW = [System.Windows.Forms.TextRenderer]::MeasureText($longest, $dPage.DnsProviderCombo.Font).Width + [int](40 * [ClamGuard.Theme]::DpiScale)
     Check 'DNS Ajustes: la lista de proveedores es lo bastante ancha para el texto mas largo' ($dPage.DnsProviderCombo.Width -ge $needW -and $dPage.DnsProviderCombo.DropDownWidth -ge $needW) ("ancho=$($dPage.DnsProviderCombo.Width) necesario=$needW")
-    Check 'DNS Ajustes: Cloudflare en Windows 10 no muestra la nota de DNS personalizado' (-not $dPage.DnsCustomNoteShown)
+    Check 'DNS Ajustes: la nota de cifrado tambien sale con Cloudflare' ($dPage.DnsEncryptionNoteShown -and $dPage.DnsProviderCombo.SelectedIndex -eq 0)
     Check 'DNS Ajustes: nota de navegador y VPN' ($dPage.DnsVpnNote.Text -eq 'No tiene efecto si el navegador usa su propio DNS seguro o con una VPN que fuerce el suyo.')
     $st = $dPage.DnsStatusLabel.Text -split "`n"
     Check 'DNS Ajustes: una linea de estado por adaptador' ($st.Count -eq 2 -and $st[0] -eq 'Wi-Fi: Protegido' -and $st[1] -eq 'Ethernet: Modificado por otro programa') ($dPage.DnsStatusLabel.Text)
 
     $dPage.DnsProviderCombo.SelectedIndex = 1
+    Check 'DNS Ajustes: la nota de cifrado tambien sale con AdGuard' ($dPage.DnsEncryptionNoteShown -and $dPage.DnsEncryptionNote.Text -eq $noEncText)
     Check 'DNS Ajustes: la nota de AdGuard solo se ve con AdGuard' ($dPage.DnsAdGuardNoteShown -and $dPage.DnsAdGuardNote.Text.StartsWith('Bloquear publicidad puede romper alguna web; si pasa, vuelve a Cloudflare o des'))
     Check 'DNS Ajustes: cambiar el proveedor marca cambios' ($dPage.IsDirty)
     $dPage.DnsToggle.Toggle()
@@ -8255,7 +8396,7 @@ try {
         $diskBad = [ClamGuard.AppSettings]::Load()
         Check ("DNS Ajustes: IPv4 invalida '$bad' no se guarda y muestra el error") (-not $saveBad -and $diskBad.DnsProvider -eq 'adguard' -and $dPage.DnsErrorLabel.Text -like 'Escribe una o dos direcciones IPv4*') ("save=$saveBad err=$($dPage.DnsErrorLabel.Text)")
     }
-    Check 'DNS Ajustes: Personalizado en Windows 10 solo muestra la nota de Windows 10' ($dPage.DnsWin10NoteShown -and -not $dPage.DnsCustomNoteShown)
+    Check 'DNS Ajustes: con Personalizado sale la misma nota de cifrado' ($dPage.DnsEncryptionNoteShown -and $dPage.DnsEncryptionNote.Text -eq $noEncText) ($dPage.DnsEncryptionNote.Text)
     $dPage.DnsV4Box.Text = '192.168.1.2'
     $dPage.DnsV6Box.Text = 'zzz'
     $saveBad6 = $dPage.TrySave()
@@ -8270,19 +8411,42 @@ try {
     $dPage.DnsToggle.Toggle()
     $null = $dPage.TrySave()
     Check 'DNS Ajustes: se puede desactivar' (-not ([ClamGuard.AppSettings]::Load()).DnsProtectionEnabled)
+
+    # Revision final I-4 y T7-#2/#3: lo que cambia el servicio se ve y no se pisa al guardar.
+    $dPage.DnsToggle.Toggle()
+    $null = $dPage.TrySave()
+    $svc = [ClamGuard.AppSettings]::Load(); $svc.DnsProtectionEnabled = $false; $svc.Save()
+    $dPage.RemovableToggle.Toggle()
+    $null = $dPage.TrySave()
+    Check 'DNS Ajustes: guardar otro ajuste no vuelve a activar el DNS que apago el servicio' ((-not ([ClamGuard.AppSettings]::Load()).DnsProtectionEnabled) -and -not $dPage.DnsToggle.Checked) ("disco=" + ([ClamGuard.AppSettings]::Load()).DnsProtectionEnabled + " pagina=" + $dPage.DnsToggle.Checked)
+    $dPage.RemovableToggle.Toggle()
+    $null = $dPage.TrySave()
+    $dPage.DnsToggle.Toggle()
+    $null = $dPage.TrySave()
+    $svc = [ClamGuard.AppSettings]::Load(); $svc.DnsProtectionEnabled = $false; $svc.Save()
+    $script:dnsUiEvent = 'El DNS elegido no responde en esta red; se ha restaurado el anterior'
+    $dPage.RefreshDnsState()
+    Check 'DNS Ajustes: la pagina sin cambios recoge que el servicio apago el DNS' (-not $dPage.DnsToggle.Checked -and -not $dPage.IsDirty) ("pagina=" + $dPage.DnsToggle.Checked + " cambios=" + $dPage.IsDirty)
+    Check 'DNS Ajustes: y muestra el aviso del servicio en el estado' ($dPage.DnsStatusLabel.Text.StartsWith($script:dnsUiEvent + '.')) ($dPage.DnsStatusLabel.Text)
+    $dPage.DnsProviderCombo.SelectedIndex = 1
+    $svc = [ClamGuard.AppSettings]::Load(); $svc.DnsProtectionEnabled = $true; $svc.Save()
+    $dPage.RefreshDnsState()
+    Check 'DNS Ajustes: con cambios sin guardar no se pisan los valores de la pagina' ($dPage.DnsProviderCombo.SelectedIndex -eq 1 -and -not $dPage.DnsToggle.Checked -and $dPage.IsDirty)
+    $svc = [ClamGuard.AppSettings]::Load(); $svc.DnsProtectionEnabled = $false; $svc.Save()
+    $dPage.Discard()
+    $script:dnsUiEvent = $null
     $dForm.Dispose()
 
-    # Pagina nueva: carga lo guardado; con DNS cifrado no sale la nota de Windows 10.
+    # Pagina nueva: carga lo guardado. Cuando se active DoH (DnsFeatures), solo Personalizado avisa.
     $SP::DnsEncryptionSupported = [Func[bool]]{ $true }
     $pairD = New-SettingsTestPage
     $dForm = $pairD[0]; $dPage = $pairD[1]
     Check 'DNS Ajustes: la pagina carga Personalizado y sus IP' ($dPage.DnsProviderCombo.SelectedIndex -eq 2 -and $dPage.DnsV4Box.Text -eq '192.168.1.2, 192.168.1.3' -and $dPage.DnsCustomShown)
-    Check 'DNS Ajustes: sin Windows 10 la nota del cifrado no sale' (-not $dPage.DnsWin10NoteShown)
-    Check 'DNS Ajustes: Personalizado en Windows 11 avisa de que no va cifrado' ($dPage.DnsCustomNoteShown -and $dPage.DnsCustomNote.Text -eq ('El DNS personalizado no va cifrado.'))
+    Check 'DNS Ajustes: con DNS cifrado, Personalizado avisa de que no va cifrado' ($dPage.DnsEncryptionNoteShown -and $dPage.DnsEncryptionNote.Text -eq ('El DNS personalizado no va cifrado.')) ($dPage.DnsEncryptionNote.Text)
     $dPage.DnsProviderCombo.SelectedIndex = 0
-    Check 'DNS Ajustes: Cloudflare en Windows 11 no avisa de falta de cifrado' (-not $dPage.DnsCustomNoteShown -and -not $dPage.DnsWin10NoteShown)
+    Check 'DNS Ajustes: con DNS cifrado, Cloudflare no avisa de falta de cifrado' (-not $dPage.DnsEncryptionNoteShown)
     $dPage.DnsProviderCombo.SelectedIndex = 1
-    Check 'DNS Ajustes: AdGuard en Windows 11 no avisa de falta de cifrado' (-not $dPage.DnsCustomNoteShown -and -not $dPage.DnsWin10NoteShown)
+    Check 'DNS Ajustes: con DNS cifrado, AdGuard no avisa de falta de cifrado' (-not $dPage.DnsEncryptionNoteShown)
     $dForm.Dispose()
 
     # Ingles.
@@ -8298,7 +8462,7 @@ try {
     [ClamGuard.L10n]::Apply($dPage)
     $enItems = @($dPage.DnsProviderCombo.Items | ForEach-Object { [string]$_ })
     Check 'DNS Ajustes (en): proveedores traducidos' (($enItems -join '|') -eq 'Cloudflare: blocks malware|AdGuard DNS: blocks ads, trackers and malware|Custom (for example, your Pi-hole)') ($enItems -join '|')
-    Check 'DNS Ajustes (en): notas traducidas' ($dPage.DnsWin10Label.Text -eq 'On Windows 10 DNS is not encrypted.' -and $dPage.DnsAdGuardNote.Text -like 'Blocking ads can break some websites*' -and $dPage.DnsVpnNote.Text -like 'It has no effect if the browser*') ($dPage.DnsAdGuardNote.Text)
+    Check 'DNS Ajustes (en): notas traducidas' ($dPage.DnsEncryptionNote.Text -eq 'In this version DNS is not encrypted with any provider.' -and $dPage.DnsAdGuardNote.Text -like 'Blocking ads can break some websites*' -and $dPage.DnsVpnNote.Text -like 'It has no effect if the browser*') ($dPage.DnsAdGuardNote.Text)
     Check 'DNS Ajustes (en): estado por adaptador traducido' ($dPage.DnsStatusLabel.Text -eq ("Wi-Fi: Protected`nEthernet: Changed by another program")) ($dPage.DnsStatusLabel.Text)
     $dPage.DnsProviderCombo.SelectedIndex = 2
     $dPage.DnsV4Box.Text = 'abc'
@@ -8314,7 +8478,45 @@ try {
     try { [ClamGuard.L10n]::Load('es-ES') } catch { }
     $SP::DnsStatusSource = $dnsUiOldStatus
     $SP::DnsEncryptionSupported = $dnsUiOldEnc
+    $SP::DnsLastEventSource = $dnsUiOldEvent
     [IO.File]::WriteAllText($dnsUiSj, $dnsUiBackup)
+}
+
+Section 'Proteccion: aviso DNS en la bandeja'
+$dnsMf = $null
+$dnsMf2 = $null
+try {
+    $script:dnsBalloons = New-Object System.Collections.ArrayList
+    $dnsHook = [Action[string, string, System.Windows.Forms.ToolTipIcon]]{ param($t, $x, $i) [void]$script:dnsBalloons.Add([string]$t + '|' + [string]$x + '|' + [string]$i) }
+    [ClamGuard.StateStore]::Mutate([Action[ClamGuard.AppState]]{ param($s) $s.DnsEvent = $null; $s.DnsEventUtc = $null; $s.DnsEventShownUtc = $null })
+    $dnsMf = [ClamGuard.MainForm]::new($false, $null, $true)
+    $dnsMf.BalloonHook = $dnsHook
+    $dnsMf.CheckDnsNotification()
+    Check 'DNS aviso: sin aviso del servicio no hay globo' ($script:dnsBalloons.Count -eq 0) (@($script:dnsBalloons) -join ' / ')
+    [ClamGuard.DnsProtection]::RecordEvent([ClamGuard.DnsProtection]::HealthFailedEvent)
+    $dnsMf.CheckDnsNotification()
+    Check 'DNS aviso: un globo cuando el servicio apaga la proteccion DNS' ($script:dnsBalloons.Count -eq 1 -and ([string]$script:dnsBalloons[0]).Contains('DNS') -and ([string]$script:dnsBalloons[0]).Contains('no responde en esta red') -and ([string]$script:dnsBalloons[0]).EndsWith('|Warning')) (@($script:dnsBalloons) -join ' / ')
+    $script:dnsBalloons.Clear()
+    $dnsMf.CheckDnsNotification()
+    Check 'DNS aviso: el globo no se repite' ($script:dnsBalloons.Count -eq 0) (@($script:dnsBalloons) -join ' / ')
+    $dnsMf2 = [ClamGuard.MainForm]::new($false, $null, $true)
+    $dnsMf2.BalloonHook = $dnsHook
+    $dnsMf2.CheckDnsNotification()
+    Check 'DNS aviso: al volver a abrir la interfaz no se repite' ($script:dnsBalloons.Count -eq 0) (@($script:dnsBalloons) -join ' / ')
+    $dnsMf2.Dispose(); $dnsMf2 = $null
+    $dnsMf.NavigateForBalloon()
+    Check 'DNS aviso: al pulsar el globo se abre Ajustes' ($dnsMf.Pages.CurrentKey -eq 'settings') ("pagina=" + $dnsMf.Pages.CurrentKey)
+    [ClamGuard.L10n]::Load('en')
+    $dnsEnTitle = [ClamGuard.L10n]::Tr([ClamGuard.MainForm]::DnsOffTitle)
+    [ClamGuard.L10n]::Load('es-ES')
+    Check 'DNS aviso: titulo del globo en ingles' ($dnsEnTitle -eq 'ClamGuard: DNS protection turned off') $dnsEnTitle
+} catch {
+    Check 'DNS aviso: las pruebas se ejecutan sin errores' $false ($_.Exception.Message + ' ' + $_.InvocationInfo.PositionMessage)
+} finally {
+    try { [ClamGuard.L10n]::Load('es-ES') } catch { }
+    if ($dnsMf2 -ne $null) { try { $dnsMf2.Dispose() } catch { } }
+    if ($dnsMf -ne $null) { try { $dnsMf.Dispose() } catch { } }
+    [ClamGuard.StateStore]::Mutate([Action[ClamGuard.AppState]]{ param($s) $s.DnsEvent = $null; $s.DnsEventUtc = $null; $s.DnsEventShownUtc = $null })
 }
 
 Write-Host ''

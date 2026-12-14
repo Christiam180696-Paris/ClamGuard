@@ -1381,7 +1381,7 @@
   "Restaurando el DNS…": "Restoring DNS…",
   "DNS de los adaptadores restaurado.": "Network adapter DNS restored.",
   "No se pudo restaurar el DNS de: ": "Could not restore the DNS of: ",
-  ". Revísalo en la configuración de red de Windows.": ". Check it in the Windows network settings.",
+  ". Si es un adaptador desconectado (una base o un adaptador USB), conéctalo; revisa su DNS en la configuración de red de Windows.": ". If it is a disconnected adapter (a dock or a USB adapter), connect it; check its DNS in the Windows network settings.",
   "No se pudo restaurar el DNS: ": "Could not restore DNS: ",
   "El DNS elegido no responde en esta red; se ha restaurado el anterior": "The chosen DNS does not respond on this network; the previous one has been restored",
   "No se pudo aplicar el DNS elegido; se ha restaurado el anterior": "The chosen DNS could not be applied; the previous one has been restored",
@@ -1395,11 +1395,12 @@
   "Personalizado (por ejemplo, tu Pi-hole)": "Custom (for example, your Pi-hole)",
   "Direcciones del DNS personalizado": "Custom DNS addresses",
   "IPv4 (una o dos, separadas por comas) e IPv6 (opcional).": "IPv4 (one or two, separated by commas) and IPv6 (optional).",
-  "En Windows 10 el DNS no va cifrado.": "On Windows 10 DNS is not encrypted.",
+  "En esta versión el DNS no va cifrado con ningún proveedor.": "In this version DNS is not encrypted with any provider.",
   "Bloquear publicidad puede romper alguna web; si pasa, vuelve a Cloudflare o desactívalo.": "Blocking ads can break some websites; if that happens, go back to Cloudflare or turn it off.",
   "No tiene efecto si el navegador usa su propio DNS seguro o con una VPN que fuerce el suyo.": "It has no effect if the browser uses its own secure DNS, or with a VPN that forces its own.",
   "Pendiente: el servicio residente lo aplicará en unos segundos.": "Pending: the resident service will apply it in a few seconds.",
   "Escribe una o dos direcciones IPv4 válidas, por ejemplo 192.168.1.2.": "Enter one or two valid IPv4 addresses, for example 192.168.1.2.",
   "Las direcciones IPv6 no son válidas; déjalas vacías o escribe hasta dos.": "The IPv6 addresses are not valid; leave them empty or enter up to two.",
-  "El DNS personalizado no va cifrado.": "Custom DNS is not encrypted."
+  "El DNS personalizado no va cifrado.": "Custom DNS is not encrypted.",
+  "ClamGuard: protección DNS desactivada": "ClamGuard: DNS protection turned off"
 }
