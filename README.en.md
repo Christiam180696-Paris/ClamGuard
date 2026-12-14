@@ -29,7 +29,8 @@ ClamGuard is designed to **work alongside Windows Defender**, not to replace it.
   Startup folders, scheduled tasks and services) is scanned.
 - Stopping the processes of a threat (version 1.5.0): when a malicious file is
   detected, the program that runs it is stopped before it is quarantined, and
-  each program is scanned as it starts.
+  each program is scanned as it starts (a switch that works together with
+  real-time protection).
 - Optional DNS protection (version 1.5.0): Cloudflare, AdGuard or your own DNS on
   the network adapters, with automatic restoration.
 - Outdated signature warning: the status turns yellow or red when the
@@ -135,7 +136,7 @@ visiting the pages, but the Firewall, IOC and Audit actions wait until it ends
   and the Startup folder). The list is changed in **Settings → Folders**. You can
   also **Choose another folder…**.
 - **Scan memory**: scans running processes and their modules
-  (`clamscan --memory`). When it ends, each firm detection is handled like the others:
+  (`clamscan --memory`). When it ends, each confirmed detection is handled like the others:
   its process is stopped (see [Process termination](#process-termination)).
 - **Scan with ClamGuard** in the Explorer context menu, for files, folders and
   drives (see [Advanced settings](#advanced-settings)). If ClamGuard is already
@@ -370,7 +371,7 @@ stopped".
 
 New in version **1.5.0**.
 
-The **Scan programs when they start** switch (**Settings → General**, off by
+The **Scan programs when they start** switch (**Settings → General**, on by
 default; it requires real-time scanning) makes the service subscribe to Windows
 process starts (WMI, `Win32_ProcessStartTrace`) and scan each program as it opens,
 or the script an interpreter (`cmd`, PowerShell, etc.) runs. It skips anything

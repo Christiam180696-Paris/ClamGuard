@@ -30,7 +30,8 @@ sustituirlo.
   al inicio (claves Run, carpetas de Inicio, tareas programadas y servicios).
 - Corte de los procesos de una amenaza (versión 1.5.0): al detectar un archivo
   malicioso se detiene el programa que lo ejecuta antes de ponerlo en
-  cuarentena, y se analiza cada programa al arrancarlo.
+  cuarentena, y se analiza cada programa al arrancarlo (interruptor que
+  funciona junto con la protección en tiempo real).
 - Protección DNS opcional (versión 1.5.0): Cloudflare, AdGuard o un DNS propio
   en los adaptadores de red, con restauración automática.
 - Aviso de firmas viejas: el estado pasa a amarillo o rojo si las firmas llevan
@@ -139,7 +140,7 @@ Historial siguen funcionando).
   Documentos, temporal y carpeta de inicio). La lista se cambia en
   **Ajustes → Carpetas**. También puedes **Elegir otra carpeta…**.
 - **Analizar memoria**: analiza los procesos en ejecución y sus módulos
-  (`clamscan --memory`). Al terminar, cada detección firme se trata como las demás:
+  (`clamscan --memory`). Al terminar, cada detección confirmada se trata como las demás:
   se detiene el proceso (ver [Corte de procesos](#corte-de-procesos)).
 - **Analizar con ClamGuard** en el menú contextual del Explorador, para
   archivos, carpetas y unidades (ver [Configuración avanzada](#configuración-avanzada)).
@@ -398,7 +399,7 @@ dice «y se ha detenido el proceso».
 Novedad de la versión **1.5.0**.
 
 El interruptor **Analizar los programas al arrancarlos** (**Ajustes →
-General**, apagado de forma predeterminada; requiere el
+General**, activado de forma predeterminada; requiere el
 análisis en tiempo real) hace que el servicio se suscriba a los inicios de
 proceso de Windows (WMI, `Win32_ProcessStartTrace`) y analice cada programa
 al abrirse, o el script que ejecuta un intérprete (`cmd`, PowerShell, etc.).
