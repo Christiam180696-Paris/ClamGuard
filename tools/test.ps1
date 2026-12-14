@@ -8224,6 +8224,12 @@ try {
     Check 'DNS Ajustes: sin Personalizado no se ven los campos de IP' (-not $dPage.DnsCustomShown)
     Check 'DNS Ajustes: la nota de AdGuard no se ve con Cloudflare' (-not $dPage.DnsAdGuardNoteShown)
     Check 'DNS Ajustes: nota de Windows 10 visible si no hay DNS cifrado' ($dPage.DnsWin10NoteShown -and $dPage.DnsWin10Label.Text -eq 'En Windows 10 el DNS no va cifrado.')
+    $descLbl = @(Get-Descendants $dPage | Where-Object { $_ -is [System.Windows.Forms.Label] -and ([string]$_.Text).StartsWith('Cambia el DNS de tus adaptadores') })
+    Check 'DNS Ajustes: la descripcion dice que se puede desactivar en cualquier momento' ($descLbl.Count -eq 1 -and $descLbl[0].Text.EndsWith('Puedes desactivarla en cualquier momento.')) (($descLbl | ForEach-Object { $_.Text }) -join '|')
+    $longest = ($items | Sort-Object Length -Descending | Select-Object -First 1)
+    $needW = [System.Windows.Forms.TextRenderer]::MeasureText($longest, $dPage.DnsProviderCombo.Font).Width + [int](40 * [ClamGuard.Theme]::DpiScale)
+    Check 'DNS Ajustes: la lista de proveedores es lo bastante ancha para el texto mas largo' ($dPage.DnsProviderCombo.Width -ge $needW -and $dPage.DnsProviderCombo.DropDownWidth -ge $needW) ("ancho=$($dPage.DnsProviderCombo.Width) necesario=$needW")
+    Check 'DNS Ajustes: Cloudflare en Windows 10 no muestra la nota de DNS personalizado' (-not $dPage.DnsCustomNoteShown)
     Check 'DNS Ajustes: nota de navegador y VPN' ($dPage.DnsVpnNote.Text -eq 'No tiene efecto si el navegador usa su propio DNS seguro o con una VPN que fuerce el suyo.')
     $st = $dPage.DnsStatusLabel.Text -split "`n"
     Check 'DNS Ajustes: una linea de estado por adaptador' ($st.Count -eq 2 -and $st[0] -eq 'Wi-Fi: Protegido' -and $st[1] -eq 'Ethernet: Modificado por otro programa') ($dPage.DnsStatusLabel.Text)
@@ -8249,6 +8255,7 @@ try {
         $diskBad = [ClamGuard.AppSettings]::Load()
         Check ("DNS Ajustes: IPv4 invalida '$bad' no se guarda y muestra el error") (-not $saveBad -and $diskBad.DnsProvider -eq 'adguard' -and $dPage.DnsErrorLabel.Text -like 'Escribe una o dos direcciones IPv4*') ("save=$saveBad err=$($dPage.DnsErrorLabel.Text)")
     }
+    Check 'DNS Ajustes: Personalizado en Windows 10 solo muestra la nota de Windows 10' ($dPage.DnsWin10NoteShown -and -not $dPage.DnsCustomNoteShown)
     $dPage.DnsV4Box.Text = '192.168.1.2'
     $dPage.DnsV6Box.Text = 'zzz'
     $saveBad6 = $dPage.TrySave()
@@ -8271,6 +8278,11 @@ try {
     $dForm = $pairD[0]; $dPage = $pairD[1]
     Check 'DNS Ajustes: la pagina carga Personalizado y sus IP' ($dPage.DnsProviderCombo.SelectedIndex -eq 2 -and $dPage.DnsV4Box.Text -eq '192.168.1.2, 192.168.1.3' -and $dPage.DnsCustomShown)
     Check 'DNS Ajustes: sin Windows 10 la nota del cifrado no sale' (-not $dPage.DnsWin10NoteShown)
+    Check 'DNS Ajustes: Personalizado en Windows 11 avisa de que no va cifrado' ($dPage.DnsCustomNoteShown -and $dPage.DnsCustomNote.Text -eq ('El DNS personalizado no va cifrado.'))
+    $dPage.DnsProviderCombo.SelectedIndex = 0
+    Check 'DNS Ajustes: Cloudflare en Windows 11 no avisa de falta de cifrado' (-not $dPage.DnsCustomNoteShown -and -not $dPage.DnsWin10NoteShown)
+    $dPage.DnsProviderCombo.SelectedIndex = 1
+    Check 'DNS Ajustes: AdGuard en Windows 11 no avisa de falta de cifrado' (-not $dPage.DnsCustomNoteShown -and -not $dPage.DnsWin10NoteShown)
     $dForm.Dispose()
 
     # Ingles.
@@ -8291,6 +8303,8 @@ try {
     $dPage.DnsProviderCombo.SelectedIndex = 2
     $dPage.DnsV4Box.Text = 'abc'
     $null = $dPage.TrySave()
+    Check 'DNS Ajustes (en): nota del DNS personalizado' ([ClamGuard.L10n]::Tr('El DNS personalizado no va cifrado.') -eq 'Custom DNS is not encrypted.')
+    Check 'DNS Ajustes (en): descripcion traducida' ([ClamGuard.L10n]::Tr('Cambia el DNS de tus adaptadores de red para bloquear sitios peligrosos. El servicio residente lo aplica y lo mantiene. Puedes desactivarla en cualquier momento.') -like '*You can turn it off at any time.')
     Check 'DNS Ajustes (en): error de IP traducido' ($dPage.DnsErrorLabel.Text -like 'Enter one or two valid IPv4 addresses*') ($dPage.DnsErrorLabel.Text)
     $dForm.Dispose()
     [ClamGuard.L10n]::Load('es-ES')

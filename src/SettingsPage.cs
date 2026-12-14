@@ -65,6 +65,7 @@ namespace ClamGuard
         private Label _lblDnsStatus;
         private Label _lblDnsNoteWin10;
         private Label _lblDnsNoteAdGuard;
+        private Label _lblDnsNoteCustom;
         private Label _lblDnsNoteVpn;
         private BlockRow _dnsCustomRow;
         private BlockRow _dnsInfoRow;
@@ -214,6 +215,8 @@ namespace ClamGuard
         public Label DnsStatusLabel { get { return _lblDnsStatus; } }
         public Label DnsWin10Label { get { return _lblDnsNoteWin10; } }
         public Label DnsAdGuardNote { get { return _lblDnsNoteAdGuard; } }
+        public Label DnsCustomNote { get { return _lblDnsNoteCustom; } }
+        public bool DnsCustomNoteShown { get { return NoteStack.IsShown(_lblDnsNoteCustom); } }
         public Label DnsVpnNote { get { return _lblDnsNoteVpn; } }
         public bool DnsCustomShown { get { return _dnsCustomShown; } }
         public bool DnsWin10NoteShown { get { return NoteStack.IsShown(_lblDnsNoteWin10); } }
@@ -234,6 +237,7 @@ namespace ClamGuard
         public const string DnsAdGuardText = "AdGuard DNS: bloquea publicidad, rastreadores y malware";
         public const string DnsCustomText = "Personalizado (por ejemplo, tu Pi-hole)";
         public const string DnsWin10Text = "En Windows 10 el DNS no va cifrado.";
+        public const string DnsCustomNoteText = "El DNS personalizado no va cifrado.";
         public const string DnsAdGuardNoteText = "Bloquear publicidad puede romper alguna web; si pasa, vuelve a Cloudflare o desactívalo.";
         public const string DnsVpnNoteText = "No tiene efecto si el navegador usa su propio DNS seguro o con una VPN que fuerce el suyo.";
         public const string DnsPendingText = "Pendiente: el servicio residente lo aplicará en unos segundos.";
@@ -259,12 +263,13 @@ namespace ClamGuard
         private SectionCard BuildDnsCard()
         {
             SectionCard card = new SectionCard("Protección DNS",
-                "Cambia el DNS de tus adaptadores de red para bloquear sitios peligrosos. El servicio residente lo aplica y lo mantiene.");
+                "Cambia el DNS de tus adaptadores de red para bloquear sitios peligrosos. El servicio residente lo aplica y lo mantiene. Puedes desactivarla en cualquier momento.");
 
             _tglDns = NewToggle();
             AddRow(card, new SettingRow("Activar la protección DNS", string.Empty, _tglDns));
 
-            _cboDnsProvider = NewCombo(330, DnsCloudflareText, DnsAdGuardText, DnsCustomText);
+            _cboDnsProvider = NewCombo(380, DnsCloudflareText, DnsAdGuardText, DnsCustomText);
+            _cboDnsProvider.DropDownWidth = 380;
             _cboDnsProvider.SelectedIndexChanged += delegate { UpdateDnsVisibility(); };
             AddRow(card, new SettingRow("Servidor DNS", string.Empty, _cboDnsProvider));
 
@@ -285,12 +290,14 @@ namespace ClamGuard
             _lblDnsStatus = NewNote(Theme.TextPrimary);
             _lblDnsNoteWin10 = NewNote(Theme.TextSecondary);
             _lblDnsNoteWin10.Text = DnsWin10Text;
+            _lblDnsNoteCustom = NewNote(Theme.TextSecondary);
+            _lblDnsNoteCustom.Text = DnsCustomNoteText;
             _lblDnsNoteAdGuard = NewNote(Theme.TextSecondary);
             _lblDnsNoteAdGuard.Text = DnsAdGuardNoteText;
             _lblDnsNoteVpn = NewNote(Theme.TextSecondary);
             _lblDnsNoteVpn.Text = DnsVpnNoteText;
             _dnsInfoRow = new BlockRow("Estado", string.Empty,
-                new NoteStack(_lblDnsStatus, _lblDnsNoteWin10, _lblDnsNoteAdGuard, _lblDnsNoteVpn));
+                new NoteStack(_lblDnsStatus, _lblDnsNoteWin10, _lblDnsNoteCustom, _lblDnsNoteAdGuard, _lblDnsNoteVpn));
             AddRow(card, _dnsInfoRow);
             return card;
         }
@@ -313,11 +320,14 @@ namespace ClamGuard
 
         private void UpdateDnsVisibility()
         {
-            if (_dnsCustomRow == null || _lblDnsNoteAdGuard == null) return;
+            if (_dnsCustomRow == null || _lblDnsNoteCustom == null) return;
             _dnsCustomShown = _cboDnsProvider.SelectedIndex == 2;
             _dnsCustomRow.Visible = _dnsCustomShown;
             NoteStack.SetShown(_lblDnsNoteAdGuard, _cboDnsProvider.SelectedIndex == 1);
-            NoteStack.SetShown(_lblDnsNoteWin10, !DnsEncryptionSupported());
+            // Windows 10 no cifra con ningún proveedor; en Windows 11 solo el personalizado va sin cifrar.
+            bool encryption = DnsEncryptionSupported();
+            NoteStack.SetShown(_lblDnsNoteWin10, !encryption);
+            NoteStack.SetShown(_lblDnsNoteCustom, encryption && _cboDnsProvider.SelectedIndex == 2);
             UpdateDnsError(false);
         }
 
