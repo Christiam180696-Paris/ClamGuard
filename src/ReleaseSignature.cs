@@ -20,7 +20,7 @@ namespace ClamGuard
         /// cambios al repositorio original hay que poner aquí la de su responsable.
         /// </summary>
         public const string PublicKeyXml =
-            "<RSAKeyValue><Modulus>xYbxJnY7w2/akyrPvLlU4G+TWpxojQSFKV2VNwiULrl1Zua4RGV6XYBmqXCDN1KtJlUXmTgFHCs7WJOSIhhIq2ly/RAKRxH3aSFVCr+xumMB1TVOzlciWtJ2wr2TC2CHAQ/rcC6VPLree0XFZc2UosJuCoPTDQX4Zcp/o3S5SXt4waH+J2ljjJKPmiUVVbSkDk2l5w8h7zm9ni0gYYWbGmcJOJC85DCXm2fsMB1UOfJMBLzTGHpG1btNd3vDkIWsb6q9mR1iONuAPOibE8tdcYTSCRuE22JaeAwGKwq+y2n28mHOlXHDiwcEXdet/7Rr35+GPhRiI0gEYKuKclIV5gb4wAq1uYF432uB4IuHWFPRh3qTHLZoGlKOJY3/BC+whe6iLRBslYWPi5TSRIsUilWxP7h13UAe4v6apAbfqK9LgBsqlpYEx3cFpyUprx8fyTtYoBiT2gHBctA6kGRPxAUDL01fKwx/VaffBmE9glXmNjQf6cfG8AzAT2r3EMDl</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>";
+            "<RSAKeyValue><Modulus>9joxgt/E+LXEV0+YBg32eVSCmoGaHsSIhfT9XeSRdWb4sOedCBubBXNPmsVt20oY4UPKMd42W6+oMdotxehVfshyUFuJDV2O33QWvsY78VbwKldw5fm7S0/DHOeYl6gvpkW5ViDtNYIx8E1Re2YLs2Jb6bXav2D/3vReFeF6xhnoMvsOMd8DFIHFk5wSJp3zuEeHyjmJFdSwQ2/CDrcKqAqlwyyljtFmfASEgZaPtlKDKwtnsckNV5LlpwXkcw9HpKzd6Q3Xs4ns4/9J90iwRU9JTLaa32jf5hDuueB33GW1qNrPWR2sp6RWbIOR+IGsFpLcfplTDYtGNWdNi8wi1EF3TuRVTZ8kWPNIAIndpJ4sqgSdytkdS4dy7ZBrAobjdfuYZETFBhEMBt8xWF9Z2zy5xvRb9O2KBkPdhq9nZPaBem37rvoemTJovd/5k8Pd27uaVfkOJLwdhXFqQ5zIqa5P52nayQxOxMjMMV5Let04LOWQNndKfK8Khw68xjf1</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>";
 
         /// <summary>Comprueba la firma (Base64, RSA PKCS#1 v1.5 con SHA-256).</summary>
         public static bool Verify(byte[] data, string signatureBase64)
