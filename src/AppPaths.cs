@@ -12,7 +12,7 @@ namespace ClamGuard
     public static class AppPaths
     {
         public const string ProductName = "ClamGuard";
-        public const string ProductVersion = "1.5.0";
+        public const string ProductVersion = "1.5.1";
         public const string ServiceName = "ClamGuardResident";
         public const string ServiceDisplayName = "ClamGuard Resident (ClamAV)";
         public const int ClamdPort = 3310;

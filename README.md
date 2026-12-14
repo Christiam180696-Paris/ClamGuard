@@ -572,6 +572,20 @@ Una versión nueva de ClamGuard **sin firma** no se instala sola: se ofrece al
 usuario **una sola vez**. El botón **Buscar actualizaciones** de **Ajustes →
 Actualizaciones** sigue permitiendo comprobarlo a mano.
 
+### Actualizar a mano
+
+Novedad de la versión **1.5.1**.
+
+Si abres a mano un `ClamGuard.exe` más nuevo (por ejemplo, descargado en
+Descargas), ClamGuard lo instala en `Archivos de programa\ClamGuard` y, si el
+servicio residente está en marcha, **lo reinicia** para que use la versión
+nueva. Antes el servicio seguía con la versión anterior hasta reiniciar el
+equipo. Si no se puede reiniciar, el registro pide reiniciar el equipo o el
+servicio. Los equipos que ya se quedaron así se corrigen solos: al abrir
+ClamGuard como administrador, si el servicio sigue ejecutando la copia anterior
+(`ClamGuard.exe.old-…` en uso y el servicio arrancado antes de instalar el
+`ClamGuard.exe` actual), se reinicia una vez.
+
 ### Firma de las versiones
 
 Las versiones solo se aceptan del repositorio configurado en la constante

@@ -118,10 +118,14 @@ namespace ClamGuard
                     }
                 }
 
+                bool replacing = File.Exists(InstalledExe);
                 CopyIntoPlace(source);
                 installedExe = InstalledExe;
                 AppLog.Ok("ClamGuard instalado en " + InstallDir + ".");
                 CreateStartMenuShortcut(InstalledExe);
+                // El servicio en marcha sigue ejecutando la copia anterior (renombrada a
+                // .old-…) hasta que se reinicia. Nunca lanza: Deploy ya ha terminado.
+                ResidentRefresh.AfterDeploy(replacing);
                 return true;
             }
             catch (Exception ex)

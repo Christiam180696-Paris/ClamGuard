@@ -1402,5 +1402,9 @@
   "Escribe una o dos direcciones IPv4 válidas, por ejemplo 192.168.1.2.": "Enter one or two valid IPv4 addresses, for example 192.168.1.2.",
   "Las direcciones IPv6 no son válidas; déjalas vacías o escribe hasta dos.": "The IPv6 addresses are not valid; leave them empty or enter up to two.",
   "El DNS personalizado no va cifrado.": "Custom DNS is not encrypted.",
-  "ClamGuard: protección DNS desactivada": "ClamGuard: DNS protection turned off"
+  "ClamGuard: protección DNS desactivada": "ClamGuard: DNS protection turned off",
+  "Servicio residente reiniciado con la nueva versión de ClamGuard.": "Resident service restarted with the new version of ClamGuard.",
+  "Reinicia el equipo o el servicio residente para usar la nueva versión de ClamGuard (no se pudo reiniciar solo): ": "Restart the computer or the resident service to use the new version of ClamGuard (it could not restart by itself): ",
+  "El servicio residente seguía con la versión anterior de ClamGuard: se ha reiniciado.": "The resident service was still running the previous version of ClamGuard: it has been restarted.",
+  "El servicio residente sigue con la versión anterior de ClamGuard. Reinicia el equipo o el servicio residente: ": "The resident service is still running the previous version of ClamGuard. Restart the computer or the resident service: "
 }

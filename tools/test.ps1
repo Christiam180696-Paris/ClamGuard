@@ -2880,7 +2880,7 @@ Section 'Herramientas: interpretes'
 function Es([string]$s) {
     return $s.Replace('{a}', [string][char]0xE1).Replace('{e}', [string][char]0xE9).Replace('{i}', [string][char]0xED).Replace('{o}', [string][char]0xF3).Replace('{u}', [string][char]0xFA).Replace('{n}', [string][char]0xF1)
 }
-Check 'Version 1.5.0' ([ClamGuard.AppPaths]::ProductVersion -eq '1.5.0') ([ClamGuard.AppPaths]::ProductVersion)
+Check 'Version 1.5.1' ([ClamGuard.AppPaths]::ProductVersion -eq '1.5.1') ([ClamGuard.AppPaths]::ProductVersion)
 Check 'ToolResultsFile en la carpeta de datos' ([ClamGuard.AppPaths]::ToolResultsFile -eq (Join-Path $env:CLAMGUARD_DATA 'tools.json')) ([ClamGuard.AppPaths]::ToolResultsFile)
 
 $TO = [ClamGuard.ToolOutcome]
@@ -8547,6 +8547,184 @@ try {
     if ($dnsMf2 -ne $null) { try { $dnsMf2.Dispose() } catch { } }
     if ($dnsMf -ne $null) { try { $dnsMf.Dispose() } catch { } }
     [ClamGuard.StateStore]::Mutate([Action[ClamGuard.AppState]]{ param($s) $s.DnsEvent = $null; $s.DnsEventUtc = $null; $s.DnsEventShownUtc = $null })
+}
+
+Section 'Servicio: reiniciar el residente al sustituir ClamGuard.exe'
+# Todo con ganchos: ningun servicio real se detiene ni se arranca y no se toca Archivos de programa.
+$rrSaved = $null
+$rrDir = Join-Path $work 'rr-install'
+$rrLock = $null
+try {
+Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public static class RrHooks
+{
+    public static int Restarts;
+    public static bool RestartResult = true;
+    public static bool RestartThrows;
+    public static bool Running = true;
+    public static bool UsesInstalled = true;
+    public static DateTime? Start;
+    public static DateTime? Written;
+    public static string Dir;
+    public static List<string> Logs = new List<string>();
+    public static bool DoRestart(out string error)
+    {
+        Restarts++;
+        if (RestartThrows) throw new InvalidOperationException("excepcion simulada");
+        error = RestartResult ? string.Empty : "fallo simulado";
+        return RestartResult;
+    }
+    public static void Reset()
+    {
+        Restarts = 0; RestartResult = true; RestartThrows = false; Running = true; UsesInstalled = true;
+        Start = null; Written = null; Logs.Clear();
+        ClamGuard.ResidentRefresh.SelfHealAttempted = false;
+    }
+    public static object[] Save()
+    {
+        return new object[] {
+            ClamGuard.ResidentRefresh.IsServiceRunning, ClamGuard.ResidentRefresh.ServiceUsesInstalledExe,
+            ClamGuard.ResidentRefresh.Restart, ClamGuard.ResidentRefresh.Log,
+            ClamGuard.ResidentRefresh.ServiceStartUtc, ClamGuard.ResidentRefresh.InstalledWriteUtc,
+            ClamGuard.ResidentRefresh.InstallDirSource };
+    }
+    public static void Install()
+    {
+        ClamGuard.ResidentRefresh.IsServiceRunning = delegate { return Running; };
+        ClamGuard.ResidentRefresh.ServiceUsesInstalledExe = delegate { return UsesInstalled; };
+        ClamGuard.ResidentRefresh.Restart = DoRestart;
+        ClamGuard.ResidentRefresh.Log = delegate (ClamGuard.LogLevel l, string m) { Logs.Add(l.ToString() + "|" + m); };
+        ClamGuard.ResidentRefresh.ServiceStartUtc = delegate { return Start; };
+        ClamGuard.ResidentRefresh.InstalledWriteUtc = delegate { return Written; };
+        ClamGuard.ResidentRefresh.InstallDirSource = delegate { return Dir; };
+    }
+    public static void Restore(object[] s)
+    {
+        ClamGuard.ResidentRefresh.IsServiceRunning = (Func<bool>)s[0];
+        ClamGuard.ResidentRefresh.ServiceUsesInstalledExe = (Func<bool>)s[1];
+        ClamGuard.ResidentRefresh.Restart = (ClamGuard.ServiceRestarter)s[2];
+        ClamGuard.ResidentRefresh.Log = (Action<ClamGuard.LogLevel, string>)s[3];
+        ClamGuard.ResidentRefresh.ServiceStartUtc = (Func<DateTime?>)s[4];
+        ClamGuard.ResidentRefresh.InstalledWriteUtc = (Func<DateTime?>)s[5];
+        ClamGuard.ResidentRefresh.InstallDirSource = (Func<string>)s[6];
+        ClamGuard.ResidentRefresh.SelfHealAttempted = false;
+    }
+    public static string SelfHeal(out bool ok) { return ClamGuard.ResidentRefresh.SelfHealIfStale(out ok); }
+    public static string Joined() { return string.Join(" / ", Logs.ToArray()); }
+    public static bool LoggedWarn(string fragment)
+    {
+        foreach (string l in Logs) if (l.StartsWith("Warn|") && l.IndexOf(fragment, StringComparison.Ordinal) >= 0) return true;
+        return false;
+    }
+}
+"@
+    $RR = [ClamGuard.ResidentRefresh]
+    $rrSaved = [RrHooks]::Save()
+    New-Item -ItemType Directory -Path $rrDir -Force | Out-Null
+    [RrHooks]::Dir = $rrDir
+    [RrHooks]::Install()
+
+    [RrHooks]::Reset()
+    $RR::AfterDeploy($true)
+    Check 'Sustituir el exe con el residente en marcha lo reinicia una vez' ([RrHooks]::Restarts -eq 1) ("reinicios=" + [RrHooks]::Restarts)
+    Check 'El reinicio tras sustituir el exe se anota' (([RrHooks]::Joined()).StartsWith('Ok|')) ([RrHooks]::Joined())
+
+    [RrHooks]::Reset()
+    $RR::AfterDeploy($false)
+    Check 'Mismo hash (sin sustituir): no se reinicia' ([RrHooks]::Restarts -eq 0) ("reinicios=" + [RrHooks]::Restarts)
+
+    [RrHooks]::Reset()
+    [RrHooks]::Running = $false
+    $RR::AfterDeploy($true)
+    Check 'Residente detenido: no se reinicia' ([RrHooks]::Restarts -eq 0) ("reinicios=" + [RrHooks]::Restarts)
+
+    [RrHooks]::Reset()
+    [RrHooks]::UsesInstalled = $false
+    $RR::AfterDeploy($true)
+    Check 'Residente que se ejecuta desde otra ruta: no se reinicia aqui' ([RrHooks]::Restarts -eq 0) ("reinicios=" + [RrHooks]::Restarts)
+
+    [RrHooks]::Reset()
+    [ClamGuard.ResidentService]::Suppressed = $true
+    try { $RR::AfterDeploy($true) } finally { [ClamGuard.ResidentService]::Suppressed = $false }
+    Check 'Desinstalando: no se reinicia' ([RrHooks]::Restarts -eq 0) ("reinicios=" + [RrHooks]::Restarts)
+
+    [RrHooks]::Reset()
+    [RrHooks]::RestartResult = $false
+    $rrThrew = $false
+    try { $RR::AfterDeploy($true) } catch { $rrThrew = $true }
+    Check 'Fallo al reiniciar: no lanza (Deploy sigue devolviendo true)' (-not $rrThrew)
+    Check 'Fallo al reiniciar: aviso que pide reiniciar el equipo o el servicio' ([RrHooks]::LoggedWarn('fallo simulado') -and [RrHooks]::LoggedWarn('Reinicia el equipo')) ([RrHooks]::Joined())
+
+    [RrHooks]::Reset()
+    [RrHooks]::RestartThrows = $true
+    $rrThrew = $false
+    try { $RR::AfterDeploy($true) } catch { $rrThrew = $true }
+    Check 'Excepcion al reiniciar: no lanza y avisa' ((-not $rrThrew) -and [RrHooks]::LoggedWarn('excepcion simulada')) ([RrHooks]::Joined())
+
+    # Decision pura
+    $t0 = [DateTime]::UtcNow.AddHours(-2)
+    $t1 = [DateTime]::UtcNow.AddHours(-1)
+    $now = [DateTime]::UtcNow
+    Check 'IsStale: servicio anterior al exe y copia antigua en uso' ($RR::IsStale($t0, $t1, $now, $true))
+    Check 'IsStale: servicio posterior al exe no es antiguo' (-not $RR::IsStale($t1, $t0, $now, $true))
+    Check 'IsStale: sin copia antigua en uso no es antiguo' (-not $RR::IsStale($t0, $t1, $now, $false))
+    Check 'IsStale: sin horas, decide la copia antigua en uso' (($RR::IsStale($null, $null, $now, $true)) -and -not ($RR::IsStale($null, $null, $now, $false)))
+    Check 'IsStale: hora del exe en el futuro no se tiene en cuenta' (-not $RR::IsStale($t0, $now.AddHours(3), $now, $true))
+
+    # Autocorreccion: copia .old en uso (se simula con un handle abierto sin permitir borrar)
+    [RrHooks]::Reset()
+    [RrHooks]::Start = $t0
+    [RrHooks]::Written = $t1
+    $okRef = $false
+    $msg = [RrHooks]::SelfHeal([ref]$okRef)
+    Check 'Autocorreccion: sin copia .old no se reinicia' ([RrHooks]::Restarts -eq 0 -and $msg -eq $null) ("reinicios=" + [RrHooks]::Restarts + " msg=" + $msg)
+
+    $rrOld = Join-Path $rrDir 'ClamGuard.exe.old-0123456789abcdef'
+    [IO.File]::WriteAllText($rrOld, 'antiguo')
+    $rrLock = New-Object IO.FileStream($rrOld, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    [RrHooks]::Reset()
+    [RrHooks]::Start = $t0
+    [RrHooks]::Written = $t1
+    $msg = [RrHooks]::SelfHeal([ref]$okRef)
+    Check 'Autocorreccion: copia antigua en uso y servicio antiguo, un reinicio' ([RrHooks]::Restarts -eq 1 -and $okRef -and $msg -ne $null) ("reinicios=" + [RrHooks]::Restarts + " msg=" + $msg)
+    $msg = [RrHooks]::SelfHeal([ref]$okRef)
+    Check 'Autocorreccion: solo una vez por sesion' ([RrHooks]::Restarts -eq 1 -and $msg -eq $null) ("reinicios=" + [RrHooks]::Restarts)
+    Check 'Autocorreccion: la copia en uso no se borra' (Test-Path $rrOld)
+
+    [RrHooks]::Reset()
+    [RrHooks]::Start = $t1
+    [RrHooks]::Written = $t0
+    $msg = [RrHooks]::SelfHeal([ref]$okRef)
+    Check 'Autocorreccion: servicio ya reiniciado (copia en uso por otro proceso) no se reinicia' ([RrHooks]::Restarts -eq 0) ("reinicios=" + [RrHooks]::Restarts)
+
+    [RrHooks]::Reset()
+    [RrHooks]::Start = $t0
+    [RrHooks]::Written = $t1
+    [RrHooks]::Running = $false
+    $msg = [RrHooks]::SelfHeal([ref]$okRef)
+    Check 'Autocorreccion: residente detenido no se reinicia' ([RrHooks]::Restarts -eq 0) ("reinicios=" + [RrHooks]::Restarts)
+
+    [RrHooks]::Reset()
+    [RrHooks]::Start = $t0
+    [RrHooks]::Written = $t1
+    [RrHooks]::RestartResult = $false
+    $msg = [RrHooks]::SelfHeal([ref]$okRef)
+    Check 'Autocorreccion: fallo al reiniciar devuelve aviso' ([RrHooks]::Restarts -eq 1 -and -not $okRef -and $msg -ne $null -and $msg.Contains('fallo simulado')) ("msg=" + $msg)
+
+    $rrLock.Dispose(); $rrLock = $null
+    [RrHooks]::Reset()
+    [RrHooks]::Start = $t0
+    [RrHooks]::Written = $t1
+    $msg = [RrHooks]::SelfHeal([ref]$okRef)
+    Check 'Autocorreccion: copia .old que se puede borrar se borra y no se reinicia' ([RrHooks]::Restarts -eq 0 -and -not (Test-Path $rrOld)) ("reinicios=" + [RrHooks]::Restarts)
+} catch {
+    Check 'Reinicio del residente: las pruebas se ejecutan sin errores' $false ($_.Exception.Message + ' ' + $_.InvocationInfo.PositionMessage)
+} finally {
+    if ($rrLock -ne $null) { try { $rrLock.Dispose() } catch { } }
+    if ($rrSaved -ne $null) { try { [RrHooks]::Restore($rrSaved) } catch { } }
+    try { [ClamGuard.ResidentService]::Suppressed = $false } catch { }
 }
 
 Write-Host ''

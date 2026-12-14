@@ -539,6 +539,20 @@ A new **unsigned** ClamGuard release is not installed automatically: it is
 offered to the user **once**. The **Check for updates** button in **Settings →
 Updates** still lets you check manually.
 
+### Updating by hand
+
+New in version **1.5.1**.
+
+If you open a newer `ClamGuard.exe` by hand (for example, downloaded to
+Downloads), ClamGuard installs it in `Program Files\ClamGuard` and, if the
+resident service is running, **restarts it** so it uses the new version.
+Before, the service kept running the previous version until the computer was
+restarted. If it cannot be restarted, the log asks you to restart the computer
+or the service. Computers already left in that state fix themselves: when
+ClamGuard opens as administrator, if the service is still running the previous
+copy (`ClamGuard.exe.old-…` in use and the service started before the current
+`ClamGuard.exe` was installed), it is restarted once.
+
 ### Release signing
 
 Releases are only accepted from the repository set in the `UpdateChecker.Repo`

@@ -373,6 +373,12 @@ namespace ClamGuard
                     ok = StartWithRetry(out error);
                     return ok ? "Protección residente activada." : "No se pudo activar la protección residente: " + error;
                 }
+                if (state == ResidentState.Running)
+                {
+                    // Equipos que sustituyeron ClamGuard.exe sin reiniciar el servicio:
+                    // sigue con la versión anterior hasta que se reinicia (una vez).
+                    return ResidentRefresh.SelfHealIfStale(out ok);
+                }
                 return null;
             }
         }
