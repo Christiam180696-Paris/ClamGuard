@@ -2880,7 +2880,7 @@ Section 'Herramientas: interpretes'
 function Es([string]$s) {
     return $s.Replace('{a}', [string][char]0xE1).Replace('{e}', [string][char]0xE9).Replace('{i}', [string][char]0xED).Replace('{o}', [string][char]0xF3).Replace('{u}', [string][char]0xFA).Replace('{n}', [string][char]0xF1)
 }
-Check 'Version 1.4.0' ([ClamGuard.AppPaths]::ProductVersion -eq '1.4.0') ([ClamGuard.AppPaths]::ProductVersion)
+Check 'Version 1.5.0' ([ClamGuard.AppPaths]::ProductVersion -eq '1.5.0') ([ClamGuard.AppPaths]::ProductVersion)
 Check 'ToolResultsFile en la carpeta de datos' ([ClamGuard.AppPaths]::ToolResultsFile -eq (Join-Path $env:CLAMGUARD_DATA 'tools.json')) ([ClamGuard.AppPaths]::ToolResultsFile)
 
 $TO = [ClamGuard.ToolOutcome]

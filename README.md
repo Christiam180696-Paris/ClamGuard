@@ -28,6 +28,11 @@ sustituirlo.
   mientras están conectadas.
 - Vigilancia del arranque de Windows: analiza cada programa nuevo que se añade
   al inicio (claves Run, carpetas de Inicio, tareas programadas y servicios).
+- Corte de los procesos de una amenaza (versión 1.5.0): al detectar un archivo
+  malicioso se detiene el programa que lo ejecuta antes de ponerlo en
+  cuarentena, y se analiza cada programa al arrancarlo.
+- Protección DNS opcional (versión 1.5.0): Cloudflare, AdGuard o un DNS propio
+  en los adaptadores de red, con restauración automática.
 - Aviso de firmas viejas: el estado pasa a amarillo o rojo si las firmas llevan
   días sin actualizarse.
 - Protección anti-ransomware con archivos trampa.
@@ -134,7 +139,8 @@ Historial siguen funcionando).
   Documentos, temporal y carpeta de inicio). La lista se cambia en
   **Ajustes → Carpetas**. También puedes **Elegir otra carpeta…**.
 - **Analizar memoria**: analiza los procesos en ejecución y sus módulos
-  (`clamscan --memory`). No termina procesos; muestra lo encontrado.
+  (`clamscan --memory`). Al terminar, cada detección firme se trata como las demás:
+  se detiene el proceso (ver [Corte de procesos](#corte-de-procesos)).
 - **Analizar con ClamGuard** en el menú contextual del Explorador, para
   archivos, carpetas y unidades (ver [Configuración avanzada](#configuración-avanzada)).
   Si ClamGuard ya está abierto, el análisis se hace en esa ventana.
@@ -182,7 +188,8 @@ Si se detecta una amenaza, ClamGuard muestra un diálogo para **Poner en
 cuarentena** o **Eliminar** el archivo. En **Ajustes → General** se elige
 qué hace el residente por sí solo (**Poner en cuarentena (recomendado)** o
 **Eliminar permanentemente**). Las detecciones heurísticas y PUA nunca se borran
-automáticamente: solo se ponen en cuarentena.
+automáticamente: solo se ponen en cuarentena. Antes de la cuarentena o el borrado
+se detiene el proceso del archivo (ver [Corte de procesos](#corte-de-procesos)).
 
 - La **cuarentena** guarda una copia cifrada que no puede ejecutarse y permite
   restaurarla si es un falso positivo. Al restaurar puedes **marcar el archivo
@@ -343,8 +350,106 @@ Lo que **no** hace:
   y las carpetas **cada 30 segundos**, y vigila además las carpetas de Inicio y
   de tareas para reaccionar antes. Una entrada puede ejecutarse antes de que se
   revise.
-- No revisa a los usuarios sin la sesión iniciada (su colmena no está cargada)
-  ni termina procesos que ya estén en marcha.
+- No revisa a los usuarios sin la sesión iniciada (su colmena no está cargada).
+  Si el programa de una entrada maliciosa ya está en marcha, se detiene según el
+  [corte de procesos](#corte-de-procesos).
+
+## Corte de procesos
+
+Novedad de la versión **1.5.0**.
+
+Cuando el residente, el análisis programado, la vigilancia de USB o del arranque
+o el análisis manual detectan un archivo malicioso, ClamGuard **detiene primero
+el proceso** que lo ejecuta (o que lo tiene cargado, si es una DLL, OCX o CPL) y
+después lo pone en cuarentena o lo elimina. Así el archivo deja de estar en uso.
+En el análisis manual el corte se hace al terminar el análisis, antes de que
+decidas qué hacer con la detección; cerrar el diálogo no deshace nada.
+
+**Qué se corta**: los procesos cuyo programa es el archivo detectado, o que lo
+tienen cargado. Antes de cerrar cada proceso se comprueba con un único handle
+que sigue siendo el mismo (misma imagen y misma hora de inicio), para no cortar
+otro proceso que haya reutilizado el PID.
+
+**Qué no se corta nunca**:
+
+- los procesos del sistema (`csrss`, `wininit`, `winlogon`, `smss`, `lsass`,
+  `services`, `System`, `Registry`, solo si están en `System32` o `SysWOW64`, o
+  sin ruta) y el PID 4 o menor;
+- ClamGuard y ClamAV (`ClamGuard.exe`, `clamd.exe`, `freshclam.exe` y
+  `clamscan.exe`, solo si son los archivos exactos de la instalación), y el propio
+  proceso de ClamGuard;
+- lo firmado por Microsoft y los archivos de Windows Defender;
+- los archivos de la lista de **archivos seguros** y las exclusiones del usuario;
+- un programa con **firma Authenticode válida** cuya detección es solo
+  **heurística** o PUA. En el análisis manual, si lo confirmas tú al ponerlo en
+  cuarentena o eliminarlo, sí se corta (salvo lo protegido de las líneas
+  anteriores).
+
+Si el archivo sigue en uso, se espera 2 segundos y se reintenta una vez. Si aún
+sigue en uso, queda **pendiente**: el historial lo anota («se pondrá en
+cuarentena al reiniciar» o «se eliminará al reiniciar»), la bandeja pide reiniciar
+y el servicio lo reintenta al arrancar y cada 10 minutos aproximadamente. No se
+programa ningún borrado al reiniciar de Windows. En el historial aparece qué
+procesos se detuvieron (con su PID) y cuáles no, y por qué; el aviso de la bandeja
+dice «y se ha detenido el proceso».
+
+### Análisis al arrancar un programa
+
+Novedad de la versión **1.5.0**.
+
+El interruptor **Analizar los programas al arrancarlos** (**Ajustes →
+General**, apagado de forma predeterminada; requiere el
+análisis en tiempo real) hace que el servicio se suscriba a los inicios de
+proceso de Windows (WMI, `Win32_ProcessStartTrace`) y analice cada programa
+al abrirse, o el script que ejecuta un intérprete (`cmd`, PowerShell, etc.).
+Se salta lo firmado por Microsoft, lo permitido y lo ya analizado sin cambios
+(se reanaliza si cambian las firmas). Si es malicioso, se aplica el corte de
+procesos descrito arriba y la política de amenazas.
+
+**Límite**: el análisis no es previo a la ejecución. El programa **llega a
+ejecutarse** durante 1 o 2 segundos, lo que tarda el análisis; en ese tiempo
+puede hacer daño. Es una red de seguridad, no un
+bloqueo. Si la suscripción de WMI falla o se cae, el servicio la reintenta
+(a los 30 segundos, 2 y 10 minutos) y lo anota en el registro.
+
+## Protección DNS
+
+Novedad de la versión **1.5.0**.
+
+**Ajustes → Protección DNS** (desactivada de forma predeterminada) hace que el
+servicio cambie el DNS de tus adaptadores de red por el de un proveedor que
+bloquea sitios peligrosos:
+
+| Proveedor | DNS (IPv4) | DNS (IPv6) |
+|---|---|---|
+| **Cloudflare** (bloquea malware) | `1.1.1.2`, `1.0.0.2` | `2606:4700:4700::1112`, `2606:4700:4700::1002` |
+| **AdGuard DNS** (bloquea publicidad, rastreadores y malware) | `94.140.14.14`, `94.140.15.15` | `2a10:50c0::ad1:ff`, `2a10:50c0::ad2:ff` |
+| **Personalizado** (por ejemplo, tu Pi-hole) | 1 o 2 IPv4 | hasta 2 IPv6 (opcionales) |
+
+- **Cifrado**: en **Windows 11** se activa DNS sobre HTTPS (DoH) con Cloudflare y
+  AdGuard. En **Windows 10 el DNS no va cifrado** con ningún proveedor.
+  **Personalizado** tampoco va cifrado, tampoco en Windows 11.
+- Los adaptadores virtuales y de VPN (Hyper-V, WSL, VMware, VirtualBox, VPN, etc.)
+  no se tocan, y solo se cambia el IPv6 de los adaptadores que lo usan.
+- Tras aplicarlo se comprueba que el DNS resuelve. Si el proveedor elegido no
+  responde en esa red, se **restaura el DNS anterior**, se desactiva la opción y
+  se avisa. AdGuard bloquea publicidad y puede romper alguna web: si pasa, vuelve
+  a Cloudflare o desactiva la opción.
+- **VPN y navegador**: no tiene efecto si el navegador usa su propio DNS seguro o
+  con una VPN que fuerce el suyo.
+- El servicio revisa los adaptadores cada 5 minutos y cuando cambia la red:
+  protege los nuevos, pero **no sobrescribe** un adaptador cuyo DNS haya cambiado
+  otro programa (se marca «Modificado por otro programa»). La tarjeta muestra el
+  estado de cada adaptador.
+
+**Cómo se restaura**: antes de cambiar nada, ClamGuard guarda en
+`%ProgramData%\ClamGuard\dns-backup.json` la configuración anterior de cada
+adaptador (automática por DHCP o fija, incluidas las direcciones IPv4 e IPv6 por
+separado, y el modo DoH). Al **desactivar** la opción el servicio devuelve cada
+adaptador a su estado anterior y retira solo las plantillas DoH que añadió
+ClamGuard. La **desinstalación** también lo restaura; si algún adaptador no se
+puede restaurar, el informe lo indica con su DNS anterior y la desinstalación
+continúa.
 
 ## Protección anti-ransomware
 
@@ -641,6 +746,8 @@ En la ventana de desinstalación puedes elegir qué eliminar:
   encuentra un instalador registrado y ClamAV está dentro de la carpeta de datos,
   se borra con ella; si está en otra ruta, no se toca para no eliminar una
   instalación ajena.
+- **DNS**: si la protección DNS estaba activa, se restaura el DNS anterior de
+  los adaptadores (ver [Protección DNS](#protección-dns)).
 - **Registros, firmas, configuración y descargas**: se borra el contenido de
   `%ProgramData%\ClamGuard`, salvo la cuarentena si la conservas.
 - **Cuarentena**: se borran los archivos cifrados de forma **permanente**. Si
@@ -756,7 +863,12 @@ $env:CLAMGUARD_DATA = 'D:\ClamGuardData'
   modificarse. No sustituye a una suite antivirus completa.
 - No hay protección de correo, navegación web ni memoria en tiempo real. La
   vigilancia del arranque comprueba cada 30 segundos: no impide que una entrada
-  nueva se ejecute antes de revisarla, y no termina procesos en marcha.
+  nueva se ejecute antes de revisarla. El análisis al arrancar un programa tampoco
+  es previo: el programa llega a ejecutarse 1 o 2 segundos antes de cortarse. El
+  corte no actúa sobre procesos protegidos (sistema, Microsoft, ClamGuard y ClamAV,
+  archivos permitidos) ni sobre programas firmados con una detección solo
+  heurística, y la protección DNS no sirve si el navegador o una VPN usan su propio
+  DNS.
 - El análisis puede consumir CPU y disco, sobre todo la primera vez que se cargan
   las firmas.
 - ClamAV puede producir falsos positivos. Revisa siempre la cuarentena antes de

@@ -27,6 +27,11 @@ ClamGuard is designed to **work alongside Windows Defender**, not to replace it.
   connected.
 - Windows startup monitoring: every new program added to startup (Run keys,
   Startup folders, scheduled tasks and services) is scanned.
+- Stopping the processes of a threat (version 1.5.0): when a malicious file is
+  detected, the program that runs it is stopped before it is quarantined, and
+  each program is scanned as it starts.
+- Optional DNS protection (version 1.5.0): Cloudflare, AdGuard or your own DNS on
+  the network adapters, with automatic restoration.
 - Outdated signature warning: the status turns yellow or red when the
   signatures have not been updated for days.
 - Anti-ransomware protection with decoy files.
@@ -130,7 +135,8 @@ visiting the pages, but the Firewall, IOC and Audit actions wait until it ends
   and the Startup folder). The list is changed in **Settings → Folders**. You can
   also **Choose another folder…**.
 - **Scan memory**: scans running processes and their modules
-  (`clamscan --memory`). It does not terminate processes; it shows what it found.
+  (`clamscan --memory`). When it ends, each firm detection is handled like the others:
+  its process is stopped (see [Process termination](#process-termination)).
 - **Scan with ClamGuard** in the Explorer context menu, for files, folders and
   drives (see [Advanced settings](#advanced-settings)). If ClamGuard is already
   open, the scan runs in that window.
@@ -177,6 +183,8 @@ When a threat is detected, ClamGuard shows a dialog to **Quarantine** or
 **Delete** the file. In **Settings → General** you choose what the resident does
 on its own (**Quarantine (recommended)** or **Delete permanently**). Heuristic
 and PUA detections are never deleted automatically: they are only quarantined.
+Before quarantining or deleting, the file's process is stopped (see
+[Process termination](#process-termination)).
 
 - The **quarantine** keeps an encrypted copy that cannot run and lets you restore
   it if it is a false positive. When restoring you can **mark the file as safe**
@@ -316,8 +324,101 @@ What it does **not** do:
 - It does not use registry notifications (`RegNotifyChangeKeyValue`): it checks
   the registry and folders **every 30 seconds**, and also watches the Startup
   and tasks folders to react sooner. An entry may run before it is checked.
-- It does not check users without a loaded session (their hive is not loaded)
-  and it does not terminate processes that are already running.
+- It does not check users without a loaded session (their hive is not loaded).
+  If the program of a malicious entry is already running, it is stopped according
+  to [process termination](#process-termination).
+
+## Process termination
+
+New in version **1.5.0**.
+
+When the resident, the scheduled scan, USB or startup monitoring, or a manual
+scan detects a malicious file, ClamGuard **first stops the process** that runs it
+(or has it loaded, for a DLL, OCX or CPL) and then quarantines or deletes it, so
+the file is no longer in use. In a manual scan the processes are stopped when the
+scan ends, before you decide what to do with the detection; closing the dialog
+does not undo that.
+
+**What is stopped**: the processes whose program is the detected file, or that
+have it loaded. Before each process is closed, ClamGuard checks through a single
+handle that it is still the same one (same image and same start time), so that
+another process that reused the PID is never stopped.
+
+**What is never stopped**:
+
+- system processes (`csrss`, `wininit`, `winlogon`, `smss`, `lsass`, `services`,
+  `System`, `Registry`, only if they are in `System32` or `SysWOW64`, or have no
+  path) and PID 4 or lower;
+- ClamGuard and ClamAV (`ClamGuard.exe`, `clamd.exe`, `freshclam.exe` and
+  `clamscan.exe`, only the exact files of the installation), and the ClamGuard
+  process itself;
+- anything signed by Microsoft and Windows Defender files;
+- files on the **safe files** list and the user's exclusions;
+- a program with a **valid Authenticode signature** whose detection is only
+  **heuristic** or PUA. In a manual scan, if you confirm quarantining or deleting
+  it, it is stopped (except for what is protected in the lines above).
+
+If the file is still in use, ClamGuard waits 2 seconds and retries once. If it is
+still in use it is left **pending**: the history records it ("will be quarantined
+on restart" or "will be deleted on restart"), the tray asks you to restart, and
+the service retries at startup and about every 10 minutes. No deletion is
+scheduled with Windows. The history shows which processes were stopped (with their
+PID) and which were not, and why; the tray notice says "and the process was
+stopped".
+
+### Scanning programs as they start
+
+New in version **1.5.0**.
+
+The **Scan programs when they start** switch (**Settings → General**, off by
+default; it requires real-time scanning) makes the service subscribe to Windows
+process starts (WMI, `Win32_ProcessStartTrace`) and scan each program as it opens,
+or the script an interpreter (`cmd`, PowerShell, etc.) runs. It skips anything
+signed by Microsoft, allowed files, and files already scanned without changes (they
+are scanned again when the signatures change). If a file is malicious, the process
+termination described above and the threat policy apply.
+
+**Limit**: the scan is not done before execution. The program **does get to run**
+for 1 or 2 seconds, the time the scan takes; it can do harm in that time. It is a
+safety net, not a block. If the WMI subscription fails or drops, the service retries
+(after 30 seconds, 2 and 10 minutes) and logs it.
+
+## DNS protection
+
+New in version **1.5.0**.
+
+**Settings → DNS protection** (off by default) makes the service change the DNS of
+your network adapters to that of a provider that blocks dangerous sites:
+
+| Provider | DNS (IPv4) | DNS (IPv6) |
+|---|---|---|
+| **Cloudflare** (blocks malware) | `1.1.1.2`, `1.0.0.2` | `2606:4700:4700::1112`, `2606:4700:4700::1002` |
+| **AdGuard DNS** (blocks ads, trackers and malware) | `94.140.14.14`, `94.140.15.15` | `2a10:50c0::ad1:ff`, `2a10:50c0::ad2:ff` |
+| **Custom** (for example, your Pi-hole) | 1 or 2 IPv4 | up to 2 IPv6 (optional) |
+
+- **Encryption**: on **Windows 11**, DNS over HTTPS (DoH) is enabled for Cloudflare
+  and AdGuard. On **Windows 10 the DNS is not encrypted** with any provider.
+  **Custom** is not encrypted either, not even on Windows 11.
+- Virtual and VPN adapters (Hyper-V, WSL, VMware, VirtualBox, VPNs, etc.) are not
+  touched, and IPv6 is only changed on adapters that use it.
+- After applying it, ClamGuard checks that the DNS resolves. If the chosen provider
+  does not respond on that network, the **previous DNS is restored**, the option is
+  turned off and you are notified. AdGuard blocks ads and can break a website: if
+  that happens, go back to Cloudflare or turn the option off.
+- **VPN and browser**: it has no effect if the browser uses its own secure DNS, or
+  with a VPN that forces its own.
+- The service checks the adapters every 5 minutes and when the network changes: it
+  protects new ones, but it **does not overwrite** an adapter whose DNS another
+  program has changed (it is marked "Modified by another program"). The card shows
+  the state of each adapter.
+
+**How it is restored**: before changing anything, ClamGuard saves each adapter's
+previous configuration in `%ProgramData%\ClamGuard\dns-backup.json` (automatic
+through DHCP or static, with the IPv4 and IPv6 addresses kept separately, and the
+DoH mode). When you **turn the option off**, the service returns each adapter to
+its previous state and removes only the DoH templates that ClamGuard added.
+**Uninstalling** restores it too; if an adapter cannot be restored, the report
+lists it with its previous DNS and the uninstall continues.
 
 ## Anti-ransomware protection
 
@@ -612,6 +713,8 @@ In the uninstall window you can choose what to remove:
   registered installer is found and ClamAV is inside the data folder, it is
   deleted with it; if it is somewhere else, it is left alone so as not to remove
   someone else's installation.
+- **DNS**: if DNS protection was on, the adapters' previous DNS is restored (see
+  [DNS protection](#dns-protection)).
 - **Logs, signatures, settings and downloads**: the contents of
   `%ProgramData%\ClamGuard` are deleted, except the quarantine if you keep it.
 - **Quarantine**: the encrypted files are deleted **permanently**. If you need
@@ -727,7 +830,11 @@ $env:CLAMGUARD_DATA = 'D:\ClamGuardData'
   created or modified. It is not a replacement for a full antivirus suite.
 - There is no email, web browsing or real-time memory protection. Startup
   monitoring checks every 30 seconds: it does not stop a new entry from running
-  before it is checked, and it does not terminate running processes.
+  before it is checked. Scanning programs as they start is not done beforehand
+  either: the program runs for 1 or 2 seconds before it is stopped. Process
+  termination does not act on protected processes (system, Microsoft, ClamGuard and
+  ClamAV, allowed files) nor on signed programs with a heuristic-only detection,
+  and DNS protection does nothing if the browser or a VPN uses its own DNS.
 - Scanning can use CPU and disk, especially the first time the signatures are
   loaded.
 - ClamAV can produce false positives. Always review the quarantine before
