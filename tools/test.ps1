@@ -6951,6 +6951,36 @@ public class RvStops
     $null = $stopper.WaitIdle([TimeSpan]::FromSeconds(10))
     Check 'Al encontrarla: la heuristica firmada no se corta' (-not $c1.Rec.Killed.Contains(5002)) ($c1.Rec.Killed -join ',')
     Check 'Al encontrarla: los limites superados no se consultan' (($c1.Rec.Calls -join ',') -eq 'stop:trojan.exe,stop:heur.exe') ($c1.Rec.Calls -join ',')
+    # Sin ventana creada, mensajes del registro desde dos hilos distintos no se bloquean.
+    Add-Type -ReferencedAssemblies $refDll, 'System.Windows.Forms' -TypeDefinition @"
+public static class LogTwoThreads
+{
+    // El primer hilo sigue vivo sin atender mensajes (como uno del grupo de hilos):
+    // si hubiera creado los controles, el mensaje del segundo hilo quedaria bloqueado.
+    public static bool Run(ClamGuard.MainForm f)
+    {
+        System.Reflection.MethodInfo m = typeof(ClamGuard.MainForm).GetMethod("LogFromAnyThread",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        System.Threading.ManualResetEvent logged = new System.Threading.ManualResetEvent(false);
+        System.Threading.ManualResetEvent release = new System.Threading.ManualResetEvent(false);
+        System.Threading.Thread a = new System.Threading.Thread(delegate () {
+            m.Invoke(f, new object[] { ClamGuard.LogLevel.Info, "hilo A" });
+            logged.Set();
+            release.WaitOne();
+        });
+        a.IsBackground = true; a.Start();
+        if (!logged.WaitOne(5000)) { release.Set(); return false; }
+        System.Threading.Thread b = new System.Threading.Thread(delegate () { m.Invoke(f, new object[] { ClamGuard.LogLevel.Info, "hilo B" }); });
+        b.IsBackground = true; b.Start();
+        bool ok = b.Join(5000);
+        release.Set();
+        return ok;
+    }
+}
+"@
+    $logF = [ClamGuard.MainForm]::new($false, $null, $true)
+    Check 'Registro: sin ventana, dos hilos escriben sin bloquearse' ([LogTwoThreads]::Run($logF) -and -not $logF.IsHandleCreated)
+    try { $logF.Dispose() } catch { }
     $extra = Join-Path $rvDir 'extra.exe'
     [IO.File]::WriteAllText($extra, 'malo')
     $te = New-Object ClamGuard.ScanThreat; $te.Path = $extra; $te.Signature = 'Win.Trojan.Z'

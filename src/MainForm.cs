@@ -88,6 +88,9 @@ namespace ClamGuard
         private readonly System.Collections.Concurrent.ConcurrentQueue<KeyValuePair<LogLevel, string>> _pendingLog =
             new System.Collections.Concurrent.ConcurrentQueue<KeyValuePair<LogLevel, string>>();
         private int _logFlushScheduled;
+        // Hilo que crea la ventana: antes de que exista su identificador, solo ese hilo
+        // escribe directamente en el registro (otro hilo crearia los controles en el suyo).
+        private readonly int _uiThreadId = Thread.CurrentThread.ManagedThreadId;
         private Font _logFont;
         private Font _logFontBold;
 
@@ -1193,6 +1196,7 @@ namespace ClamGuard
             base.OnLoad(e);
             FitToWorkingArea(!_fitCentered);
             _fitCentered = true;
+            if (!_pendingLog.IsEmpty) ScheduleLogFlush();
         }
 
         protected override void OnShown(EventArgs e)
@@ -1668,6 +1672,14 @@ namespace ClamGuard
         private void LogFromAnyThread(LogLevel level, string message)
         {
             if (IsDisposed || Disposing) return;
+            if (!IsHandleCreated && Thread.CurrentThread.ManagedThreadId != _uiThreadId)
+            {
+                // Sin ventana todavia no hay a quien pasar el mensaje: se guarda y se
+                // escribe al cargarse (OnLoad). Escribir aqui crearia los controles en
+                // este hilo y el siguiente mensaje de otro hilo quedaria bloqueado.
+                _pendingLog.Enqueue(new KeyValuePair<LogLevel, string>(level, message));
+                return;
+            }
             if (!InvokeRequired)
             {
                 AppendLog(level, message);
