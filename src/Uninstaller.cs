@@ -430,6 +430,14 @@ namespace ClamGuard
                 string engineDir = AppPaths.FindClamAvDirectory(
                     settings == null ? null : settings.ClamAvDirectory);
 
+                // 0. DNS: se restaura antes de quitar el servicio (con la opción ya apagada,
+                // el servicio no lo vuelve a aplicar mientras tanto).
+                if (options.RemoveService)
+                {
+                    Report(progress, "Restaurando el DNS…", 2, true);
+                    RestoreDns(report, log);
+                }
+
                 // 1. Servicio residente.
                 Report(progress, "Deteniendo la protección residente…", 4, true);
                 if (test)
@@ -590,6 +598,37 @@ namespace ClamGuard
                 // Si ClamGuard sigue instalado (falló algo o se conservó el programa),
                 // el residente vuelve a poder activarse.
                 if (report.Errors.Count > 0 || !options.RemoveAppFiles) ResidentService.EndUninstall();
+            }
+        }
+
+        /// <summary>
+        /// Restaura el DNS de los adaptadores protegidos (DnsProtection.UninstallHook). Si
+        /// alguno no se puede restaurar se anota en el informe, con su DNS anterior, y la
+        /// desinstalación sigue. Nunca lanza.
+        /// </summary>
+        public static void RestoreDns(UninstallReport report, Action<LogLevel, string> log)
+        {
+            try
+            {
+                DnsBackup left = DnsProtection.RestoreForUninstall();
+                if (left == null) return;
+                if (DnsProtection.IsEmpty(left))
+                {
+                    report.AddDone("DNS de los adaptadores restaurado.");
+                    Emit(log, LogLevel.Ok, "DNS de los adaptadores restaurado.");
+                }
+                else
+                {
+                    string text = "No se pudo restaurar el DNS de: " + DnsProtection.LeftoverText(left) +
+                        ". Revísalo en la configuración de red de Windows.";
+                    report.AddWarning(text);
+                    Emit(log, LogLevel.Warn, text);
+                }
+            }
+            catch (Exception ex)
+            {
+                report.AddWarning("No se pudo restaurar el DNS: " + ex.Message);
+                Emit(log, LogLevel.Warn, "No se pudo restaurar el DNS: " + ex.Message);
             }
         }
 

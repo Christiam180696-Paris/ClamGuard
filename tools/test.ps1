@@ -7906,6 +7906,231 @@ public class DnsFakeNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
     if (Test-Path $dnsLeft) { Remove-Item -Force $dnsLeft -ErrorAction SilentlyContinue }
 }
 
+Section 'Proteccion: DNS aplicado por el servicio y restaurado al desinstalar'
+$dnsSj = Join-Path $env:CLAMGUARD_DATA 'settings.json'
+$dnsSjBackup = $null
+if (Test-Path $dnsSj) { $dnsSjBackup = [IO.File]::ReadAllText($dnsSj) }
+$dnsOldFactory = $null; $dnsOldSink = $null; $dnsOldHook = $null
+try {
+Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+public static class DnsSvcHooks
+{
+    public static List<string> Events = new List<string>();
+    public static List<string> Order = new List<string>();
+    public static int Created;
+    public static Func<bool, ClamGuard.INetworkConfig> Fixed(ClamGuard.INetworkConfig n)
+    {
+        return delegate (bool includeInactive) { Created++; return n; };
+    }
+    public static Func<bool, ClamGuard.INetworkConfig> Throwing()
+    {
+        return delegate (bool includeInactive) { throw new InvalidOperationException("WMI no disponible"); };
+    }
+    public static Action<string> Sink() { return delegate (string m) { Events.Add(m); }; }
+    public static Action<ClamGuard.INetworkConfig> Recording(Action<ClamGuard.INetworkConfig> inner)
+    {
+        return delegate (ClamGuard.INetworkConfig n) { Order.Add("dns"); inner(n); };
+    }
+}
+"@
+    $DP = [ClamGuard.DnsProtection]
+    $dnsOldFactory = $DP::NetworkFactory
+    $dnsOldSink = $DP::EventSink
+    $dnsOldHook = $DP::UninstallHook
+    $DP::EventSink = [DnsSvcHooks]::Sink()
+    $dnsFile = Join-Path $env:CLAMGUARD_DATA 'dns-backup.json'
+    $hfText = 'El DNS elegido no responde en esta red; se ha restaurado el anterior'
+
+    function Set-DnsSettings([bool]$enabled, [string]$provider, [string]$v4, [string]$v6) {
+        $s = [ClamGuard.AppSettings]::Load()
+        $s.DnsProtectionEnabled = $enabled
+        $s.DnsProvider = $provider
+        $s.DnsCustomV4 = $v4
+        $s.DnsCustomV6 = $v6
+        $s.Save()
+    }
+
+    # Ajustes por defecto.
+    $d = New-Object ClamGuard.AppSettings
+    Check 'DNS servicio: desactivada por defecto, cloudflare, sin IP propias' ((-not $d.DnsProtectionEnabled) -and $d.DnsProvider -eq 'cloudflare' -and $d.DnsCustomV4 -eq '' -and $d.DnsCustomV6 -eq '')
+    Set-DnsSettings $true 'AdGuard' '' ''
+    $ld = [ClamGuard.AppSettings]::Load()
+    Check 'DNS servicio: los ajustes Dns* se guardan y se leen (proveedor en minusculas)' ($ld.DnsProtectionEnabled -and $ld.DnsProvider -eq 'adguard')
+    Set-DnsSettings $false 'nada' $null $null
+    $ld = [ClamGuard.AppSettings]::Load()
+    Check 'DNS servicio: proveedor desconocido vuelve a cloudflare e IP nulas a vacio' ($ld.DnsProvider -eq 'cloudflare' -and $ld.DnsCustomV4 -eq '' -and $ld.DnsCustomV6 -eq '')
+
+    # El servicio aplica, vigila y desactiva.
+    $net = New-DnsNet
+    $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net)
+    $worker = New-Object ClamGuard.DnsServiceWorker
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: con la opcion desactivada no se toca nada' ($r -eq $null -and $net.Calls.Count -eq 0 -and -not (Test-Path $dnsFile)) ($net.Joined())
+    Set-DnsSettings $true 'cloudflare' '' ''
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: al activar, aplica Cloudflare' ($r -eq [ClamGuard.DnsResult]::Applied -and $net.S4('wifi') -eq '1.1.1.2,1.0.0.2' -and $net.S4('eth') -eq '1.1.1.2,1.0.0.2' -and (Test-Path $dnsFile)) ([string]$r + ' ' + $net.Joined())
+    $net.Calls.Clear()
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: la comprobacion periodica no vuelve a aplicar' ($net.Calls.Count -eq 0) ($net.Joined())
+    [void]$net.Add('usb', 'Ethernet 4', 'ASIX AX88179 USB 3.0 to Gigabit Ethernet Adapter', $false, [string[]]@('192.168.8.1'), $false)
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: la comprobacion periodica protege un adaptador nuevo' ($net.S4('usb') -eq '1.1.1.2,1.0.0.2') ($net.Joined())
+    Set-DnsSettings $true 'adguard' '' ''
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: al cambiar de proveedor se aplica AdGuard' ($r -eq [ClamGuard.DnsResult]::Applied -and $net.S4('wifi') -eq '94.140.14.14,94.140.15.15' -and $net.S4('usb') -eq '94.140.14.14,94.140.15.15') ([string]$r + ' ' + $net.Joined())
+    Check 'DNS servicio: tras cambiar de proveedor ningun adaptador queda Modified' (-not ([ClamGuard.DnsBackupStore]::Load().Find('wifi').Modified) -and -not ([ClamGuard.DnsBackupStore]::Load().Find('eth').Modified))
+    Set-DnsSettings $false 'adguard' '' ''
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: al desactivar se restaura todo y se borra la copia' ($net.Get('wifi').Dhcp4 -and $net.S4('eth') -eq '192.168.1.1' -and $net.S4('usb') -eq '192.168.8.1' -and -not (Test-Path $dnsFile)) ($net.Joined())
+
+    # HealthFailed al cambiar los ajustes.
+    $net = New-DnsNet
+    $net.Healthy = $false
+    $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net)
+    [DnsSvcHooks]::Events.Clear()
+    Set-DnsSettings $true 'cloudflare' '' ''
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: HealthFailed al activar' ($r -eq [ClamGuard.DnsResult]::HealthFailed) ([string]$r)
+    Check 'DNS servicio: HealthFailed deja DnsProtectionEnabled en false' (-not ([ClamGuard.AppSettings]::Load()).DnsProtectionEnabled)
+    Check 'DNS servicio: HealthFailed deja el evento para el usuario' (([DnsSvcHooks]::Events -join '|') -like ('*' + $hfText + '*')) ([DnsSvcHooks]::Events -join '|')
+    Check 'DNS servicio: HealthFailed no deja adaptadores cambiados ni copia' ($net.Get('wifi').Dhcp4 -and $net.S4('eth') -eq '192.168.1.1' -and -not (Test-Path $dnsFile)) ($net.Joined())
+    $net.Calls.Clear()
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: tras HealthFailed la comprobacion periodica no reintenta' ($net.Calls.Count -eq 0) ($net.Joined())
+
+    # Failed (un error al aplicar) tambien apaga la opcion.
+    $net = New-DnsNet
+    $net.ThrowOn = 'eth'
+    $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net)
+    [DnsSvcHooks]::Events.Clear()
+    Set-DnsSettings $true 'cloudflare' '' ''
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: Failed al aplicar apaga la opcion y deja un evento' ($r -eq [ClamGuard.DnsResult]::Failed -and -not ([ClamGuard.AppSettings]::Load()).DnsProtectionEnabled -and [DnsSvcHooks]::Events.Count -gt 0) ([string]$r + ' ' + ([DnsSvcHooks]::Events -join '|'))
+    $net.ThrowOn = $null
+    [ClamGuard.DnsPlanner]::Disable($net, [ClamGuard.DnsBackupStore]::Load())
+    Check 'DNS servicio: tras Failed la copia que quedaba se restaura' (-not (Test-Path $dnsFile) -and $net.S4('eth') -eq '192.168.1.1') ($net.Joined())
+
+    # Personalizado no valido: apaga la opcion sin tocar nada.
+    $net = New-DnsNet
+    $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net)
+    Set-DnsSettings $true 'custom' '999.1.1.1' ''
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: Personalizado no valido apaga la opcion sin tocar adaptadores' ($r -eq [ClamGuard.DnsResult]::InvalidProvider -and $net.Calls.Count -eq 0 -and -not ([ClamGuard.AppSettings]::Load()).DnsProtectionEnabled) ([string]$r + ' ' + $net.Joined())
+
+    # Las excepciones nunca salen del servicio.
+    $DP::NetworkFactory = [DnsSvcHooks]::Throwing()
+    Set-DnsSettings $true 'cloudflare' '' ''
+    $threw = $false
+    try { $r = $worker.RunOnce() } catch { $threw = $true }
+    Check 'DNS servicio: un error de los adaptadores no sale del servicio' (-not $threw)
+
+    # Estado por adaptador para la interfaz.
+    $net = New-DnsNet
+    $net.Doh = $true
+    $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net)
+    Set-DnsSettings $true 'cloudflare' '' ''
+    [void]$worker.RunOnce()
+    [void]$net.Add('usb', 'Ethernet 4', 'ASIX AX88179 USB 3.0 to Gigabit Ethernet Adapter', $false, [string[]]@('192.168.8.1'), $false)
+    $st = $DP::CurrentStatus()
+    $byId = @{}
+    foreach ($x in $st.Adapters) { $byId[$x.Id] = $x }
+    Check 'DNS estado: activo y un estado por adaptador' ($st.Enabled -and $byId.ContainsKey('wifi') -and $byId.ContainsKey('eth') -and $byId.ContainsKey('usb') -and -not $byId.ContainsKey('hv')) (($st.Adapters | ForEach-Object { $_.Id + '=' + $_.Text }) -join ', ')
+    Check 'DNS estado: con DoH, Protegido (cifrado)' ($byId['wifi'].Text -eq 'Protegido (cifrado)' -and $byId['wifi'].Name -eq 'Wi-Fi')
+    Check 'DNS estado: adaptador aun sin proteger, No disponible' ($byId['usb'].Text -eq 'No disponible')
+    $net.Get('eth').Servers4 = [string[]]@('10.8.0.1')
+    [void]$worker.RunOnce()
+    $net.List.Remove($net.Get('wifi')) | Out-Null
+    $st = $DP::CurrentStatus()
+    $byId = @{}
+    foreach ($x in $st.Adapters) { $byId[$x.Id] = $x }
+    Check 'DNS estado: cambiado por otro programa' ($byId['eth'].Text -eq 'Modificado por otro programa') (($st.Adapters | ForEach-Object { $_.Id + '=' + $_.Text }) -join ', ')
+    Check 'DNS estado: adaptador que ya no esta, No disponible' ($byId['wifi'].Text -eq 'No disponible')
+    Check 'DNS estado: el adaptador nuevo queda protegido tras la comprobacion' ($byId['usb'].Text -eq 'Protegido (cifrado)')
+    $net.Doh = $false
+    Set-DnsSettings $false 'cloudflare' '' ''
+    [void]$worker.RunOnce()
+    $net2 = New-DnsNet
+    $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net2)
+    Set-DnsSettings $true 'cloudflare' '' ''
+    [void]$worker.RunOnce()
+    $st = $DP::CurrentStatus()
+    Check 'DNS estado: sin DoH, Protegido' ((@($st.Adapters | Where-Object { $_.Id -eq 'eth' })[0]).Text -eq 'Protegido')
+    Set-DnsSettings $false 'cloudflare' '' ''
+    [void]$worker.RunOnce()
+    $st = $DP::CurrentStatus()
+    Check 'DNS estado: con la opcion desactivada no hay adaptadores protegidos' (-not $st.Enabled -and $st.Adapters.Count -eq 0)
+    [ClamGuard.L10n]::Load('en')
+    $enOk = ([ClamGuard.L10n]::Tr('Modificado por otro programa') -eq 'Changed by another program') -and ([ClamGuard.L10n]::Tr('Protegido (cifrado)') -eq 'Protected (encrypted)') -and ([ClamGuard.L10n]::Tr('No disponible') -eq 'Unavailable') -and ([ClamGuard.L10n]::Tr('Protegido') -eq 'Protected')
+    [ClamGuard.L10n]::Load('es-ES')
+    Check 'DNS estado: ingles' $enOk
+
+    # Review Focus 4: desinstalar con la opcion activa.
+    $net = New-DnsNet
+    $net.Doh = $true
+    $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net)
+    Set-DnsSettings $true 'adguard' '' ''
+    [void]$worker.RunOnce()
+    Check 'DNS desinstalar: preparado con AdGuard activo' ($net.S4('wifi') -eq '94.140.14.14,94.140.15.15' -and (Test-Path $dnsFile))
+    $rep = New-Object ClamGuard.UninstallReport
+    [ClamGuard.Uninstaller]::RestoreDns($rep, $null)
+    $w = $net.Get('wifi'); $e = $net.Get('eth')
+    Check 'DNS desinstalar: adaptadores restaurados' ($w.Dhcp4 -and $w.Dhcp6 -and $w.Servers4.Length -eq 0 -and -not $e.Dhcp4 -and $net.S4('eth') -eq '192.168.1.1' -and $net.CallsFor('hv') -eq 0) ($net.Joined())
+    Check 'DNS desinstalar: modo DoH restaurado y plantillas anadidas quitadas' ($w.DohMode -eq $null -and ($net.Removed -contains '94.140.14.14')) ($net.Joined())
+    Check 'DNS desinstalar: no queda dns-backup.json' (-not (Test-Path $dnsFile))
+    Check 'DNS desinstalar: la opcion queda desactivada (el servicio no la vuelve a aplicar)' (-not ([ClamGuard.AppSettings]::Load()).DnsProtectionEnabled)
+    Check 'DNS desinstalar: el informe lo anota' (($rep.Done -join '|') -like '*DNS*') (($rep.Done + $rep.Warnings) -join '|')
+    $net.Calls.Clear()
+    [void]$worker.RunOnce()
+    Check 'DNS desinstalar: despues el servicio no vuelve a cambiar el DNS' ($net.Calls.Count -eq 0) ($net.Joined())
+
+    # Desinstalar cuando un adaptador no se puede restaurar: se anota y se sigue.
+    $net = New-DnsNet
+    $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net)
+    Set-DnsSettings $true 'cloudflare' '' ''
+    [void]$worker.RunOnce()
+    $net.ThrowOnServers = '192.168.1.1'
+    $rep = New-Object ClamGuard.UninstallReport
+    [ClamGuard.Uninstaller]::RestoreDns($rep, $null)
+    Check 'DNS desinstalar: un adaptador sin restaurar queda en el informe como aviso' (($rep.Warnings -join '|') -like '*DNS*' -and (Test-Path $dnsFile) -and $net.Get('wifi').Dhcp4) (($rep.Done + $rep.Warnings) -join '|')
+    $net.ThrowOnServers = $null
+    [ClamGuard.DnsPlanner]::Disable($net, [ClamGuard.DnsBackupStore]::Load())
+
+    # Sin copia, desinstalar no toca la red.
+    $net = New-DnsNet
+    $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net)
+    $rep = New-Object ClamGuard.UninstallReport
+    [ClamGuard.Uninstaller]::RestoreDns($rep, $null)
+    Check 'DNS desinstalar: sin copia no se toca ningun adaptador' ($net.Calls.Count -eq 0 -and $net.Flushes -eq 0) ($net.Joined())
+
+    # El gancho se sustituye y Run lo llama antes de quitar el servicio.
+    if ([ClamGuard.ResidentService]::IsAdministrator()) {
+        $net = New-DnsNet
+        $DP::NetworkFactory = [DnsSvcHooks]::Fixed($net)
+        Set-DnsSettings $true 'cloudflare' '' ''
+        [void]$worker.RunOnce()
+        [DnsSvcHooks]::Order.Clear()
+        $DP::UninstallHook = [DnsSvcHooks]::Recording($dnsOldHook)
+        $opt = New-Object ClamGuard.UninstallOptions
+        $opt.RemoveService = $true; $opt.RemoveEngine = $false; $opt.RemoveData = $false; $opt.RemoveQuarantine = $false; $opt.RemoveAppFiles = $false
+        $rep = [ClamGuard.Uninstaller]::Run($opt, [ClamGuard.AppSettings]::Load(), $null, [Threading.CancellationToken]::None, $null)
+        Check 'DNS desinstalar: Run llama al gancho DNS y restaura' (([DnsSvcHooks]::Order -contains 'dns') -and $net.Get('wifi').Dhcp4 -and -not (Test-Path $dnsFile)) (($rep.Done + $rep.Warnings + $rep.Errors) -join '|')
+        Check 'DNS desinstalar: el DNS va antes que el servicio en el informe' ((@($rep.Done)[0] -like '*DNS*')) (($rep.Done + $rep.Warnings) -join '|')
+    }
+} catch {
+    Check 'DNS servicio: las pruebas se ejecutan sin errores' $false ($_.Exception.Message + ' ' + $_.InvocationInfo.PositionMessage)
+} finally {
+    try {
+        if ($dnsOldFactory -ne $null) { [ClamGuard.DnsProtection]::NetworkFactory = $dnsOldFactory }
+        if ($dnsOldSink -ne $null) { [ClamGuard.DnsProtection]::EventSink = $dnsOldSink }
+        if ($dnsOldHook -ne $null) { [ClamGuard.DnsProtection]::UninstallHook = $dnsOldHook }
+    } catch { }
+    if ($dnsSjBackup -ne $null) { [IO.File]::WriteAllText($dnsSj, $dnsSjBackup) }
+    $dnsLeft = Join-Path $env:CLAMGUARD_DATA 'dns-backup.json'
+    if (Test-Path $dnsLeft) { Remove-Item -Force $dnsLeft -ErrorAction SilentlyContinue }
+}
+
 Write-Host ''
 Write-Host ("Resultado: {0} correctas, {1} fallidas" -f $script:passed, $script:failures)
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

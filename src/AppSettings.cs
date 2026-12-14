@@ -55,6 +55,14 @@ namespace ClamGuard
         [DataMember(Order = 27)] public bool MonitorExtendedPaths;
         /// <summary>Analizar los programas al arrancar (requiere la protección al acceder). Si falta: true.</summary>
         [DataMember(Order = 28)] public bool ScanOnProcessStart;
+        /// <summary>Protección DNS (la aplica el servicio). Desactivada por defecto.</summary>
+        [DataMember(Order = 29)] public bool DnsProtectionEnabled;
+        /// <summary>«cloudflare», «adguard» o «custom».</summary>
+        [DataMember(Order = 30)] public string DnsProvider;
+        /// <summary>Personalizado: 1 o 2 IPv4 (separadas por comas).</summary>
+        [DataMember(Order = 31)] public string DnsCustomV4;
+        /// <summary>Personalizado: IPv6 opcionales.</summary>
+        [DataMember(Order = 32)] public string DnsCustomV6;
 
         public const int CurrentSettingsVersion = 3;
 
@@ -86,6 +94,10 @@ namespace ClamGuard
             AntiRansomwareEnabled = true;
             MonitorExtendedPaths = true;
             ScanOnProcessStart = true;
+            DnsProtectionEnabled = false;
+            DnsProvider = "cloudflare";
+            DnsCustomV4 = "";
+            DnsCustomV6 = "";
         }
 
         [OnDeserializing]
@@ -153,6 +165,11 @@ namespace ClamGuard
             ExcludedPaths = ExcludedPaths == null ? new List<string>() : CleanPathList(ExcludedPaths);
             ExcludedExtensions = CleanExtensions(ExcludedExtensions);
             ExtraSignatureUrls = CleanUrls(ExtraSignatureUrls);
+            DnsProvider = (DnsProvider ?? string.Empty).Trim().ToLowerInvariant();
+            if (DnsProvider != "cloudflare" && DnsProvider != "adguard" && DnsProvider != "custom")
+                DnsProvider = "cloudflare";
+            DnsCustomV4 = (DnsCustomV4 ?? string.Empty).Trim();
+            DnsCustomV6 = (DnsCustomV6 ?? string.Empty).Trim();
             if (!string.Equals(QuarantineAction, "delete", StringComparison.OrdinalIgnoreCase))
                 QuarantineAction = "quarantine";
             else

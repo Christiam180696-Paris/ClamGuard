@@ -26,6 +26,8 @@ namespace ClamGuard
         private UpdaterLoop _updater;
         private ScheduledScanLoop _scheduled;
         private StartupMonitor _startup;
+        // Protección DNS: al arrancar, cada 5 min, al cambiar la red y al cambiar los ajustes.
+        private DnsServiceWorker _dns;
         // Análisis de los programas al arrancar (lo crea y lo para el supervisor).
         private readonly object _processStartSync = new object();
         private ProcessStartWatcher _processStart;
@@ -126,6 +128,16 @@ namespace ClamGuard
             _ransomwareRoots.Start();
             _scheduled.Start();
             StartStartupMonitor();
+            try
+            {
+                _dns = new DnsServiceWorker();
+                _dns.Start(_stop.Token);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn("Protección DNS no disponible: " + ex.Message);
+                _dns = null;
+            }
 
             AppLog.Ok("Servicio residente en marcha.");
         }
@@ -423,6 +435,7 @@ namespace ClamGuard
                 bool portChanged = previous == null || fresh.ClamdPort != previous.ClamdPort;
                 lock (_settingsSync) { _settings = fresh; }
                 _settingsWriteUtc = write;
+                if (_dns != null && DnsSettingsChanged(previous, fresh)) _dns.Wake();
                 string confBefore = ReadTextOrEmpty(AppPaths.ClamdConf);
                 ClamAv.WriteConfigs(fresh);
                 bool confChanged = ReadTextOrEmpty(AppPaths.ClamdConf) != confBefore;
@@ -441,6 +454,15 @@ namespace ClamGuard
             }
         }
 
+        private static bool DnsSettingsChanged(AppSettings a, AppSettings b)
+        {
+            if (a == null || b == null) return true;
+            return a.DnsProtectionEnabled != b.DnsProtectionEnabled ||
+                !string.Equals(a.DnsProvider, b.DnsProvider, StringComparison.Ordinal) ||
+                !string.Equals(a.DnsCustomV4, b.DnsCustomV4, StringComparison.Ordinal) ||
+                !string.Equals(a.DnsCustomV6, b.DnsCustomV6, StringComparison.Ordinal);
+        }
+
         protected override void OnStop()
         {
             AppLog.Info("Servicio residente deteniéndose...");
@@ -456,6 +478,8 @@ namespace ClamGuard
                 if (_updater != null) _updater.Stop();
                 if (_scheduled != null) _scheduled.Stop();
                 if (_startup != null) _startup.Stop();
+                // El DNS se queda como está: la protección sigue al volver a arrancar.
+                if (_dns != null) _dns.Stop(TimeSpan.FromSeconds(10));
                 if (_clamd != null) _clamd.Stop();
                 if (_supervisor != null) _supervisor.Join(TimeSpan.FromSeconds(15));
                 // Por si el supervisor lo creó mientras se paraba.
