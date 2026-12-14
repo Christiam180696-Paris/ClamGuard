@@ -1385,5 +1385,20 @@
   "No se pudo restaurar el DNS: ": "Could not restore DNS: ",
   "El DNS elegido no responde en esta red; se ha restaurado el anterior": "The chosen DNS does not respond on this network; the previous one has been restored",
   "No se pudo aplicar el DNS elegido; se ha restaurado el anterior": "The chosen DNS could not be applied; the previous one has been restored",
-  "Las direcciones del DNS personalizado no son válidas; se ha desactivado la protección DNS": "The custom DNS addresses are not valid; DNS protection has been turned off"
+  "Las direcciones del DNS personalizado no son válidas; se ha desactivado la protección DNS": "The custom DNS addresses are not valid; DNS protection has been turned off",
+  "Protección DNS": "DNS protection",
+  "Cambia el DNS de tus adaptadores de red para bloquear sitios peligrosos. El servicio residente lo aplica y lo mantiene.": "Changes the DNS of your network adapters to block dangerous sites. The resident service applies and maintains it.",
+  "Activar la protección DNS": "Turn on DNS protection",
+  "Servidor DNS": "DNS server",
+  "Cloudflare: bloquea malware": "Cloudflare: blocks malware",
+  "AdGuard DNS: bloquea publicidad, rastreadores y malware": "AdGuard DNS: blocks ads, trackers and malware",
+  "Personalizado (por ejemplo, tu Pi-hole)": "Custom (for example, your Pi-hole)",
+  "Direcciones del DNS personalizado": "Custom DNS addresses",
+  "IPv4 (una o dos, separadas por comas) e IPv6 (opcional).": "IPv4 (one or two, separated by commas) and IPv6 (optional).",
+  "En Windows 10 el DNS no va cifrado.": "On Windows 10 DNS is not encrypted.",
+  "Bloquear publicidad puede romper alguna web; si pasa, vuelve a Cloudflare o desactívalo.": "Blocking ads can break some websites; if that happens, go back to Cloudflare or turn it off.",
+  "No tiene efecto si el navegador usa su propio DNS seguro o con una VPN que fuerce el suyo.": "It has no effect if the browser uses its own secure DNS, or with a VPN that forces its own.",
+  "Pendiente: el servicio residente lo aplicará en unos segundos.": "Pending: the resident service will apply it in a few seconds.",
+  "Escribe una o dos direcciones IPv4 válidas, por ejemplo 192.168.1.2.": "Enter one or two valid IPv4 addresses, for example 192.168.1.2.",
+  "Las direcciones IPv6 no son válidas; déjalas vacías o escribe hasta dos.": "The IPv6 addresses are not valid; leave them empty or enter up to two."
 }

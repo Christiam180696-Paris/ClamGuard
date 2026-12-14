@@ -68,6 +68,50 @@ namespace ClamGuard
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
+        // Tarjeta Protección DNS con un estado de adaptadores inventado (no toca la red real).
+        private static int ShootDns(SettingsPage page, Form form, string outDir, string suffix)
+        {
+            Func<DnsStatus> oldSource = SettingsPage.DnsStatusSource;
+            int count = 0;
+            try
+            {
+                SettingsPage.DnsStatusSource = delegate
+                {
+                    DnsStatus status = new DnsStatus();
+                    status.Enabled = true;
+                    DnsAdapterStatus wifi = new DnsAdapterStatus();
+                    wifi.Name = "Wi-Fi";
+                    wifi.State = DnsAdapterState.Protected;
+                    DnsAdapterStatus eth = new DnsAdapterStatus();
+                    eth.Name = "Ethernet";
+                    eth.State = DnsAdapterState.Modified;
+                    status.Adapters.Add(wifi);
+                    status.Adapters.Add(eth);
+                    return status;
+                };
+                page.Discard();
+                page.DnsToggle.Checked = true;
+                page.DnsProviderCombo.SelectedIndex = 1;
+                page.ShowSection(SettingsSection.Dns);
+                Pump(400);
+                Save(form, outDir, "ajustes-dns-" + suffix); count++;
+
+                page.DnsProviderCombo.SelectedIndex = 2;
+                page.DnsV4Box.Text = "abc";
+                page.ShowSection(SettingsSection.Dns);
+                Pump(400);
+                Save(form, outDir, "ajustes-dns-personalizado-" + suffix); count++;
+            }
+            finally
+            {
+                SettingsPage.DnsStatusSource = oldSource;
+                page.Discard();
+                page.ShowSection(SettingsSection.General);
+                Pump(200);
+            }
+            return count;
+        }
+
         private static int Shoot(string outDir, string lang, float scale, bool systemDpi)
         {
             // MainForm carga el idioma de la configuracion.
@@ -120,6 +164,8 @@ namespace ClamGuard
                     Pump(400);
                     Save(form, outDir, "ajustes-" + section.Value + "-" + suffix); saved++;
                 }
+
+                saved += ShootDns(page, form, outDir, suffix);
 
                 // Interruptor de la vigilancia ampliada (Protección avanzada, más abajo).
                 FieldInfo scrollField = typeof(SettingsPage).GetField("_scroll", BindingFlags.Instance | BindingFlags.NonPublic);

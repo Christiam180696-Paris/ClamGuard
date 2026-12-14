@@ -13,6 +13,7 @@ namespace ClamGuard
         General,
         Folders,
         Advanced,
+        Dns,
         Maintenance,
         Updates
     }
@@ -56,6 +57,18 @@ namespace ClamGuard
         private Label _lblEngineInfo;
         private ToggleSwitch _tglOnAccess;
         private ToggleSwitch _tglProcessStart;
+        private ToggleSwitch _tglDns;
+        private ComboBox _cboDnsProvider;
+        private TextBox _txtDnsV4;
+        private TextBox _txtDnsV6;
+        private Label _lblDnsError;
+        private Label _lblDnsStatus;
+        private Label _lblDnsNoteWin10;
+        private Label _lblDnsNoteAdGuard;
+        private Label _lblDnsNoteVpn;
+        private BlockRow _dnsCustomRow;
+        private BlockRow _dnsInfoRow;
+        private bool _dnsCustomShown;
         private ToggleSwitch _tglRemovable;
         private WheelSafeNumericUpDown _numMaxFile;
         private ComboBox _cboAction;
@@ -169,6 +182,7 @@ namespace ClamGuard
             AddCard(SettingsSection.General, BuildGeneralCard());
             AddCard(SettingsSection.Folders, BuildFoldersCard());
             AddCard(SettingsSection.Advanced, BuildAdvancedCard());
+            AddCard(SettingsSection.Dns, BuildDnsCard());
             AddCard(SettingsSection.Maintenance, BuildMaintenanceCard());
             AddCard(SettingsSection.Updates, BuildUpdatesCard());
 
@@ -190,6 +204,158 @@ namespace ClamGuard
 
         // Tambien para pruebas
         public ToggleSwitch ProcessStartToggle { get { return _tglProcessStart; } }
+
+        // Tambien para pruebas
+        public ToggleSwitch DnsToggle { get { return _tglDns; } }
+        public ComboBox DnsProviderCombo { get { return _cboDnsProvider; } }
+        public TextBox DnsV4Box { get { return _txtDnsV4; } }
+        public TextBox DnsV6Box { get { return _txtDnsV6; } }
+        public Label DnsErrorLabel { get { return _lblDnsError; } }
+        public Label DnsStatusLabel { get { return _lblDnsStatus; } }
+        public Label DnsWin10Label { get { return _lblDnsNoteWin10; } }
+        public Label DnsAdGuardNote { get { return _lblDnsNoteAdGuard; } }
+        public Label DnsVpnNote { get { return _lblDnsNoteVpn; } }
+        public bool DnsCustomShown { get { return _dnsCustomShown; } }
+        public bool DnsWin10NoteShown { get { return NoteStack.IsShown(_lblDnsNoteWin10); } }
+        public bool DnsAdGuardNoteShown { get { return NoteStack.IsShown(_lblDnsNoteAdGuard); } }
+
+        /// <summary>Estado por adaptador y si Windows cifra el DNS; las pruebas los sustituyen.</summary>
+        public static Func<DnsStatus> DnsStatusSource = DnsProtection.CurrentStatus;
+        public static Func<bool> DnsEncryptionSupported = DefaultDnsEncryptionSupported;
+
+        private static bool DefaultDnsEncryptionSupported()
+        {
+            try { return RealNetworkConfig.WindowsBuild() >= 22000; }
+            catch { return false; }
+        }
+
+        private static readonly string[] DnsProviderValues = new string[] { "cloudflare", "adguard", "custom" };
+        public const string DnsCloudflareText = "Cloudflare: bloquea malware";
+        public const string DnsAdGuardText = "AdGuard DNS: bloquea publicidad, rastreadores y malware";
+        public const string DnsCustomText = "Personalizado (por ejemplo, tu Pi-hole)";
+        public const string DnsWin10Text = "En Windows 10 el DNS no va cifrado.";
+        public const string DnsAdGuardNoteText = "Bloquear publicidad puede romper alguna web; si pasa, vuelve a Cloudflare o desactívalo.";
+        public const string DnsVpnNoteText = "No tiene efecto si el navegador usa su propio DNS seguro o con una VPN que fuerce el suyo.";
+        public const string DnsPendingText = "Pendiente: el servicio residente lo aplicará en unos segundos.";
+        public const string DnsIpv4ErrorText = "Escribe una o dos direcciones IPv4 válidas, por ejemplo 192.168.1.2.";
+        public const string DnsIpv6ErrorText = "Las direcciones IPv6 no son válidas; déjalas vacías o escribe hasta dos.";
+
+        /// <summary>
+        /// Valida con el mismo analizador que el servicio (sin ceros a la izquierda, cuatro números).
+        /// Devuelve el texto del error, o null si son válidas.
+        /// </summary>
+        public static string ValidateCustomDns(string v4, string v6)
+        {
+            StringBuilder sb = new StringBuilder();
+            if (DnsProviders.Get(DnsProvider.Custom, v4, string.Empty) == null) sb.Append(DnsIpv4ErrorText);
+            if (DnsProviders.Get(DnsProvider.Custom, "1.1.1.1", v6) == null)
+            {
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(DnsIpv6ErrorText);
+            }
+            return sb.Length == 0 ? null : sb.ToString();
+        }
+
+        private SectionCard BuildDnsCard()
+        {
+            SectionCard card = new SectionCard("Protección DNS",
+                "Cambia el DNS de tus adaptadores de red para bloquear sitios peligrosos. El servicio residente lo aplica y lo mantiene.");
+
+            _tglDns = NewToggle();
+            AddRow(card, new SettingRow("Activar la protección DNS", string.Empty, _tglDns));
+
+            _cboDnsProvider = NewCombo(330, DnsCloudflareText, DnsAdGuardText, DnsCustomText);
+            _cboDnsProvider.SelectedIndexChanged += delegate { UpdateDnsVisibility(); };
+            AddRow(card, new SettingRow("Servidor DNS", string.Empty, _cboDnsProvider));
+
+            _txtDnsV4 = new TextBox();
+            _txtDnsV4.Font = Theme.Ui(9f, FontStyle.Regular);
+            _txtDnsV4.TextChanged += OnValueChanged;
+            _txtDnsV4.TextChanged += delegate { UpdateDnsError(false); };
+            _txtDnsV6 = new TextBox();
+            _txtDnsV6.Font = Theme.Ui(9f, FontStyle.Regular);
+            _txtDnsV6.TextChanged += OnValueChanged;
+            _txtDnsV6.TextChanged += delegate { UpdateDnsError(false); };
+            _lblDnsError = NewNote(Theme.Danger);
+            _dnsCustomRow = new BlockRow("Direcciones del DNS personalizado",
+                "IPv4 (una o dos, separadas por comas) e IPv6 (opcional).",
+                new DnsCustomEditor(_txtDnsV4, _txtDnsV6, _lblDnsError, NewUnit("IPv4"), NewUnit("IPv6")));
+            AddRow(card, _dnsCustomRow);
+
+            _lblDnsStatus = NewNote(Theme.TextPrimary);
+            _lblDnsNoteWin10 = NewNote(Theme.TextSecondary);
+            _lblDnsNoteWin10.Text = DnsWin10Text;
+            _lblDnsNoteAdGuard = NewNote(Theme.TextSecondary);
+            _lblDnsNoteAdGuard.Text = DnsAdGuardNoteText;
+            _lblDnsNoteVpn = NewNote(Theme.TextSecondary);
+            _lblDnsNoteVpn.Text = DnsVpnNoteText;
+            _dnsInfoRow = new BlockRow("Estado", string.Empty,
+                new NoteStack(_lblDnsStatus, _lblDnsNoteWin10, _lblDnsNoteAdGuard, _lblDnsNoteVpn));
+            AddRow(card, _dnsInfoRow);
+            return card;
+        }
+
+        private static Label NewNote(Color color)
+        {
+            Label label = new Label();
+            label.AutoSize = false;
+            label.Font = Theme.Ui(8.75f, FontStyle.Regular);
+            label.ForeColor = color;
+            label.BackColor = Theme.Surface;
+            return label;
+        }
+
+        private string SelectedDnsProvider()
+        {
+            int i = _cboDnsProvider.SelectedIndex;
+            return DnsProviderValues[i < 0 || i >= DnsProviderValues.Length ? 0 : i];
+        }
+
+        private void UpdateDnsVisibility()
+        {
+            if (_dnsCustomRow == null || _lblDnsNoteAdGuard == null) return;
+            _dnsCustomShown = _cboDnsProvider.SelectedIndex == 2;
+            _dnsCustomRow.Visible = _dnsCustomShown;
+            NoteStack.SetShown(_lblDnsNoteAdGuard, _cboDnsProvider.SelectedIndex == 1);
+            NoteStack.SetShown(_lblDnsNoteWin10, !DnsEncryptionSupported());
+            UpdateDnsError(false);
+        }
+
+        /// <summary>Muestra el error de las IP personalizadas. Devuelve true si son válidas (o no se usan).</summary>
+        private bool UpdateDnsError(bool force)
+        {
+            if (_lblDnsError == null) return true;
+            string error = null;
+            if (_cboDnsProvider.SelectedIndex == 2) error = ValidateCustomDns(_txtDnsV4.Text, _txtDnsV6.Text);
+            bool valid = error == null;
+            // Al escribir no se avisa con los dos campos vacíos: solo al guardar.
+            if (!force && error != null && _txtDnsV4.Text.Trim().Length == 0 && _txtDnsV6.Text.Trim().Length == 0) error = null;
+            _lblDnsError.Text = error == null ? string.Empty : string.Join("\n", Array.ConvertAll(error.Split('\n'), delegate(string line) { return L10n.Tr(line); }));
+            if (_lblDnsError.Parent != null) _lblDnsError.Parent.PerformLayout();
+            return valid;
+        }
+
+        /// <summary>Línea de estado por adaptador (la lee del servicio; nunca lanza).</summary>
+        private void RefreshDnsStatus()
+        {
+            if (_lblDnsStatus == null) return;
+            StringBuilder sb = new StringBuilder();
+            try
+            {
+                DnsStatus status = DnsStatusSource();
+                if (status != null && status.Adapters != null)
+                {
+                    foreach (DnsAdapterStatus a in status.Adapters)
+                    {
+                        if (sb.Length > 0) sb.Append('\n');
+                        sb.Append(a.Name).Append(": ").Append(L10n.Tr(a.Text));
+                    }
+                }
+                if (sb.Length == 0 && _settings != null && _settings.DnsProtectionEnabled) sb.Append(L10n.Tr(DnsPendingText));
+            }
+            catch { }
+            _lblDnsStatus.Text = sb.ToString();
+        }
 
         /// <summary>El análisis al arrancar solo se puede cambiar con la protección al acceder activa.</summary>
         private void UpdateProcessStartEnabled()
@@ -882,6 +1048,13 @@ namespace ClamGuard
                 _cboLanguage.SelectedIndex = string.Equals(s.Language, L10n.English, StringComparison.OrdinalIgnoreCase) ? 1 : 0;
                 _tglContextMenu.Checked = s.ContextMenuEnabled;
 
+                _tglDns.Checked = s.DnsProtectionEnabled;
+                int dnsIndex = Array.IndexOf(DnsProviderValues, (s.DnsProvider ?? string.Empty).ToLowerInvariant());
+                _cboDnsProvider.SelectedIndex = dnsIndex < 0 ? 0 : dnsIndex;
+                _txtDnsV4.Text = s.DnsCustomV4 ?? string.Empty;
+                _txtDnsV6.Text = s.DnsCustomV6 ?? string.Empty;
+                UpdateDnsVisibility();
+
                 FillList(_lstMonitor, s.MonitorPaths);
                 FillList(_lstQuick, s.QuickScanPaths);
 
@@ -905,6 +1078,7 @@ namespace ClamGuard
                 _loading = false;
             }
             ReloadCustomSignatures();
+            RefreshDnsStatus();
         }
 
         /// <summary>Todos los valores editables en un texto, para saber si hay cambios.</summary>
@@ -922,6 +1096,10 @@ namespace ClamGuard
             add(_numPort.PendingValue);
             add(_cboLanguage.SelectedIndex);
             add(_tglContextMenu.Checked);
+            add(_tglDns.Checked);
+            add(_cboDnsProvider.SelectedIndex);
+            add(_txtDnsV4.Text);
+            add(_txtDnsV6.Text);
             AppendList(sb, _lstMonitor);
             AppendList(sb, _lstQuick);
             add(_tglPua.Checked);
@@ -1055,6 +1233,12 @@ namespace ClamGuard
         /// </summary>
         public override bool TrySave()
         {
+            // Las IP personalizadas se validan antes de tocar nada: si no valen, no se guarda.
+            if (!UpdateDnsError(true))
+            {
+                ShowSection(SettingsSection.Dns);
+                return false;
+            }
             string previousClamDir = _settings.ClamAvDirectory ?? string.Empty;
             string dir = AppPaths.NormalizeDirectory(_txtClamDir.Text);
             if (!string.IsNullOrEmpty(_txtClamDir.Text) && !AppPaths.IsValidClamAvDir(dir, false))
@@ -1128,6 +1312,10 @@ namespace ClamGuard
             _settings.MonitorExtendedPaths = _tglExtendedPaths.Checked;
             _settings.ClamdLowPrivilege = _tglLowPrivilege.Checked;
             _settings.ScanThreads = (int)_numThreads.Value;
+            _settings.DnsProtectionEnabled = _tglDns.Checked;
+            _settings.DnsProvider = SelectedDnsProvider();
+            _settings.DnsCustomV4 = _txtDnsV4.Text.Trim();
+            _settings.DnsCustomV6 = _txtDnsV6.Text.Trim();
             _settings.QuarantineMaxDays = (int)_numQuarantineDays.Value;
             _settings.QuarantineMaxTotalMB = (int)_numQuarantineMB.Value;
 
@@ -1309,6 +1497,98 @@ namespace ClamGuard
                 if (!_showSeparator) return;
                 using (Pen pen = new Pen(Theme.Border))
                     e.Graphics.DrawLine(pen, Px(16), Height - 1, Width - Px(16), Height - 1);
+            }
+        }
+
+        /// <summary>Dos campos de IP con su etiqueta y el error debajo.</summary>
+        private sealed class DnsCustomEditor : Panel
+        {
+            private readonly TextBox _v4;
+            private readonly TextBox _v6;
+            private readonly Label _error;
+            private readonly Label _l4;
+            private readonly Label _l6;
+
+            public DnsCustomEditor(TextBox v4, TextBox v6, Label error, Label l4, Label l6)
+            {
+                BackColor = Theme.Surface;
+                _v4 = v4; _v6 = v6; _error = error; _l4 = l4; _l6 = l6;
+                Controls.Add(_l4); Controls.Add(_v4); Controls.Add(_l6); Controls.Add(_v6); Controls.Add(_error);
+                Height = 60;
+            }
+
+            protected override void OnLayout(LayoutEventArgs levent)
+            {
+                base.OnLayout(levent);
+                int gap = (int)Math.Round(8 * Theme.DpiScale);
+                int labelWidth = Math.Max(_l4.PreferredWidth, _l6.PreferredWidth) + gap;
+                int line = _v4.Height + gap;
+                _l4.SetBounds(0, (_v4.Height - _l4.Height) / 2, labelWidth, _l4.Height);
+                _v4.SetBounds(labelWidth, 0, Math.Max(40, Width - labelWidth), _v4.Height);
+                _l6.SetBounds(0, line + (_v6.Height - _l6.Height) / 2, labelWidth, _l6.Height);
+                _v6.SetBounds(labelWidth, line, Math.Max(40, Width - labelWidth), _v6.Height);
+                int height = line + _v6.Height;
+                if (!string.IsNullOrEmpty(_error.Text))
+                {
+                    int errorHeight = TextRenderer.MeasureText(_error.Text, _error.Font, new Size(Math.Max(40, Width), int.MaxValue),
+                        TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
+                    _error.SetBounds(0, height + gap, Width, errorHeight);
+                    height += gap + errorHeight;
+                }
+                if (Height != height) Height = height;
+            }
+        }
+
+        /// <summary>Etiquetas de texto apiladas a todo el ancho; solo cuentan las visibles y con texto.</summary>
+        private sealed class NoteStack : Panel
+        {
+            private readonly Label[] _labels;
+
+            /// <summary>El indicador va en Tag: Visible es falso en todo si la ventana aún no se ha mostrado.</summary>
+            public static bool IsShown(Label label)
+            {
+                return !(label.Tag is bool) || (bool)label.Tag;
+            }
+
+            public static void SetShown(Label label, bool shown)
+            {
+                label.Tag = shown;
+                label.Visible = shown;
+            }
+
+            public NoteStack(params Label[] labels)
+            {
+                BackColor = Theme.Surface;
+                _labels = labels;
+                for (int i = 0; i < _labels.Length; i++)
+                {
+                    Controls.Add(_labels[i]);
+                    _labels[i].VisibleChanged += delegate { PerformLayout(); };
+                    _labels[i].TextChanged += delegate { PerformLayout(); };
+                }
+                Height = 20;
+            }
+
+            protected override void OnLayout(LayoutEventArgs levent)
+            {
+                base.OnLayout(levent);
+                int gap = (int)Math.Round(6 * Theme.DpiScale);
+                int y = 0;
+                for (int i = 0; i < _labels.Length; i++)
+                {
+                    Label l = _labels[i];
+                    if (!NoteStack.IsShown(l) || string.IsNullOrEmpty(l.Text)) continue;
+                    int h = TextRenderer.MeasureText(l.Text, l.Font, new Size(Math.Max(40, Width), int.MaxValue),
+                        TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
+                    if (y > 0) y += gap;
+                    l.SetBounds(0, y, Width, h);
+                    y += h;
+                }
+                if (Height != y)
+                {
+                    Height = y;
+                    if (Parent != null) Parent.PerformLayout();
+                }
             }
         }
 

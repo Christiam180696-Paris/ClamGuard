@@ -1078,7 +1078,7 @@ $sForm.PerformLayout()
 $cards = @(Get-Descendants $sPage | Where-Object { $_ -is [ClamGuard.SectionCard] })
 $overflow = New-Object System.Collections.ArrayList
 foreach ($card in $cards) { foreach ($o in (Get-CardOverflow $card)) { [void]$overflow.Add($card.Title + ': ' + $o) } }
-Check 'Ajustes: cinco tarjetas' ($cards.Count -eq 5) "tarjetas: $($cards.Count)"
+Check 'Ajustes: seis tarjetas' ($cards.Count -eq 6) "tarjetas: $($cards.Count)"
 Check 'Ajustes: nada se sale de su tarjeta al 150 %' ($cards.Count -gt 0 -and $overflow.Count -eq 0) (($overflow | Select-Object -First 3) -join ' / ')
 # La ultima fila no tapa la esquina redondeada inferior de la tarjeta.
 $squareCorners = New-Object System.Collections.ArrayList
@@ -8187,6 +8187,120 @@ public class DnsActiveOnlyNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplate
     if ($dnsSjBackup -ne $null) { [IO.File]::WriteAllText($dnsSj, $dnsSjBackup) }
     $dnsLeft = Join-Path $env:CLAMGUARD_DATA 'dns-backup.json'
     if (Test-Path $dnsLeft) { Remove-Item -Force $dnsLeft -ErrorAction SilentlyContinue }
+}
+
+Section 'Proteccion: Ajustes, tarjeta Proteccion DNS'
+$dnsUiSj = Join-Path $env:CLAMGUARD_DATA 'settings.json'
+$dnsUiBackup = [IO.File]::ReadAllText($dnsUiSj)
+$dnsUiOldStatus = [ClamGuard.SettingsPage]::DnsStatusSource
+$dnsUiOldEnc = [ClamGuard.SettingsPage]::DnsEncryptionSupported
+try {
+    $SP = [ClamGuard.SettingsPage]
+    $SP::DnsEncryptionSupported = [Func[bool]]{ $false }
+    $SP::DnsStatusSource = [Func[ClamGuard.DnsStatus]]{
+        $st = New-Object ClamGuard.DnsStatus
+        $st.Enabled = $true
+        $a = New-Object ClamGuard.DnsAdapterStatus
+        $a.Id = 'w'; $a.Name = 'Wi-Fi'; $a.State = [ClamGuard.DnsAdapterState]::Protected
+        $b = New-Object ClamGuard.DnsAdapterStatus
+        $b.Id = 'e'; $b.Name = 'Ethernet'; $b.State = [ClamGuard.DnsAdapterState]::Modified
+        $st.Adapters.Add($a); $st.Adapters.Add($b)
+        return $st
+    }
+    $cgSettings = [ClamGuard.AppSettings]::Load()
+    $cgSettings.DnsProtectionEnabled = $false
+    $cgSettings.DnsProvider = 'cloudflare'
+    $cgSettings.DnsCustomV4 = ''
+    $cgSettings.DnsCustomV6 = ''
+    $cgSettings.Save()
+    $pairD = New-SettingsTestPage
+    $dForm = $pairD[0]; $dPage = $pairD[1]
+    $askCount = 0
+    $dPage.Ask = { param($t, $c, $b, $i) $script:dnsAsk++; [System.Windows.Forms.DialogResult]::OK }
+    $script:dnsAsk = 0
+    Check 'DNS Ajustes: por defecto desactivado y con Cloudflare' (-not $dPage.DnsToggle.Checked -and $dPage.DnsProviderCombo.SelectedIndex -eq 0)
+    $items = @($dPage.DnsProviderCombo.Items | ForEach-Object { [string]$_ })
+    Check 'DNS Ajustes: los tres proveedores con su texto' (($items -join '|') -eq 'Cloudflare: bloquea malware|AdGuard DNS: bloquea publicidad, rastreadores y malware|Personalizado (por ejemplo, tu Pi-hole)') ($items -join '|')
+    Check 'DNS Ajustes: sin Personalizado no se ven los campos de IP' (-not $dPage.DnsCustomShown)
+    Check 'DNS Ajustes: la nota de AdGuard no se ve con Cloudflare' (-not $dPage.DnsAdGuardNoteShown)
+    Check 'DNS Ajustes: nota de Windows 10 visible si no hay DNS cifrado' ($dPage.DnsWin10NoteShown -and $dPage.DnsWin10Label.Text -eq 'En Windows 10 el DNS no va cifrado.')
+    Check 'DNS Ajustes: nota de navegador y VPN' ($dPage.DnsVpnNote.Text -eq 'No tiene efecto si el navegador usa su propio DNS seguro o con una VPN que fuerce el suyo.')
+    $st = $dPage.DnsStatusLabel.Text -split "`n"
+    Check 'DNS Ajustes: una linea de estado por adaptador' ($st.Count -eq 2 -and $st[0] -eq 'Wi-Fi: Protegido' -and $st[1] -eq 'Ethernet: Modificado por otro programa') ($dPage.DnsStatusLabel.Text)
+
+    $dPage.DnsProviderCombo.SelectedIndex = 1
+    Check 'DNS Ajustes: la nota de AdGuard solo se ve con AdGuard' ($dPage.DnsAdGuardNoteShown -and $dPage.DnsAdGuardNote.Text.StartsWith('Bloquear publicidad puede romper alguna web; si pasa, vuelve a Cloudflare o des'))
+    Check 'DNS Ajustes: cambiar el proveedor marca cambios' ($dPage.IsDirty)
+    $dPage.DnsToggle.Toggle()
+    $okSave = $dPage.TrySave()
+    $disk = [ClamGuard.AppSettings]::Load()
+    Check 'DNS Ajustes: guardar con AdGuard guarda adguard y el interruptor' ($okSave -and $disk.DnsProvider -eq 'adguard' -and $disk.DnsProtectionEnabled) ("save=$okSave prov=$($disk.DnsProvider)")
+    Check 'DNS Ajustes: tras guardar la nota de AdGuard sigue visible' ($dPage.DnsAdGuardNoteShown -and -not $dPage.DnsCustomShown)
+    $dPage.DnsProviderCombo.SelectedIndex = 0
+    Check 'DNS Ajustes: la nota de AdGuard desaparece con Cloudflare' (-not $dPage.DnsAdGuardNoteShown)
+
+    # Personalizado con IP no validas: no se guarda.
+    $dPage.DnsProviderCombo.SelectedIndex = 2
+    Check 'DNS Ajustes: Personalizado muestra los campos de IP' ($dPage.DnsCustomShown -and -not $dPage.DnsAdGuardNoteShown)
+    foreach ($bad in @('abc', '010.1.1.1', '1.1.1', '1.2.3.4.5', '1.1.1.1 2.2.2.2 3.3.3.3', '2001:db8::1')) {
+        $dPage.DnsV4Box.Text = $bad
+        $dPage.DnsV6Box.Text = ''
+        $saveBad = $dPage.TrySave()
+        $diskBad = [ClamGuard.AppSettings]::Load()
+        Check ("DNS Ajustes: IPv4 invalida '$bad' no se guarda y muestra el error") (-not $saveBad -and $diskBad.DnsProvider -eq 'adguard' -and $dPage.DnsErrorLabel.Text -like 'Escribe una o dos direcciones IPv4*') ("save=$saveBad err=$($dPage.DnsErrorLabel.Text)")
+    }
+    $dPage.DnsV4Box.Text = '192.168.1.2'
+    $dPage.DnsV6Box.Text = 'zzz'
+    $saveBad6 = $dPage.TrySave()
+    Check 'DNS Ajustes: IPv6 invalida no se guarda y muestra su error' (-not $saveBad6 -and $dPage.DnsErrorLabel.Text -like '*IPv6*' -and $dPage.DnsErrorLabel.Text -notlike 'Escribe una o dos*') ($dPage.DnsErrorLabel.Text)
+    Check 'DNS Ajustes: no se pregunto nada al usuario' ($script:dnsAsk -eq 0)
+    $dPage.DnsV4Box.Text = '192.168.1.2, 192.168.1.3'
+    $dPage.DnsV6Box.Text = '2001:db8::1'
+    Check 'DNS Ajustes: con IP validas el error desaparece' ($dPage.DnsErrorLabel.Text -eq '')
+    $saveOk = $dPage.TrySave()
+    $diskOk = [ClamGuard.AppSettings]::Load()
+    Check 'DNS Ajustes: guardar Personalizado con IP validas' ($saveOk -and $diskOk.DnsProvider -eq 'custom' -and $diskOk.DnsCustomV4 -eq '192.168.1.2, 192.168.1.3' -and $diskOk.DnsCustomV6 -eq '2001:db8::1') ("prov=$($diskOk.DnsProvider) v4=$($diskOk.DnsCustomV4)")
+    $dPage.DnsToggle.Toggle()
+    $null = $dPage.TrySave()
+    Check 'DNS Ajustes: se puede desactivar' (-not ([ClamGuard.AppSettings]::Load()).DnsProtectionEnabled)
+    $dForm.Dispose()
+
+    # Pagina nueva: carga lo guardado; con DNS cifrado no sale la nota de Windows 10.
+    $SP::DnsEncryptionSupported = [Func[bool]]{ $true }
+    $pairD = New-SettingsTestPage
+    $dForm = $pairD[0]; $dPage = $pairD[1]
+    Check 'DNS Ajustes: la pagina carga Personalizado y sus IP' ($dPage.DnsProviderCombo.SelectedIndex -eq 2 -and $dPage.DnsV4Box.Text -eq '192.168.1.2, 192.168.1.3' -and $dPage.DnsCustomShown)
+    Check 'DNS Ajustes: sin Windows 10 la nota del cifrado no sale' (-not $dPage.DnsWin10NoteShown)
+    $dForm.Dispose()
+
+    # Ingles.
+    $SP::DnsEncryptionSupported = [Func[bool]]{ $false }
+    $cgSettings = [ClamGuard.AppSettings]::Load()
+    $cgSettings.DnsProtectionEnabled = $true
+    $cgSettings.DnsProvider = 'adguard'
+    $cgSettings.Save()
+    [ClamGuard.L10n]::Load('en')
+    $pairD = New-SettingsTestPage
+    $dForm = $pairD[0]; $dPage = $pairD[1]
+    foreach ($c in (Get-Descendants $dPage)) { $null = $c.Handle }
+    [ClamGuard.L10n]::Apply($dPage)
+    $enItems = @($dPage.DnsProviderCombo.Items | ForEach-Object { [string]$_ })
+    Check 'DNS Ajustes (en): proveedores traducidos' (($enItems -join '|') -eq 'Cloudflare: blocks malware|AdGuard DNS: blocks ads, trackers and malware|Custom (for example, your Pi-hole)') ($enItems -join '|')
+    Check 'DNS Ajustes (en): notas traducidas' ($dPage.DnsWin10Label.Text -eq 'On Windows 10 DNS is not encrypted.' -and $dPage.DnsAdGuardNote.Text -like 'Blocking ads can break some websites*' -and $dPage.DnsVpnNote.Text -like 'It has no effect if the browser*') ($dPage.DnsAdGuardNote.Text)
+    Check 'DNS Ajustes (en): estado por adaptador traducido' ($dPage.DnsStatusLabel.Text -eq ("Wi-Fi: Protected`nEthernet: Changed by another program")) ($dPage.DnsStatusLabel.Text)
+    $dPage.DnsProviderCombo.SelectedIndex = 2
+    $dPage.DnsV4Box.Text = 'abc'
+    $null = $dPage.TrySave()
+    Check 'DNS Ajustes (en): error de IP traducido' ($dPage.DnsErrorLabel.Text -like 'Enter one or two valid IPv4 addresses*') ($dPage.DnsErrorLabel.Text)
+    $dForm.Dispose()
+    [ClamGuard.L10n]::Load('es-ES')
+} catch {
+    Check 'DNS Ajustes: las pruebas se ejecutan sin errores' $false ($_.Exception.Message + ' ' + $_.InvocationInfo.PositionMessage)
+} finally {
+    try { [ClamGuard.L10n]::Load('es-ES') } catch { }
+    $SP::DnsStatusSource = $dnsUiOldStatus
+    $SP::DnsEncryptionSupported = $dnsUiOldEnc
+    [IO.File]::WriteAllText($dnsUiSj, $dnsUiBackup)
 }
 
 Write-Host ''
