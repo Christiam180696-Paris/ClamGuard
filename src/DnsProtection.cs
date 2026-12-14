@@ -71,9 +71,17 @@ namespace ClamGuard
                 if (s.Length == 0) continue;
                 IPAddress ip;
                 if (!IPAddress.TryParse(s, out ip) || ip.AddressFamily != family) return null;
-                // IPAddress.TryParse acepta «1» como 0.0.0.1: se exigen los cuatro números.
-                if (family == AddressFamily.InterNetwork && s.Split('.').Length != 4) return null;
-                result.Add(s);
+                if (family == AddressFamily.InterNetwork)
+                {
+                    // IPAddress.TryParse acepta «1» como 0.0.0.1: se exigen los cuatro números.
+                    string[] parts = s.Split('.');
+                    if (parts.Length != 4) return null;
+                    // .NET Framework lee «010» como octal: los ceros a la izquierda no se admiten.
+                    foreach (string part in parts)
+                        if (part.Length > 1 && part[0] == '0') return null;
+                }
+                // Forma canónica, la misma que devuelve Windows.
+                result.Add(ip.ToString());
             }
             return result.ToArray();
         }
@@ -381,9 +389,9 @@ namespace ClamGuard
                         foreach (AdapterDns a in fresh)
                         {
                             DnsBackupEntry e = backup.Find(a.Id);
-                            TryRestore(net, e);
-                            e.Modified = true;
-                            e.DohApplied = false;
+                            // Si no se pudo restaurar, la copia se conserva sin marcar para que
+                            // Disable (o la desinstalación) lo restaure después.
+                            if (TryRestore(net, e)) e.Modified = true;
                         }
                         AppLog.Warn("El DNS elegido no responde en la red de un adaptador nuevo; se ha dejado como estaba.");
                     }
@@ -507,8 +515,22 @@ namespace ClamGuard
             y = y ?? new string[0];
             if (x.Length != y.Length) return false;
             foreach (string s in x)
-                if (!ContainsIgnoreCase(y, s)) return false;
+            {
+                bool found = false;
+                foreach (string t in y)
+                    if (SameAddress(s, t)) { found = true; break; }
+                if (!found) return false;
+            }
             return true;
+        }
+
+        // Compara como direcciones IP; si alguna no se puede leer, como texto.
+        private static bool SameAddress(string a, string b)
+        {
+            IPAddress x, y;
+            if (a != null && b != null && IPAddress.TryParse(a.Trim(), out x) && IPAddress.TryParse(b.Trim(), out y))
+                return x.Equals(y);
+            return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool ContainsIgnoreCase(IEnumerable<string> list, string value)

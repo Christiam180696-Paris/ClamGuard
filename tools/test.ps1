@@ -7618,6 +7618,7 @@ public class DnsFakeNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
     public bool Healthy = true;
     public bool Doh;
     public string ThrowOn;
+    public string ThrowOnServers;
     public int Flushes;
 
     public ClamGuard.AdapterDns Add(string id, string name, string description, bool dhcp, string[] servers4, bool hasV6)
@@ -7663,9 +7664,17 @@ public class DnsFakeNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
     {
         Calls.Add("dns:" + id + ":" + (v4 == null ? "-" : string.Join(",", v4)) + ":" + (v6 == null ? "-" : string.Join(",", v6)));
         if (id == ThrowOn) throw new InvalidOperationException("adaptador ocupado");
+        if (v4 != null && ThrowOnServers != null && string.Join(",", v4) == ThrowOnServers) throw new InvalidOperationException("adaptador ocupado al restaurar");
         ClamGuard.AdapterDns a = Get(id);
-        if (v4 != null) { a.Dhcp4 = false; a.Servers4 = (string[])v4.Clone(); }
-        if (v6 != null) { a.Dhcp6 = false; a.Servers6 = (string[])v6.Clone(); }
+        if (v4 != null) { a.Dhcp4 = false; a.Servers4 = Canon(v4); }
+        if (v6 != null) { a.Dhcp6 = false; a.Servers6 = Canon(v6); }
+    }
+    // Windows guarda y devuelve las direcciones en forma canonica.
+    public static string[] Canon(string[] list)
+    {
+        string[] r = new string[list.Length];
+        for (int i = 0; i < list.Length; i++) r[i] = System.Net.IPAddress.Parse(list[i]).ToString();
+        return r;
     }
     public void SetDhcp(string id)
     {
@@ -7851,6 +7860,39 @@ public class DnsFakeNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
     [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
     Check 'DNS: y no se reintenta cada 5 min' ($net.CallsFor('usb') -eq 0) ($net.Joined())
     [ClamGuard.DnsPlanner]::Disable($net, $bk)
+
+    # Fix 1 (I1): direcciones de Personalizado en forma canonica y comparadas como IP.
+    $pi = [ClamGuard.DnsProviders]::Get($cu, '192.168.1.53', 'FD00:0:0:0::0053')
+    Check 'DNS: Personalizado guarda la IPv6 en forma canonica' ($pi -ne $null -and (($pi.V6 -join ',') -eq 'fd00::53')) (($pi.V6) -join ',')
+    Check 'DNS: Personalizado con ceros a la izquierda en IPv4 no es valido' ($null -eq [ClamGuard.DnsProviders]::Get($cu, '192.168.001.053', ''))
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    [void][ClamGuard.DnsPlanner]::Enable($net, $cu, '192.168.1.53', 'FD00:0:0:0::0053', $bk)
+    [ClamGuard.DnsPlanner]::Reconcile($net, $cu, '192.168.1.53', 'FD00:0:0:0::0053', $bk)
+    Check 'DNS: Reconcile no marca Modified una IPv6 de Personalizado escrita sin abreviar' (-not $bk.Find('wifi').Modified -and -not $bk.Find('eth').Modified) ($net.S6('wifi'))
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    $net.Get('wifi').Servers6 = [string[]]@('2606:4700:4700:0::1112', '2606:4700:4700::1002')
+    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    Check 'DNS: Reconcile compara las direcciones como IP, no como texto' (-not $bk.Find('wifi').Modified)
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+
+    # Fix 1 (I2): adaptador nuevo sin respuesta cuya restauracion falla.
+    $net = New-DnsNet
+    $bk = New-Object ClamGuard.DnsBackup
+    [void][ClamGuard.DnsPlanner]::Enable($net, $cf, '', '', $bk)
+    [void]$net.Add('usb', 'Ethernet 4', 'ASIX AX88179 USB 3.0 to Gigabit Ethernet Adapter', $false, [string[]]@('192.168.8.1'), $false)
+    $net.Healthy = $false
+    $net.ThrowOnServers = '192.168.8.1'
+    [ClamGuard.DnsPlanner]::Reconcile($net, $cf, '', '', $bk)
+    Check 'DNS: si no se pudo restaurar el adaptador nuevo, no se marca Modified y se conserva su copia' ($bk.Find('usb') -ne $null -and -not $bk.Find('usb').Modified -and (($bk.Find('usb').Previous.Servers4 -join ',') -eq '192.168.8.1')) ($net.Joined())
+    Check 'DNS: esa copia sigue en dns-backup.json' ([ClamGuard.DnsBackupStore]::Load().Find('usb') -ne $null)
+    $net.ThrowOnServers = $null
+    $net.Healthy = $true
+    [ClamGuard.DnsPlanner]::Disable($net, $bk)
+    Check 'DNS: Disable restaura despues el adaptador nuevo' ($net.S4('usb') -eq '192.168.8.1' -and $bk.Entries.Count -eq 0) ($net.Joined())
 
     # Personalizado no valido: no cambia nada.
     $net = New-DnsNet
