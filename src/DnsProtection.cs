@@ -691,7 +691,10 @@ namespace ClamGuard
 
                     if (backup.Entries.Count == 0 || !string.Equals(backup.AppliedKey, key, StringComparison.Ordinal))
                     {
-                        DnsResult r = DnsPlanner.Enable(NetworkFactory(false), p, settings.DnsCustomV4, settings.DnsCustomV6, backup);
+                        // Con copia (cambio de proveedor), también los adaptadores desconectados ya
+                        // protegidos: si no, se quedarían con el proveedor anterior y, si falla la
+                        // comprobación, RestoreAll descartaría su copia sin restaurarlos.
+                        DnsResult r = DnsPlanner.Enable(NetworkFactory(!IsEmpty(backup)), p, settings.DnsCustomV4, settings.DnsCustomV6, backup);
                         if (r == DnsResult.Applied)
                         {
                             backup.AppliedKey = key;

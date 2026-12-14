@@ -7929,10 +7929,35 @@ public static class DnsSvcHooks
         return delegate (bool includeInactive) { throw new InvalidOperationException("WMI no disponible"); };
     }
     public static Action<string> Sink() { return delegate (string m) { Events.Add(m); }; }
+    // Como RealNetworkConfig: sin includeInactive no aparecen los adaptadores desconectados.
+    public static Func<bool, ClamGuard.INetworkConfig> WithInactive(ClamGuard.INetworkConfig n, HashSet<string> inactive)
+    {
+        return delegate (bool includeInactive) { return includeInactive ? n : new DnsActiveOnlyNet(n, inactive); };
+    }
     public static Action<ClamGuard.INetworkConfig> Recording(Action<ClamGuard.INetworkConfig> inner)
     {
         return delegate (ClamGuard.INetworkConfig n) { Order.Add("dns"); inner(n); };
     }
+}
+public class DnsActiveOnlyNet : ClamGuard.INetworkConfig, ClamGuard.IDohTemplates
+{
+    private readonly ClamGuard.INetworkConfig _n;
+    private readonly HashSet<string> _inactive;
+    public DnsActiveOnlyNet(ClamGuard.INetworkConfig n, HashSet<string> inactive) { _n = n; _inactive = inactive; }
+    public IList<ClamGuard.AdapterDns> Adapters()
+    {
+        List<ClamGuard.AdapterDns> r = new List<ClamGuard.AdapterDns>();
+        foreach (ClamGuard.AdapterDns a in _n.Adapters()) if (!_inactive.Contains(a.Id)) r.Add(a);
+        return r;
+    }
+    public void SetDns(string id, string[] v4, string[] v6) { _n.SetDns(id, v4, v6); }
+    public void SetDhcp(string id) { _n.SetDhcp(id); }
+    public void SetDoh(string id, string template, string mode) { _n.SetDoh(id, template, mode); }
+    public bool Resolves(string host) { return _n.Resolves(host); }
+    public void FlushCache() { _n.FlushCache(); }
+    public bool SupportsDoh { get { return _n.SupportsDoh; } }
+    public bool HasDohTemplate(string server) { ClamGuard.IDohTemplates t = _n as ClamGuard.IDohTemplates; return t != null && t.HasDohTemplate(server); }
+    public void RemoveDohTemplate(string server) { ClamGuard.IDohTemplates t = _n as ClamGuard.IDohTemplates; if (t != null) t.RemoveDohTemplate(server); }
 }
 "@
     $DP = [ClamGuard.DnsProtection]
@@ -8018,6 +8043,39 @@ public static class DnsSvcHooks
     Set-DnsSettings $true 'custom' '999.1.1.1' ''
     $r = $worker.RunOnce()
     Check 'DNS servicio: Personalizado no valido apaga la opcion sin tocar adaptadores' ($r -eq [ClamGuard.DnsResult]::InvalidProvider -and $net.Calls.Count -eq 0 -and -not ([ClamGuard.AppSettings]::Load()).DnsProtectionEnabled) ([string]$r + ' ' + $net.Joined())
+
+    # Fix 1 (I1): cambio de proveedor con un adaptador protegido y desconectado.
+    $net = New-DnsNet
+    $inactive = New-Object 'System.Collections.Generic.HashSet[string]'
+    $DP::NetworkFactory = [DnsSvcHooks]::WithInactive($net, $inactive)
+    Set-DnsSettings $true 'cloudflare' '' ''
+    [void]$worker.RunOnce()
+    [void]$inactive.Add('eth')
+    Set-DnsSettings $true 'adguard' '' ''
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: al cambiar de proveedor el adaptador desconectado tambien pasa a AdGuard' ($r -eq [ClamGuard.DnsResult]::Applied -and $net.S4('eth') -eq '94.140.14.14,94.140.15.15') ([string]$r + ' ' + $net.Joined())
+    [void]$inactive.Remove('eth')
+    [void]$worker.RunOnce()
+    Check 'DNS servicio: al reconectarse no queda Modified' (-not ([ClamGuard.DnsBackupStore]::Load().Find('eth').Modified))
+    Set-DnsSettings $false 'adguard' '' ''
+    [void]$worker.RunOnce()
+    Check 'DNS servicio: y al desactivar vuelve a 192.168.1.1' ($net.S4('eth') -eq '192.168.1.1' -and -not (Test-Path $dnsFile)) ($net.Joined())
+    $net = New-DnsNet
+    $inactive = New-Object 'System.Collections.Generic.HashSet[string]'
+    $DP::NetworkFactory = [DnsSvcHooks]::WithInactive($net, $inactive)
+    Set-DnsSettings $true 'cloudflare' '' ''
+    [void]$worker.RunOnce()
+    [void]$inactive.Add('eth')
+    $net.Healthy = $false
+    Set-DnsSettings $true 'adguard' '' ''
+    $r = $worker.RunOnce()
+    Check 'DNS servicio: si el cambio de proveedor falla, el adaptador desconectado se restaura' ($r -eq [ClamGuard.DnsResult]::HealthFailed -and $net.S4('eth') -eq '192.168.1.1' -and $net.Get('wifi').Dhcp4 -and -not (Test-Path $dnsFile)) ([string]$r + ' ' + $net.Joined())
+
+    # Textos del usuario en ingles.
+    [ClamGuard.L10n]::Load('en')
+    $evEn = ([ClamGuard.L10n]::Tr($DP::HealthFailedEvent) -ne $DP::HealthFailedEvent) -and ([ClamGuard.L10n]::Tr($DP::FailedEvent) -ne $DP::FailedEvent) -and ([ClamGuard.L10n]::Tr($DP::InvalidEvent) -ne $DP::InvalidEvent) -and -not ([ClamGuard.L10n]::Tr($DP::HealthFailedEvent) -match '[\u00e1\u00e9\u00ed\u00f3\u00fa]| el | en ')
+    [ClamGuard.L10n]::Load('es-ES')
+    Check 'DNS servicio: los avisos al usuario tienen traduccion al ingles' $evEn
 
     # Las excepciones nunca salen del servicio.
     $DP::NetworkFactory = [DnsSvcHooks]::Throwing()

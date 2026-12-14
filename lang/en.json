@@ -1382,5 +1382,8 @@
   "DNS de los adaptadores restaurado.": "Network adapter DNS restored.",
   "No se pudo restaurar el DNS de: ": "Could not restore the DNS of: ",
   ". Revísalo en la configuración de red de Windows.": ". Check it in the Windows network settings.",
-  "No se pudo restaurar el DNS: ": "Could not restore DNS: "
+  "No se pudo restaurar el DNS: ": "Could not restore DNS: ",
+  "El DNS elegido no responde en esta red; se ha restaurado el anterior": "The chosen DNS does not respond on this network; the previous one has been restored",
+  "No se pudo aplicar el DNS elegido; se ha restaurado el anterior": "The chosen DNS could not be applied; the previous one has been restored",
+  "Las direcciones del DNS personalizado no son válidas; se ha desactivado la protección DNS": "The custom DNS addresses are not valid; DNS protection has been turned off"
 }
