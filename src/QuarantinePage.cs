@@ -519,8 +519,10 @@ namespace ClamGuard
                 AskUser("Selecciona un archivo de la lista.", Caption, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
+            bool programFiles = SecureFs.IsProgramFilesLocation(entry.OriginalPath);
             DialogResult confirm = AskUser(
                 "Se restaurará el archivo a:\n" + entry.OriginalPath + "\n\n" +
+                (programFiles ? "Está en Archivos de programa: solo se restaurará si tiene una firma digital válida.\n\n" : string.Empty) +
                 "Si se trata de un falso positivo, quizá debas excluirlo del análisis. ¿Continuar?",
                 "Restaurar archivo", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (confirm != DialogResult.Yes) return;
@@ -538,14 +540,14 @@ namespace ClamGuard
             SetWorking(true);
             try
             {
-                ok = await Task.Run(delegate { return QuarantineStore.Restore(entry, false, out error); });
+                ok = await Task.Run(delegate { return QuarantineStore.Restore(entry, false, programFiles, out error); });
                 if (IsDisposed) return;
                 if (!ok && error != null && error.IndexOf("Ya existe", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     DialogResult overwrite = AskUser("Ya existe un archivo en la ruta original. ¿Sobrescribirlo?",
                         "Restaurar archivo", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                     if (overwrite == DialogResult.Yes)
-                        ok = await Task.Run(delegate { return QuarantineStore.Restore(entry, true, out error); });
+                        ok = await Task.Run(delegate { return QuarantineStore.Restore(entry, true, programFiles, out error); });
                 }
             }
             catch (Exception ex)

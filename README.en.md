@@ -183,13 +183,16 @@ scan, turn the resident on or off, and exit.
 When a threat is detected, ClamGuard shows a dialog to **Quarantine** or
 **Delete** the file. In **Settings → General** you choose what the resident does
 on its own (**Quarantine (recommended)** or **Delete permanently**). Heuristic
-and PUA detections are never deleted automatically: they are only quarantined.
+and PUA detections are never deleted automatically: they are only quarantined
+and, if the file has a **valid digital signature**, you are only warned (once)
+and the file stays in place.
 Before quarantining or deleting, the file's process is stopped (see
 [Process termination](#process-termination)).
 
 - The **quarantine** keeps an encrypted copy that cannot run and lets you restore
   it if it is a false positive. When restoring you can **mark the file as safe**
-  so it is not detected again.
+  so it is not detected again. In Program Files, only files with a valid digital
+  signature are restored.
 - The **Threat history** lists every detection, quarantine and deletion, with
   export to **CSV** or **HTML** and an optional VirusTotal hash lookup (only the
   hash is sent, and only if you ask).
@@ -317,7 +320,8 @@ What it does **not** do:
   disable ClamGuard's own service.
 - It never quarantines or removes from startup a file signed by Microsoft in
   Windows or in the Windows Defender folder (that is most likely a false
-  positive), nor a file you marked as safe or excluded; it only records it in
+  positive), nor a program with a valid signature and a heuristic or PUA-only
+  detection, nor a file you marked as safe or excluded; it only records it in
   the list.
 - It never removes a "Suspicious command" entry or a clean one on its own: only
   you can, with **Remove from startup**. Anything done to Windows startup only
@@ -827,8 +831,9 @@ $env:CLAMGUARD_DATA = 'D:\ClamGuardData'
     does not go through junctions or symbolic links, and encrypt and delete it
     through the same handle. Deletion at reboot is never scheduled.
   - When restoring, the whole chain of destination folders is locked while
-    writing, and nothing is restored into Windows, Program Files, ProgramData,
-    Startup folders or the ClamGuard folder.
+    writing, and nothing is restored into Windows, ProgramData, Startup folders
+    or the ClamGuard and ClamAV folders. Into Program Files, only if the
+    decrypted file has a valid Authenticode signature.
   - Locks between the interface and the service are files inside the protected
     folder, not global mutexes that any program could take.
 - **External processes**: system tools (`cmd`, `powershell`, `msiexec`,

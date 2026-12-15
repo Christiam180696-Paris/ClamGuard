@@ -552,7 +552,7 @@ namespace ClamGuard
             return StartupTrust.IsTrustedMicrosoft(image) || StartupTrust.IsDefenderMicrosoft(image);
         }
 
-        private static bool HasValidSignature(string image)
+        internal static bool HasValidSignature(string image)
         {
             return Authenticode.Verify(image) == 0;
         }

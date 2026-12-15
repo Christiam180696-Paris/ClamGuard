@@ -314,6 +314,16 @@ namespace ClamGuard
         /// </summary>
         public static bool Restore(QuarantineEntry entry, bool overwrite, out string error)
         {
+            return Restore(entry, overwrite, false, out error);
+        }
+
+        /// <summary>
+        /// Igual que la anterior; con <paramref name="confirmedProgramFiles"/> (el usuario lo
+        /// confirmó) también restaura en Archivos de programa, solo si el archivo descifrado
+        /// tiene una firma Authenticode válida.
+        /// </summary>
+        public static bool Restore(QuarantineEntry entry, bool overwrite, bool confirmedProgramFiles, out string error)
+        {
             error = string.Empty;
             if (entry == null) { error = "Entrada no válida."; return false; }
             DataLock quarantineLock = null;
@@ -332,7 +342,8 @@ namespace ClamGuard
                 target = Path.GetFullPath(target);
                 string parent = Path.GetDirectoryName(target);
                 if (string.IsNullOrEmpty(parent)) { error = "Ruta de destino no válida."; return false; }
-                if (SecureFs.IsProtectedSystemLocation(target))
+                bool programFiles = SecureFs.IsProgramFilesLocation(target);
+                if (programFiles ? !confirmedProgramFiles : SecureFs.IsProtectedSystemLocation(target))
                 {
                     error = "Por seguridad no se restauran archivos en carpetas del sistema, Archivos de programa, " +
                         "ProgramData, carpetas de inicio ni en la carpeta de ClamGuard. Restáuralo manualmente si estás seguro.";
@@ -364,6 +375,12 @@ namespace ClamGuard
                 if (!SecureFs.IsFileAt(temp, out tempError))
                 {
                     error = "No se restaura: " + tempError;
+                    return false;
+                }
+                if (programFiles && !ProcessTerminator.HasValidSignature(temp))
+                {
+                    error = "No se restaura en Archivos de programa: el archivo no tiene una firma digital válida.";
+                    AppLog.Warn(error + " " + target);
                     return false;
                 }
 

@@ -1066,8 +1066,10 @@ namespace ClamGuard
     /// <summary>Lo que hizo <see cref="ThreatActions.Apply(AppSettings, string, string, Action{LogLevel, string})"/>.</summary>
     public sealed class ThreatApplyResult
     {
-        /// <summary>False si no se actuó: límites, Windows Defender, excluido o permitido.</summary>
+        /// <summary>False si no se actuó: límites, Windows Defender, excluido, permitido o heurística firmada.</summary>
         public bool Acted;
+        /// <summary>Heurística firmada de la que ya se avisó: no se repite el aviso.</summary>
+        public bool AlreadyWarned;
         /// <summary>Procesos cortados de verdad (el lanzador y los del archivo).</summary>
         public int Stopped;
         /// <summary>Notas del historial (origen y corte), o vacío.</summary>
@@ -1094,6 +1096,42 @@ namespace ClamGuard
             return signature.StartsWith("Heuristics.", StringComparison.OrdinalIgnoreCase) ||
                 signature.StartsWith("PUA.", StringComparison.OrdinalIgnoreCase) ||
                 signature.IndexOf(".PUA.", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>Acción del historial: heurística o PUA en un programa con firma válida; solo se avisa.</summary>
+        public const string ActionSignedHeuristic = "aviso (programa firmado; detección heurística)";
+
+        // Avisos ya dados (ruta, tamaño, fecha y detección): el archivo sigue en su sitio y se
+        // volvería a detectar en cada arranque del programa.
+        private static readonly HashSet<string> SignedWarned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private const int MaxSignedWarned = 4096;
+
+        /// <summary>
+        /// Heurística o PUA en un archivo con firma Authenticode válida: casi seguro un falso
+        /// positivo. Las vías automáticas solo avisan; lo que elige el usuario se respeta.
+        /// </summary>
+        public static bool IsSignedHeuristic(string path, string signature)
+        {
+            if (!IsHeuristic(signature)) return false;
+            try { return ProcessTerminator.HasValidSignature(path); }
+            catch { return false; }
+        }
+
+        // True la primera vez que se avisa de ese archivo tal como está.
+        private static bool FirstSignedWarning(string path, string signature)
+        {
+            string key;
+            try
+            {
+                FileInfo fi = new FileInfo(path);
+                key = fi.FullName + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks + "|" + signature;
+            }
+            catch { return true; }
+            lock (SignedWarned)
+            {
+                if (SignedWarned.Count >= MaxSignedWarned) SignedWarned.Clear();
+                return SignedWarned.Add(key);
+            }
         }
 
         /// <summary>Acción del historial cuando la cuarentena queda pendiente (archivo en uso).</summary>
@@ -1152,7 +1190,7 @@ namespace ClamGuard
             }
             finally
             {
-                StateStore.RecordThreat(path, signature);
+                if (!result.AlreadyWarned) StateStore.RecordThreat(path, signature);
             }
             return result;
         }
@@ -1178,6 +1216,14 @@ namespace ClamGuard
             {
                 if (log != null) log(LogLevel.Info, "Archivo permitido por el usuario; no se actúa sobre él: " + path);
                 ThreatHistory.Add(path, signature, "ignorada (permitida)", allowedHash);
+                return;
+            }
+            if (IsSignedHeuristic(path, signature))
+            {
+                result.AlreadyWarned = !FirstSignedWarning(path, signature);
+                if (result.AlreadyWarned) return;
+                if (log != null) log(LogLevel.Warn, "Detección heurística en un programa firmado; solo se avisa: " + path);
+                ThreatHistory.Add(path, signature, ThreatHistory.WithNote(ActionSignedHeuristic, sourceNote), allowedHash);
                 return;
             }
 
@@ -1341,6 +1387,11 @@ namespace ClamGuard
             if (DefenderPaths.IsDefenderPath(path) || settings.IsUserExcluded(path)) return true;
             string allowedHash;
             if (AllowList.IsAllowed(path, out allowedHash)) return true;
+            if (!item.UserConfirmed && string.IsNullOrEmpty(item.Action) && IsSignedHeuristic(path, signature))
+            {
+                AppLog.Info("Cuarentena pendiente: detección heurística en un programa firmado; no se actúa: " + path);
+                return true;
+            }
             string note = StopFor(path, signature, AppLog.Write, item.UserConfirmed);
             bool delete;
             if (item.Action == PendingItem.ActionDelete) delete = true;

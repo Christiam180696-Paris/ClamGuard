@@ -189,12 +189,14 @@ Si se detecta una amenaza, ClamGuard muestra un diálogo para **Poner en
 cuarentena** o **Eliminar** el archivo. En **Ajustes → General** se elige
 qué hace el residente por sí solo (**Poner en cuarentena (recomendado)** o
 **Eliminar permanentemente**). Las detecciones heurísticas y PUA nunca se borran
-automáticamente: solo se ponen en cuarentena. Antes de la cuarentena o el borrado
+automáticamente: solo se ponen en cuarentena y, si el archivo tiene una **firma
+digital válida**, solo se avisa (una vez) y se deja en su sitio. Antes de la cuarentena o el borrado
 se detiene el proceso del archivo (ver [Corte de procesos](#corte-de-procesos)).
 
 - La **cuarentena** guarda una copia cifrada que no puede ejecutarse y permite
   restaurarla si es un falso positivo. Al restaurar puedes **marcar el archivo
-  como seguro** para que no vuelva a detectarse.
+  como seguro** para que no vuelva a detectarse. En Archivos de programa solo se
+  restauran archivos con firma digital válida.
 - El **Historial de amenazas** recoge todas las detecciones, cuarentenas y
   borrados, con exportación a **CSV** o **HTML** y consulta opcional del hash en
   VirusTotal (solo se envía la huella, y solo si lo pides).
@@ -337,7 +339,8 @@ Lo que **no** hace:
   propio servicio de ClamGuard.
 - Nunca pone en cuarentena ni quita del inicio un archivo firmado por Microsoft
   en Windows o en la carpeta de Windows Defender (lo más probable es un falso
-  positivo), ni un archivo que hayas marcado como seguro o excluido; solo lo
+  positivo), ni un programa con firma válida cuya detección es solo heurística o
+  PUA, ni un archivo que hayas marcado como seguro o excluido; solo lo
   anota en la lista.
 - Nunca retira por sí solo una entrada «Comando sospechoso» ni una limpia: eso
   solo lo hace el usuario con **Quitar del inicio**. Lo que se hace sobre el
@@ -860,8 +863,9 @@ $env:CLAMGUARD_DATA = 'D:\ClamGuardData'
     ruta real no pasa por uniones ni enlaces simbólicos y lo cifran y borran a
     través del mismo identificador. No se programa el borrado al reiniciar.
   - Al restaurar, toda la cadena de carpetas de destino queda bloqueada mientras
-    se escribe, y no se restaura en Windows, Archivos de programa, ProgramData,
-    carpetas de inicio ni en la carpeta de ClamGuard.
+    se escribe, y no se restaura en Windows, ProgramData, carpetas de inicio
+    ni en las carpetas de ClamGuard y ClamAV. En Archivos de programa, solo si
+    el archivo descifrado tiene una firma Authenticode válida.
   - Los candados entre la interfaz y el servicio son archivos dentro de la
     carpeta protegida, no mutex globales que cualquier programa podría tomar.
 - **Procesos externos**: las herramientas del sistema (`cmd`, `powershell`,

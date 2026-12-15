@@ -467,6 +467,7 @@ namespace ClamGuard
         /// <summary>Error del análisis cuando el archivo supera el tamaño máximo (no se reintenta).</summary>
         public const string ErrorTooBig = "El archivo supera el tamaño máximo de análisis.";
         public const string NoteAllowed = "Permitido por el usuario; no se ha quitado del inicio";
+        public const string NoteSignedHeuristic = "Programa firmado con una detección heurística: no se ha puesto en cuarentena ni quitado del inicio";
         public const string NoteProtected = "Archivo de Microsoft: no se ha puesto en cuarentena ni quitado del inicio";
         /// <summary>Firmantes que se calculan por sondeo para las entradas ya vistas (para las actualizaciones).</summary>
         public const int SignersPerPoll = 20;
@@ -930,6 +931,13 @@ namespace ClamGuard
             {
                 AppLog.Warn("Arranque: archivo firmado por Microsoft; no se pone en cuarentena ni se quita del inicio: " + target);
                 Emit(entry, target, StartupVerdict.Threat, signature, false, NoteProtected);
+                return;
+            }
+
+            if (ThreatActions.IsSignedHeuristic(target, signature))
+            {
+                AppLog.Warn("Arranque: detección heurística en un programa firmado; no se pone en cuarentena ni se quita del inicio: " + target);
+                Emit(entry, target, StartupVerdict.Threat, signature, false, NoteSignedHeuristic);
                 return;
             }
 

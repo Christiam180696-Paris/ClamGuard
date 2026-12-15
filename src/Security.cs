@@ -835,6 +835,30 @@ namespace ClamGuard
         /// <summary>
         /// Carpetas en las que nunca se restaura un archivo desde la cuarentena.
         /// </summary>
+        /// <summary>Carpetas de Archivos de programa (sustituible en las pruebas).</summary>
+        public static string[] ProgramFilesRoots = new string[]
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+        };
+
+        /// <summary>
+        /// Archivos de programa, salvo las carpetas de ClamGuard y ClamAV: aquí se puede
+        /// restaurar un archivo con firma válida si el usuario lo confirma.
+        /// </summary>
+        public static bool IsProgramFilesLocation(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            bool inside = false;
+            foreach (string root in ProgramFilesRoots)
+            {
+                if (string.IsNullOrEmpty(root)) continue;
+                if (AppPaths.IsUnder(path, Path.Combine(root, "ClamAV"))) return false;
+                if (AppPaths.IsUnder(path, root)) inside = true;
+            }
+            return inside && !AppPaths.IsUnder(path, Deployment.InstallDir) && !AppPaths.IsUnder(path, AppPaths.DataDir);
+        }
+
         public static bool IsProtectedSystemLocation(string path)
         {
             string[] roots = new string[]

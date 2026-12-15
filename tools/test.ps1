@@ -2880,7 +2880,7 @@ Section 'Herramientas: interpretes'
 function Es([string]$s) {
     return $s.Replace('{a}', [string][char]0xE1).Replace('{e}', [string][char]0xE9).Replace('{i}', [string][char]0xED).Replace('{o}', [string][char]0xF3).Replace('{u}', [string][char]0xFA).Replace('{n}', [string][char]0xF1)
 }
-Check 'Version 1.5.1' ([ClamGuard.AppPaths]::ProductVersion -eq '1.5.1') ([ClamGuard.AppPaths]::ProductVersion)
+Check 'Version 1.5.2' ([ClamGuard.AppPaths]::ProductVersion -eq '1.5.2') ([ClamGuard.AppPaths]::ProductVersion)
 Check 'ToolResultsFile en la carpeta de datos' ([ClamGuard.AppPaths]::ToolResultsFile -eq (Join-Path $env:CLAMGUARD_DATA 'tools.json')) ([ClamGuard.AppPaths]::ToolResultsFile)
 
 $TO = [ClamGuard.ToolOutcome]
@@ -8726,6 +8726,114 @@ public static class RrHooks
     if ($rrLock -ne $null) { try { $rrLock.Dispose() } catch { } }
     if ($rrSaved -ne $null) { try { [RrHooks]::Restore($rrSaved) } catch { } }
     try { [ClamGuard.ResidentService]::Suppressed = $false } catch { }
+}
+
+# --- Heuristicas en programas firmados: aviso sin cuarentena; restaurar en Archivos de programa ---
+Section 'Heuristicas en programas firmados y restaurar en Archivos de programa'
+$shDir = Join-Path $work 'firmados'
+$shTA = [ClamGuard.ThreatActions]
+$shQ = [ClamGuard.QuarantineStore]
+$shSavedQ = $shTA::Quarantine
+$shSavedRoots = $null
+try {
+    New-Item -ItemType Directory -Path $shDir | Out-Null
+    # Un programa real con firma incrustada valida.
+    $shSigned = $null
+    foreach ($c in (@('MpSigStub.exe', 'appverif.exe' | ForEach-Object { Join-Path $sys32 $_ }) + @(Get-ChildItem $sys32 -Filter *.exe | ForEach-Object { $_.FullName }))) {
+        if ((Test-Path $c) -and [ClamGuard.Authenticode]::Verify($c) -eq 0) { $shSigned = $c; break }
+    }
+    Check 'Firmados: hay un programa con firma incrustada para la prueba' ($shSigned -ne $null)
+    $shTA::Quarantine = $null
+    $shTA::StopProcesses = [TaSafe]::Stop()
+    $shSettings = New-Object ClamGuard.AppSettings
+    function Get-ShActions([string]$path) {
+        @([ClamGuard.ThreatHistory]::Load() | Where-Object { [string]::Equals($_.Path, $path, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $_.Action })
+    }
+    function New-ShSigned([string]$name) { $p = Join-Path $shDir $name; Copy-Item $shSigned $p -Force; $p }
+
+    $f = New-ShSigned 'pua.exe'
+    $r = $shTA::Apply($shSettings, $f, 'PUA.Win.Packer.Pequake-4', $null)
+    $acts = @(Get-ShActions $f)
+    Check 'Firmados: una PUA en un programa firmado no va a cuarentena' ((Test-Path $f) -and -not $r.Acted)
+    Check 'Firmados: queda un aviso en el historial' ($acts.Count -eq 1 -and $acts[0] -like 'aviso (*firmado*') ($acts -join ' / ')
+    Check 'Firmados: el aviso llega al usuario' ([string]::Equals([ClamGuard.StateStore]::Load().LastThreatPath, $f, [StringComparison]::OrdinalIgnoreCase))
+    [ClamGuard.StateStore]::RecordThreat('C:\otro.exe', 'Otra')
+    $null = $shTA::Apply($shSettings, $f, 'PUA.Win.Packer.Pequake-4', $null)
+    Check 'Firmados: el mismo archivo no se avisa dos veces' (@(Get-ShActions $f).Count -eq 1 -and [ClamGuard.StateStore]::Load().LastThreatPath -eq 'C:\otro.exe')
+
+    $f = New-ShSigned 'pendiente.exe'
+    Check 'Firmados: un pendiente automatico se resuelve sin cuarentena' ($shTA::RetryPending($shSettings, $f, 'PUA.Win.Packer.Pseudosigner-96') -and (Test-Path $f))
+    $it = New-Object ClamGuard.PendingItem
+    $it.Path = $f; $it.Signature = 'PUA.Win.Packer.Pseudosigner-96'; $it.Action = [ClamGuard.PendingItem]::ActionQuarantine; $it.UserConfirmed = $true
+    Check 'Firmados: un pendiente elegido por el usuario si va a cuarentena' ($shTA::RetryPending($shSettings, $it) -and -not (Test-Path $f))
+
+    $f = New-ShSigned 'troyano.exe'
+    $null = $shTA::Apply($shSettings, $f, 'Win.Trojan.ShFirme', $null)
+    Check 'Firmados: una deteccion firme va a cuarentena aunque este firmado' (-not (Test-Path $f))
+
+    $f = New-ShSigned 'alterado.exe'
+    $bytes = [IO.File]::ReadAllBytes($f); $bytes[4096] = $bytes[4096] -bxor 0xFF; [IO.File]::WriteAllBytes($f, $bytes)
+    $null = $shTA::Apply($shSettings, $f, 'PUA.Win.Packer.Pequake-4', $null)
+    Check 'Firmados: con la firma rota la PUA va a cuarentena' (-not (Test-Path $f))
+
+    $f = Join-Path $shDir 'sinfirma.exe'; Set-Content $f 'sin firma'
+    $null = $shTA::Apply($shSettings, $f, 'PUA.Win.Packer.Pequake-4', $null)
+    Check 'Firmados: sin firma la PUA va a cuarentena' (-not (Test-Path $f))
+
+    # Vigilancia del inicio de Windows: tampoco se quita la entrada.
+    Add-Type -ReferencedAssemblies $refDll -TypeDefinition @"
+using System;
+public class ShEmpty : ClamGuard.IStartupSource
+{
+    public System.Collections.Generic.IList<ClamGuard.StartupEntry> Read() { return new System.Collections.Generic.List<ClamGuard.StartupEntry>(); }
+}
+public class ShStart
+{
+    public int Quarantined, Removed;
+    public ClamGuard.StartupMonitor Make(string baseline)
+    {
+        ClamGuard.StartupMonitor m = new ClamGuard.StartupMonitor(new ShEmpty(), delegate (string p) { return null; }, null,
+            delegate (string p, string s) { Quarantined++; }, baseline);
+        m.RemoveEntry = delegate (ClamGuard.StartupEntry e) { Removed++; return true; };
+        return m;
+    }
+}
+"@
+    $shHandle = [ClamGuard.StartupMonitor].GetMethod('HandleThreat', [Reflection.BindingFlags]'NonPublic,Instance')
+    $f = New-ShSigned 'inicio.exe'
+    $en = New-Object ClamGuard.StartupEntry; $en.Name = 'ShInicio'; $en.Command = $f
+    $ss = New-Object ShStart
+    $mon = $ss.Make((Join-Path $shDir 'base.json'))
+    $null = $shHandle.Invoke($mon, [object[]]@($en.PSObject.BaseObject, $f.PSObject.BaseObject, 'PUA.Win.Packer.Pequake-4'))
+    Check 'Firmados: la PUA firmada no se quita del inicio de Windows' ($ss.Quarantined -eq 0 -and $ss.Removed -eq 0) "cuarentena=$($ss.Quarantined) quitadas=$($ss.Removed)"
+    $null = $shHandle.Invoke($mon, [object[]]@($en.PSObject.BaseObject, $f.PSObject.BaseObject, 'Win.Trojan.ShInicio'))
+    Check 'Firmados: una deteccion firme si se quita del inicio' ($ss.Quarantined -eq 1 -and $ss.Removed -eq 1) "cuarentena=$($ss.Quarantined) quitadas=$($ss.Removed)"
+
+    # Restaurar en Archivos de programa (una carpeta de prueba hace de Archivos de programa).
+    $S = [ClamGuard.SecureFs]
+    Check 'Restaurar: Archivos de programa se reconoce' ($S::IsProgramFilesLocation((Join-Path $env:ProgramFiles 'Google\x.exe')) -and $S::IsProgramFilesLocation((Join-Path ${env:ProgramFiles(x86)} 'Microsoft Office\x.exe')))
+    Check 'Restaurar: la carpeta de ClamGuard y la de ClamAV quedan fuera' (-not $S::IsProgramFilesLocation([ClamGuard.Deployment]::InstalledExe) -and -not $S::IsProgramFilesLocation((Join-Path $env:ProgramFiles 'ClamAV\clamd.exe')))
+    Check 'Restaurar: System32 queda fuera' (-not $S::IsProgramFilesLocation((Join-Path $sys32 'x.dll')))
+    $shSavedRoots = $S::ProgramFilesRoots
+    $S::ProgramFilesRoots = [string[]]@($shDir)
+    $rerr = ''
+    $f = New-ShSigned 'restaurar.exe'
+    $hash = (Get-FileHash $f).Hash
+    $q = $shQ::QuarantineFile($f, 'PUA.Win.Packer.Pequake-4')
+    Check 'Restaurar: sin confirmar no se restaura en Archivos de programa' ((-not $shQ::Restore($q.Entry, $false, [ref]$rerr)) -and -not (Test-Path $f)) $rerr
+    Check 'Restaurar: confirmado y con firma valida se restaura' ($shQ::Restore($q.Entry, $false, $true, [ref]$rerr) -and (Test-Path $f) -and (Get-FileHash $f).Hash -eq $hash) $rerr
+    $f = Join-Path $shDir 'malo.exe'; Set-Content $f 'sin firma'
+    $q = $shQ::QuarantineFile($f, 'Win.Trojan.ShMalo')
+    Check 'Restaurar: confirmado pero sin firma no se restaura' ((-not $shQ::Restore($q.Entry, $false, $true, [ref]$rerr)) -and -not (Test-Path $f) -and $rerr -like '*firma*') $rerr
+    Check 'Restaurar: el rechazado sigue en cuarentena y no deja restos' (@($shQ::List() | Where-Object { $_.Id -eq $q.Entry.Id }).Count -eq 1 -and @(Get-ChildItem $shDir -Filter '*clamguard-restore*').Count -eq 0)
+    $sysEntry = New-Object ClamGuard.QuarantineEntry
+    $sysEntry.Id = $q.Entry.Id; $sysEntry.Sha256 = $q.Entry.Sha256; $sysEntry.OriginalPath = (Join-Path $sys32 'cg-prueba-no-existe.dll')
+    Check 'Restaurar: en System32 nunca, ni confirmado' ((-not $shQ::Restore($sysEntry, $false, $true, [ref]$rerr)) -and $rerr -like 'Por seguridad*') $rerr
+} catch {
+    Check 'Firmados: las pruebas se ejecutan sin errores' $false ($_.Exception.Message + ' ' + $_.InvocationInfo.PositionMessage)
+} finally {
+    $shTA::Quarantine = $shSavedQ
+    if ($shSavedRoots -ne $null) { [ClamGuard.SecureFs]::ProgramFilesRoots = $shSavedRoots }
 }
 
 Write-Host ''
